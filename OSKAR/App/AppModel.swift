@@ -67,6 +67,16 @@ final class AppModel {
     init() {
         #if DEBUG
         if ProcessInfo.processInfo.environment["OSKAR_SPEECH_TEST"] != nil { SpeechOutput.selfTest() }
+        if ProcessInfo.processInfo.environment["OSKAR_SMARTTURN_TEST"] != nil {
+            SmartTurn.shared.load()
+            Task { @MainActor in
+                for _ in 0..<60 where !SmartTurn.shared.available && SmartTurn.shared.status == "Nicht geladen." {
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                try? await Task.sleep(for: .seconds(1))
+                print("[OSKAR.SmartTurn] \(SmartTurn.shared.status)")
+            }
+        }
         #endif
         agent.onStatus = { [weak self] s in self?.status = s }
         ToolBox.onEvent = { [weak self] event in self?.record(event) }

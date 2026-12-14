@@ -22,7 +22,7 @@ mkdir -p "$OUT"
 # Referenzaufnahme: ein fertiger deutscher Satz (Stimme Anna, 16 kHz mono)
 TMP=$(mktemp -d)
 say -v Anna -o "$TMP/ref.aiff" "Kannst du mir sagen, wie das Wetter morgen in Berlin wird?"
-afconvert -f WAVE -d LEF32@16000 -c 1 "$TMP/ref.aiff" "$TMP/ref.wav"
+afconvert -f WAVE -d LEI16@16000 -c 1 "$TMP/ref.aiff" "$TMP/ref.wav"
 .venv/bin/python -I convert.py "$TMP/ref.wav" "$OUT"
 rm -rf "$TMP"
 echo "Fertig: $OUT – OSKAR lädt das Modell beim nächsten Start."

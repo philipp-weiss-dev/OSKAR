@@ -67,7 +67,15 @@ def main():
     import onnx
     import torch
     from onnx2torch import convert
-    model = convert(onnx.load(onnx_path)).eval()
+    graph = onnx.load(onnx_path)
+    # onnx2torch kennt Reshape mit allowzero=1 nicht; das wirkt nur bei einer 0 in der Zielform.
+    # Abschalten ist hier unkritisch – der Vergleich mit dem Original unten würde jede Abweichung zeigen.
+    for node in graph.graph.node:
+        if node.op_type == "Reshape":
+            for attr in node.attribute:
+                if attr.name == "allowzero":
+                    attr.i = 0
+    model = convert(graph).eval()
     with torch.no_grad():
         traced = torch.jit.trace(model, torch.from_numpy(feats))
         torch_out = float(np.ravel(traced(torch.from_numpy(feats)).numpy())[0])
