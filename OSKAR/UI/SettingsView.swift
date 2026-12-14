@@ -32,6 +32,7 @@ struct SettingsView: View {
     @AppStorage("chatFontDesign") private var chatFontDesign = "default"
     @State private var musicVisualizer = Prefs.musicVisualizer
     @State private var voiceID = Prefs.voiceID
+    @State private var cloneVoices = CloneVoice.all()
     @State private var speechRate = Prefs.speechRate
     @AppStorage("ringSound1") private var ring1 = AlarmSound.sanft.rawValue
     @AppStorage("ringSound2") private var ring2 = AlarmSound.klassisch.rawValue
@@ -153,11 +154,20 @@ struct SettingsView: View {
                         if ThorstenVoice.isAvailable && !language.hasPrefix("en") {
                             Text("Thorsten · natürlich, offline").tag(SpeechOutput.thorstenID)
                         }
+                        #if os(macOS)
+                        ForEach(cloneVoices) { v in Text("\(v.name) · eigene Stimme").tag(v.tag) }
+                        #endif
                         ForEach(SpeechOutput.voices(for: language), id: \.identifier) { v in
                             Text("\(v.name) · \(SpeechOutput.qualityLabel(v))").tag(v.identifier)
                         }
                     }
-                    .onChange(of: voiceID) { _, id in Prefs.voiceID = id; testVoice() }
+                    .onChange(of: voiceID) { _, id in
+                        Prefs.voiceID = id
+                        #if os(macOS)
+                        CloneVoiceServer.shared.prepareIfSelected()
+                        #endif
+                        testVoice()
+                    }
                     Text(SpeechOutput.voiceSummary())
                         .font(.footnote.monospaced())
                     VStack(alignment: .leading, spacing: 4) {
@@ -176,6 +186,9 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button("Stimme testen") { testVoice() }
+                    #if os(macOS)
+                    NavigationLink("Eigene Stimmen …") { CloneVoiceSettingsView(voices: $cloneVoices, selected: $voiceID) }
+                    #endif
                     Toggle("Antworten auf getippte Fragen vorlesen", isOn: $speakTypedReplies)
                     #if os(macOS)
                     Toggle("Musik leiser, während OSKAR spricht oder zuhört", isOn: $duckMusic)

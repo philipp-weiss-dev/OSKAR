@@ -101,7 +101,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Thorsten spricht Deutsch, wenn verfügbar und automatisch oder ausdrücklich gewählt.
     static func useThorsten(for language: String) -> Bool {
         language.hasPrefix("de") && ThorstenVoice.isAvailable
-            && (Prefs.voiceID.isEmpty || Prefs.voiceID == thorstenID)
+            && (Prefs.voiceID.isEmpty || Prefs.voiceID == thorstenID || Prefs.voiceID.hasPrefix(CloneVoice.prefix))
     }
 
     // MARK: Öffentliche Schnittstelle
@@ -435,6 +435,13 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Ein Stück Text als Audio in OSKARs aktueller Stimme (auch für vorab berechnete Füllwörter).
     func synthesize(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
+        #if os(macOS)
+        // Eigene (geklonte) Stimme – ist der Server noch nicht bereit, spricht solange die normale Stimme
+        if let voice = CloneVoice.voice(for: Prefs.voiceID),
+           let buf = await CloneVoiceServer.shared.synthesize(Anglicisms.apply(text), voice: voice, emotion: emotion, language: lang) {
+            return Self.convert(buf)
+        }
+        #endif
         if Self.useThorsten(for: lang) {
             let style = (emotion ?? .neutral).thorstenStyle.style
             let buf = await ThorstenVoice.shared.synthesize(Anglicisms.apply(text), speed: Self.thorstenSpeed(emotion), style: style)
@@ -747,6 +754,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Aktuell genutzte Stimmen für die Einstellungen.
     static func voiceSummary() -> String {
         ["de-DE", "en-US"].map { lang in
+            if let v = CloneVoice.voice(for: Prefs.voiceID) { return "\(lang): \(v.name) (eigene Stimme, lokal geklont)" }
             if useThorsten(for: lang) { return "\(lang): Thorsten (natürlich, offline)" }
             guard let v = bestVoice(for: lang) else { return "\(lang): keine" }
             return "\(lang): \(v.name) (\(qualityLabel(v)))"

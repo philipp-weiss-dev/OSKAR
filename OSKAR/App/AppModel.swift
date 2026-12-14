@@ -69,6 +69,7 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["OSKAR_SPEECH_TEST"] != nil { SpeechOutput.selfTest() }
         #if os(macOS)
         if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
+        if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
         #endif
         if ProcessInfo.processInfo.environment["OSKAR_SMARTTURN_TEST"] != nil {
             SmartTurn.shared.load()
@@ -121,6 +122,7 @@ final class AppModel {
         #if os(macOS)
         // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
         HaruServer.cleanUpOrphans()
+        if CloneVoice.voice(for: Prefs.voiceID) != nil { CloneVoiceServer.shared.start() }
         #endif
         #if DEBUG
         // Diagnose: App mit Startargument „-oskarTestSpotify <Song>“ starten → spielt den Song und protokolliert.
