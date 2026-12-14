@@ -12,6 +12,24 @@ enum CopilotSelfTest {
                 print("[OSKAR.Copilot] KIT-Modelle: \(models.joined(separator: ", "))")
             } else { print("[OSKAR.Copilot] KIT-Modelle: nicht abrufbar (Schlüssel lesbar: \(!Keychain.get("kitToolboxKey").isEmpty))") }
             if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "models" { print("[OSKAR.Copilot] fertig"); return }
+            if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "v3" {
+                let start = render(lines: ["Rührschüssel, Mehl, Zucker,", "Eier, Butter, Kakao"], font: NSFont.boldSystemFont(ofSize: 70), dark: false)
+                let oven = render(lines: ["Kuchen ist gerade", "aus dem Ofen gekommen", "(heiße Form auf dem Rost)"], font: NSFont.boldSystemFont(ofSize: 64), dark: false)
+                var steps: [String] = []
+                for (img, idx, reason) in [(start, 0, "Erster Blick – verschaff dir einen Überblick"), (oven, -1, "Das Bild hat sich deutlich verändert")] {
+                    guard let b64 = SceneEye.upload(img, crisp: false, blurFaces: false) else { continue }
+                    let c = CopilotBrain.Context(profile: .baking, goal: "Marmorkuchen", isScreen: false, steps: steps,
+                                                 stepIndex: idx < 0 ? max(0, steps.count - 3) : idx, observations: [], hints: [], minutes: idx < 0 ? 70 : 0,
+                                                 reason: reason, question: nil, verifying: nil, chattiness: .accompanying, shown: false)
+                    do {
+                        let (v, _, _) = try await CopilotBrain.look(c, imageBase64: b64, strong: false)
+                        if !v.steps.isEmpty { steps = v.steps }
+                        print("[OSKAR.Copilot] Schritte: \(steps.enumerated().map { "\($0.offset). \($0.element)" }.joined(separator: " | "))")
+                        print("[OSKAR.Copilot] say=\(v.say) | nächster=\(v.next_step) | timer=\(v.timer_minutes) \(v.timer_label) | index=\(v.step_index)")
+                    } catch { print("[OSKAR.Copilot] Fehler: \(error.localizedDescription)") }
+                }
+                print("[OSKAR.Copilot] fertig"); return
+            }
             if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "v2" {
                 // Anzeige ablesen
                 for txt in ["248 g", "250g", "1,25 kg", "37°C"] {

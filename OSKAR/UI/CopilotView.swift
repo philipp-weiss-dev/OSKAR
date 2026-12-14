@@ -15,6 +15,14 @@ struct CopilotView: View {
     @State private var level = CopilotChattiness.saved(for: .homework)
     @State private var interval: Double = CopilotProfile.homework.manualInterval ?? CopilotProfile.homework.defaultInterval(CopilotChattiness.saved(for: .homework))
     @State private var intervalManual = CopilotProfile.homework.manualInterval != nil
+    @State private var tuning = CopilotTuning.saved(for: .homework)
+    @State private var manualStep = ""
+    @State private var newStep = ""
+    @State private var watchLabel = ""
+    @State private var watchValue: Double = 0
+    @State private var watchUnit = "g"
+    @State private var recipeLoading = false
+    @State private var recipeError: String?
     @State private var error: String?
     @State private var starting = false
     private let glow = Color(red: 0.42, green: 0.72, blue: 1)
@@ -40,6 +48,7 @@ struct CopilotView: View {
             if let saved = CopilotSourceChoice.saved(for: id) { source = saved }
             level = CopilotChattiness.saved(for: CopilotProfile.byID(id))
             loadInterval()
+            tuning = CopilotTuning.saved(for: CopilotProfile.byID(id))
         }
         .onChange(of: level) { _, _ in if !intervalManual { loadInterval() } }
     }
@@ -80,6 +89,8 @@ struct CopilotView: View {
                         standard: CopilotProfile.byID(profileID).defaultInterval(level))
         } header: { Text("Wie viel soll ich von mir aus sagen?") } footer: { Text(level.detail + " Ändern geht auch per Sprache: „kommentier mehr“, „sei ruhiger“, „nur wenn ich frage“.") }
 
+        tuningSection($tuning, profile: CopilotProfile.byID(profileID), level: level)
+
         Section {
             Toggle("Freihändig (Gesprächsmodus)", isOn: $handsFree)
             Button {
@@ -95,7 +106,7 @@ struct CopilotView: View {
     private var goalPlaceholder: String {
         switch profileID {
         case CopilotProfile.homework.id: return "z. B. „Mathe, Gleichungen umstellen“ (optional)"
-        case CopilotProfile.baking.id: return "z. B. „Zimtschnecken nach Omas Rezept“ (optional)"
+        case CopilotProfile.baking.id: return "z. B. „Zimtschnecken“ oder ein Rezept-Link (wird exakt übernommen)"
         default: return "Worum geht's? (optional)"
         }
     }
@@ -130,6 +141,7 @@ struct CopilotView: View {
         defer { starting = false }
         level.save(for: CopilotProfile.byID(profileID))
         CopilotProfile.byID(profileID).manualInterval = intervalManual ? max(1, interval) : nil
+        tuning.save(for: CopilotProfile.byID(profileID))
         do {
             try await model.startCopilot(profile: CopilotProfile.byID(profileID), goal: goal, source: source, handsFree: handsFree)
             dismiss()
@@ -143,6 +155,12 @@ struct CopilotView: View {
             ForEach(CopilotChattiness.allCases) { c in Text(c.title).tag(c) }
         }
         .pickerStyle(.segmented)
+    }
+
+    private func loadRecipe(_ url: URL) async {
+        recipeLoading = true; recipeError = nil
+        defer { recipeLoading = false }
+        do { _ = try await session.loadRecipe(url) } catch { recipeError = error.localizedDescription }
     }
 
     private func loadInterval() {
@@ -182,6 +200,129 @@ struct CopilotView: View {
         }
     }
 
+    // MARK: Überschreiben
+
+    /// Alles, was OSKAR vorschlägt, lässt sich hier von Hand festlegen: Ziel, Schritte, aktueller und nächster Schritt,
+    /// Messwert-Wache, Feinabstimmung.
+    @ViewBuilder private var overrides: some View {
+        Section {
+            TextField("Ziel oder Rezept-Link", text: Binding(get: { session.goal }, set: { session.goal = $0 }), axis: .vertical).lineLimit(1...3)
+            if let url = CopilotRecipe.link(in: session.goal), session.recipe?.url != url {
+                Button { Task { await loadRecipe(url) } } label: { Label(recipeLoading ? "Lade Rezept …" : "Rezept exakt übernehmen", systemImage: "link") }
+                    .disabled(recipeLoading)
+            }
+            if let error = recipeError { Text(error).font(.footnote).foregroundStyle(.red) }
+            HStack {
+                TextField("Eigener nächster Schritt", text: $manualStep)
+                Button("Festlegen") { session.manualNextStep = manualStep.trimmingCharacters(in: .whitespaces); manualStep = "" }
+                    .disabled(manualStep.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if session.manualNextStep != nil {
+                Button("Nächsten Schritt wieder OSKAR überlassen") { session.manualNextStep = nil }.font(.footnote)
+            }
+        } header: { Text("Ziel und nächster Schritt") } footer: {
+            Text("Ein eigener nächster Schritt gilt, bis es zum nächsten Schritt der Liste weitergeht.")
+        }
+
+        if let r = session.recipe {
+            Section {
+                ForEach(Array(r.ingredients.enumerated()), id: \.offset) { _, ing in Text(ing).font(.callout) }
+            } header: { Text("Zutaten – \(r.title)\(r.yield.isEmpty ? "" : " (\(r.yield))")") } footer: {
+                Text("Exakt übernommen von \(r.url.host ?? "der Seite").")
+            }
+        }
+        Section {
+            ForEach(Array(session.steps.enumerated()), id: \.offset) { i, step in
+                HStack {
+                    Button { session.setCurrentStep(i) } label: {
+                        Image(systemName: i < session.stepIndex ? "checkmark.circle.fill" : (i == session.stepIndex ? "arrow.right.circle.fill" : "circle"))
+                            .foregroundStyle(i == session.stepIndex ? glow : .secondary)
+                    }
+                    .buttonStyle(.plain).help("Hier bin ich gerade")
+                    TextField("Schritt", text: Binding(get: { step }, set: { new in
+                        var list = session.steps
+                        guard i < list.count else { return }
+                        list[i] = new
+                        session.setSteps(list)
+                    }))
+                    .foregroundStyle(i < session.stepIndex ? .secondary : .primary)
+                    Button { var list = session.steps; list.remove(at: i); session.setSteps(list) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.plain).foregroundStyle(.red.opacity(0.8))
+                }
+            }
+            .onMove { from, to in var list = session.steps; list.move(fromOffsets: from, toOffset: to); session.setSteps(list) }
+            HStack {
+                TextField("Schritt hinzufügen", text: $newStep)
+                Button("Hinzufügen") { session.setSteps(session.steps + [newStep]); newStep = "" }
+                    .disabled(newStep.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if session.stepsManual {
+                Button("Schritte wieder OSKAR überlassen") { session.releaseSteps() }.font(.footnote)
+            }
+        } header: { Text("Schritte") } footer: {
+            Text("Kreis antippen = da bin ich gerade. Bearbeitete Schritte übernimmt OSKAR, statt eigene vorzuschlagen.")
+        }
+
+        if !session.source.isScreen {
+            Section {
+                if let w = session.watchTarget {
+                    LabeledContent("Wache", value: "\(w.label) \(CopilotSession.number(w.target)) \(w.unit)")
+                    Button("Wache beenden", role: .destructive) { session.clearWatch() }
+                }
+                HStack {
+                    TextField("Was (z. B. Mehl)", text: $watchLabel)
+                    TextField("Ziel", value: $watchValue, format: .number).frame(width: 70).multilineTextAlignment(.trailing)
+                    Picker("", selection: $watchUnit) {
+                        ForEach(["g", "kg", "ml", "l", "°C"], id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden().frame(width: 80)
+                    Button("Setzen") { session.setWatch(label: watchLabel.isEmpty ? "Ziel" : watchLabel, target: watchValue, unit: watchUnit) }
+                        .disabled(watchValue <= 0)
+                }
+            } header: { Text("Messwert-Wache (Waage, Thermometer)") }
+        }
+
+        tuningSection(Binding(get: { session.tuning }, set: { session.tuning = $0 }), profile: session.profile, level: session.chattiness)
+    }
+
+    /// Feinabstimmung: jeder Wert wahlweise Standard oder eigener Wert.
+    private func tuningSection(_ t: Binding<CopilotTuning>, profile: CopilotProfile, level: CopilotChattiness) -> some View {
+        Section {
+            optionalNumber("Ruhe bis „Schritt fertig“", t.settle, standard: level.settle(profile), unit: "s")
+            optionalNumber("Pause zwischen Kommentaren", t.cooldown, standard: level.cooldown(profile), unit: "s")
+            optionalNumber("Warten, ob Fehler selbst bemerkt wird", t.selfCorrection, standard: profile.selfCorrection, unit: "s")
+            optionalNumber("Festhängen ansprechen nach", t.stuck, standard: profile.stuck, unit: "s")
+            optionalNumber("Von selbst aufhören nach", t.autoStopMinutes, standard: 5, unit: "min")
+            Toggle("Fehler mit starkem Modell nachprüfen", isOn: Binding(get: { t.wrappedValue.verifyErrors ?? profile.verifyErrors },
+                                                                      set: { t.wrappedValue.verifyErrors = $0 }))
+            Toggle("Gesichter verpixeln", isOn: Binding(get: { t.wrappedValue.blurFaces ?? true }, set: { t.wrappedValue.blurFaces = $0 }))
+            TextField("Eigene Anweisung an OSKAR (z. B. „Mengen in Tassen“)", text: Binding(
+                get: { t.wrappedValue.extraInstruction ?? "" },
+                set: { t.wrappedValue.extraInstruction = $0.isEmpty ? nil : $0 }), axis: .vertical).lineLimit(1...3)
+            if !t.wrappedValue.isEmpty {
+                Button("Alles auf Standard") { t.wrappedValue = CopilotTuning() }.font(.footnote)
+            }
+        } header: { Text("Feinabstimmung") } footer: {
+            Text("Leer bzw. „Standard“ = Wert des Modus. Eigene Werte werden je Aufgabe gemerkt.")
+        }
+    }
+
+    private func optionalNumber(_ title: String, _ value: Binding<Double?>, standard: Double, unit: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField("\(CopilotSession.number(standard))", value: Binding(
+                get: { value.wrappedValue },
+                set: { value.wrappedValue = $0.map { max(0, $0) } }), format: .number)
+                .frame(width: 60).multilineTextAlignment(.trailing)
+            Text(unit).foregroundStyle(.secondary)
+            if value.wrappedValue != nil {
+                Button { value.wrappedValue = nil } label: { Image(systemName: "arrow.uturn.backward.circle") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Standard")
+            }
+        }
+    }
+
     // MARK: Läuft
 
     @ViewBuilder private var running: some View {
@@ -197,7 +338,7 @@ struct CopilotView: View {
                         }
                     }
             }
-            LabeledContent("Aufgabe", value: session.profile.title + (session.goal.isEmpty ? "" : " – \(session.goal)"))
+            LabeledContent("Aufgabe", value: session.profile.title)
             LabeledContent("Quelle", value: session.source.label)
             LabeledContent("Status", value: session.status)
             if !session.watchText.isEmpty { LabeledContent("Messwert", value: session.watchText) }
@@ -212,14 +353,14 @@ struct CopilotView: View {
             LabeledContent("Modell", value: CopilotBrain.backendLabel)
             LabeledContent("Verbrauch", value: session.usageText)
         }
-        if !session.steps.isEmpty {
-            Section("Schritte") {
-                ForEach(Array(session.steps.enumerated()), id: \.offset) { i, s in
-                    Label(s, systemImage: i < session.stepIndex ? "checkmark.circle.fill" : (i == session.stepIndex ? "arrow.right.circle" : "circle"))
-                        .foregroundStyle(i < session.stepIndex ? .secondary : .primary)
+        if let offer = session.offeredTimer {
+            Section {
+                Button { Task { await model.copilotSetTimer() } } label: {
+                    Label("Timer stellen: \(offer.label), \(offer.minutes) Min", systemImage: "timer")
                 }
             }
         }
+        overrides
         Section("Zuletzt") {
             // Bei Hausaufgaben nicht anzeigen – die Beobachtung kann die Lösung enthalten („… statt 8“)
             if !session.lastObservation.isEmpty, !session.profile.verifyErrors { Text(session.lastObservation).font(.callout) }

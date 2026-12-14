@@ -20,10 +20,13 @@ struct CopilotVerdict: Decodable {
     var watch_unit: String
     /// Der nächste konkrete Mikroschritt (wird immer angezeigt).
     var next_step: String
+    /// Wartezeit im aktuellen/nächsten Schritt (Abkühlen, Gehen lassen …) – OSKAR bietet dafür einen Timer an. 0 = keine.
+    var timer_minutes: Int
+    var timer_label: String
 
     private enum K: String, CodingKey {
         case observation, steps, step_index, step_done, issue_kind, issue_confidence, issue_where, say, hint_level, next_check_s
-        case watch_label, watch_target, watch_unit, next_step
+        case watch_label, watch_target, watch_unit, next_step, timer_minutes, timer_label
     }
 
     /// Tolerant: Modelle ohne strenges JSON-Schema lassen gern Felder weg oder schreiben Zahlen als Text.
@@ -49,6 +52,8 @@ struct CopilotVerdict: Decodable {
         watch_target = num(.watch_target) ?? 0
         watch_unit = str(.watch_unit)
         next_step = str(.next_step)
+        timer_minutes = Int(num(.timer_minutes) ?? 0)
+        timer_label = str(.timer_label)
     }
 }
 
@@ -73,6 +78,8 @@ enum CopilotBrain {
         var chattiness: CopilotChattiness = .accompanying
         /// Der Nutzer hält etwas aktiv in die Kamera.
         var shown = false
+        /// Vom Nutzer festgelegt (Schritte, nächster Schritt, Messwert, eigene Anweisung) – hat Vorrang.
+        var userSet: [String] = []
     }
 
     static let schema: JSON = [
@@ -89,12 +96,14 @@ enum CopilotBrain {
             "hint_level": ["type": "integer", "description": "Stufe des Denkanstoßes in `say` (0 = keiner, 1–4)"],
             "next_check_s": ["type": "integer", "description": "In wie vielen Sekunden du spätestens wieder schauen möchtest (10–900)"],
             "next_step": ["type": "string", "description": "Der nächste konkrete Mikroschritt in höchstens ~8 Wörtern, z. B. „Zweites Ei aufschlagen und unterrühren“ – immer ausfüllen"],
+            "timer_minutes": ["type": "integer", "description": "Steht jetzt eine Warte-/Ruhezeit an (abkühlen, gehen lassen, backen, ziehen lassen, einweichen)? Dauer in Minuten, sonst 0"],
+            "timer_label": ["type": "string", "description": "Wofür der Timer ist, z. B. „Abkühlen“ – sonst leer"],
             "watch_label": ["type": "string", "description": "Messwert-Wache: was abgemessen wird (z. B. „Mehl“, „Milch“) – leer, wenn nichts zu überwachen ist"],
             "watch_target": ["type": "number", "description": "Zielwert, wie er auf der Anzeige erscheinen soll (z. B. 250) – 0 = keine Wache"],
             "watch_unit": ["type": "string", "enum": ["", "g", "kg", "ml", "l", "°C"]],
         ],
         "required": ["observation", "steps", "step_index", "step_done", "issue_kind", "issue_confidence", "issue_where",
-                     "say", "hint_level", "next_check_s", "watch_label", "watch_target", "watch_unit", "next_step"],
+                     "say", "hint_level", "next_check_s", "watch_label", "watch_target", "watch_unit", "next_step", "timer_minutes", "timer_label"],
         "additionalProperties": false,
     ]
 
@@ -121,6 +130,15 @@ enum CopilotBrain {
         - `next_step` füllst du IMMER: der nächste kleine, konkrete Handgriff (Mikroschritt), nicht der ganze Arbeitsschritt – \
         z. B. „Butter in Würfel schneiden“, dann „Butter zum Mehl geben“. Er wird groß angezeigt. Bei Hausaufgaben nur das \
         Vorgehen, nie das Ergebnis (z. B. „Auf beiden Seiten dasselbe abziehen“ statt „x = 4“).
+        - Kein Schritt darf untergehen: Die Schrittliste ist VOLLSTÄNDIG, auch passive Schritte wie Vorheizen, Abkühlen \
+        lassen, Gehen lassen, Ruhen, Einweichen, Ziehen lassen – jeweils als eigener Schritt mit Dauer. Springe mit \
+        `step_index` nie über einen Schritt hinweg; scheint der Nutzer einen Schritt auszulassen (z. B. Abkühlzeit), \
+        weise ihn darauf hin (issue_kind = error). Beginnt eine Wartezeit, setze timer_minutes und timer_label – OSKAR \
+        bietet dann einen Timer an.
+        - Ehrlich statt nett: Lobe nur, was wirklich gut ist, und sag klar, wenn etwas noch nicht reicht (Qualität, \
+        Sauberkeit, Vollständigkeit, Technik) – freundlich, aber ohne zu beschönigen, immer mit einem konkreten Kriterium, \
+        woran man „gut genug“ erkennt. Ehrliches Qualitäts-Feedback zählt wie ein Fehler (issue_kind = error) und wird \
+        auch auf ruhigeren Stufen gesagt, wenn das Ergebnis sonst leidet. Ein Schritt ist erst „fertig“, wenn er gut genug ist.
         - Sei aufmerksam und interaktiv, wo es hilft: Mengen, Zeiten, Temperaturen, Reihenfolge – aber ohne zu nerven.
         \(english ? "- Antworte in `say` auf Englisch." : "- Antworte in `say` auf Deutsch.")
         - \(c.chattiness.prompt)
@@ -143,6 +161,9 @@ enum CopilotBrain {
         if let v = c.verifying {
             t += "\nEin schneller erster Blick meinte, hier sei ein Fehler: „\(v)“. Prüfe das gründlich selbst nach (rechne nach, lies genau). " +
                  "Ist es wirklich falsch, formuliere den Hinweis; ist es doch richtig oder unklar, setze issue_kind auf none und say leer.\n"
+        }
+        if !c.userSet.isEmpty {
+            t += "\nVom Nutzer festgelegt (hat Vorrang, nicht ändern – richte dich danach):\n" + c.userSet.map { "- \($0)" }.joined(separator: "\n") + "\n"
         }
         if c.shown {
             t += "\nDer Nutzer hält dir gerade AKTIV etwas in die Kamera hin (im Vordergrund, meist in der Hand) und will, dass du darauf eingehst. " +
@@ -277,5 +298,37 @@ extension CopilotBrain {
         }
         let usage = json?["usage"]
         return (verdict, usage?["prompt_tokens"]?.int ?? 0, usage?["completion_tokens"]?.int ?? 0)
+    }
+}
+
+// MARK: - Reine Textanfrage (z. B. Rezept aus Seitentext)
+
+extension CopilotBrain {
+    static func text(_ prompt: String) async throws -> String {
+        switch backend {
+        case .claude:
+            var client = ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.fastModel)
+            client.effort = "low"
+            let r = try await client.send(system: "Du extrahierst Daten exakt und wortgetreu.",
+                                          messages: [["role": "user", "content": .string(prompt)]], maxTokens: 8000)
+            return ClaudeClient.text(of: r)
+        case .kit:
+            try await chooseKitModels()
+            let model = await kitModels.fast
+            let base = Prefs.kitBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            guard let url = URL(string: base + "/chat/completions") else { throw BrainError.noBackend }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 120
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(Keychain.get("kitToolboxKey"))", forHTTPHeaderField: "Authorization")
+            let body: JSON = ["model": .string(model), "max_tokens": 8000,
+                              "messages": [["role": "user", "content": .string(prompt)]]]
+            req.httpBody = try body.data()
+            let (data, _) = try await URLSession.shared.data(for: req)
+            return (try? JSON.parse(data))?["choices"]?.array?.first?["message"]?["content"]?.string ?? ""
+        case nil:
+            throw BrainError.noBackend
+        }
     }
 }

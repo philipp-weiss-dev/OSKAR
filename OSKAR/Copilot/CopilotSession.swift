@@ -22,7 +22,8 @@ final class CopilotSession {
             if !intervalManual { checkInterval = profile.defaultInterval(chattiness) }
         }
     }
-    private(set) var goal = ""
+    /// Ziel – vom Nutzer jederzeit änderbar.
+    var goal = ""
     private(set) var source: CopilotSourceChoice = .screen
     private(set) var status = ""
     private(set) var lastObservation = ""
@@ -39,7 +40,22 @@ final class CopilotSession {
     /// Laufende Messwert-Wache („Mehl: 180 / 250 g“) für die Anzeige.
     private(set) var watchText = ""
     /// Der nächste Mikroschritt – immer sichtbar.
-    private(set) var nextStep = ""
+    /// Vom Modell vorgeschlagen bzw. vom Nutzer festgelegt (`manualNextStep` hat Vorrang).
+    private(set) var autoNextStep = ""
+    var manualNextStep: String?
+    var nextStep: String { manualNextStep ?? autoNextStep }
+    /// Schritte vom Nutzer bearbeitet → das Modell überschreibt sie nicht mehr.
+    private(set) var stepsManual = false
+    /// Messwert-Wache vom Nutzer gesetzt → das Modell ändert/beendet sie nicht.
+    private(set) var watchManual = false
+    /// Angebotener Timer für eine Wartezeit (Abkühlen …) – „ja“ oder der Knopf stellt ihn.
+    private(set) var offeredTimer: (minutes: Int, label: String)?
+    /// Rezept von einem Link – exakt übernommen, Schritte gelten als vom Nutzer festgelegt.
+    private(set) var recipe: CopilotRecipe?
+    /// Bereits angebotene Wartezeiten (nicht zweimal fragen).
+    @ObservationIgnored private var offeredLabels: Set<String> = []
+    /// Von Hand überschriebene Einstellungen (je Aufgabe gemerkt).
+    var tuning = CopilotTuning() { didSet { if active { tuning.save(for: profile) } } }
     /// Sekunden zwischen zwei Blicken (mind. 1). Standard je Modus, manuell änderbar (wird je Aufgabe gemerkt).
     var checkInterval: TimeInterval = 30 {
         didSet {
@@ -115,7 +131,9 @@ final class CopilotSession {
         self.chattiness = CopilotChattiness.saved(for: profile)
         if let manual = profile.manualInterval { intervalManual = true; checkInterval = manual }
         else { intervalManual = false; checkInterval = profile.defaultInterval(chattiness) }
-        nextStep = ""
+        autoNextStep = ""; manualNextStep = nil; stepsManual = false; watchManual = false
+        offeredTimer = nil; offeredLabels = []; recipe = nil
+        tuning = CopilotTuning.saved(for: profile)
         self.goal = goal
         self.source = source
         source.save(for: profile.id)
@@ -167,7 +185,7 @@ final class CopilotSession {
 
     /// Niemand mehr da → von selbst aufhören (Kamera: 5 Min ohne Person, Bildschirm: 10 Min ohne Eingabe).
     private func autoStopIfAbandoned(_ s: SceneEye.Snapshot, now: Date) -> Bool {
-        let quiet = source.isScreen ? 600.0 : 300.0
+        let quiet = tuning.autoStopMinutes.map { $0 * 60 } ?? (source.isScreen ? 600.0 : 300.0)
         let last = max(source.isScreen ? s.activeAt : s.personAt, startedAt)
         guard now.timeIntervalSince(last) > quiet else { return false }
         let text = stop(silently: true)
@@ -198,12 +216,12 @@ final class CopilotSession {
         }
         let minGap = max(1, min(chattiness.minInterval(profile), checkInterval))
         guard since >= minGap || now >= nextRoutine && since >= min(3, checkInterval) else { return nil }
-        if s.activitySinceCheck, calm >= chattiness.settle(profile), s.change > 0.03 {
+        if s.activitySinceCheck, calm >= effSettle, s.change > 0.03 {
             return source.isScreen ? "Eingabepause nach Aktivität – etwas ist vermutlich fertig" : "Aktivität hat aufgehört – Schritt vermutlich fertig"
         }
         if s.change > 0.12, calm >= 1 { return "Das Bild hat sich deutlich verändert" }
         if let p = pendingIssue, now >= p.recheckAt { return "Nachsehen, ob der zuvor gesehene Fehler noch da ist" }
-        if profile.stuck > 0, !stuckReported, calm >= profile.stuck, since >= profile.stuck,
+        if effStuck > 0, !stuckReported, calm >= effStuck, since >= effStuck,
            source.isScreen || now.timeIntervalSince(s.personAt) < 10 {
             stuckReported = true
             return "Schon lange keine Bewegung/Eingabe, aber die Person ist da – vielleicht festgefahren"
@@ -236,8 +254,9 @@ final class CopilotSession {
         defer { inFlight = false; looking = false }
         SwarmSignal.shared.pulse(0.35)
         let crisp = profile.crisp
+        let blur = tuning.blurFaces ?? true
         guard let image = await Task.detached(priority: .userInitiated, operation: {
-            SceneEye.upload(frame, crisp: crisp, blurFaces: true)
+            SceneEye.upload(frame, crisp: crisp, blurFaces: blur)
         }).value else { return nil }
         eye.markChecked()
         lastCheck = Date()
@@ -246,13 +265,14 @@ final class CopilotSession {
         var context = CopilotBrain.Context(
             profile: profile, goal: goal, isScreen: source.isScreen, steps: steps, stepIndex: stepIndex,
             observations: observations, hints: hints, minutes: Int(Date().timeIntervalSince(startedAt) / 60),
-            reason: reason, question: question, verifying: nil, chattiness: chattiness, shown: reason == Self.shownReason)
+            reason: reason, question: question, verifying: nil, chattiness: chattiness, shown: reason == Self.shownReason,
+            userSet: userSetNotes)
         do {
-            let strong = question != nil && profile.verifyErrors
+            let strong = question != nil && effVerify
             var (v, i, o) = try await CopilotBrain.look(context, imageBase64: image, strong: strong)
             tokensIn += i; tokensOut += o; looks += 1
             // Fehler beim schnellen Blick → mit dem starken Modell nachprüfen, bevor etwas gesagt wird
-            if profile.verifyErrors, !strong, v.issue_kind == "error", v.issue_confidence >= 0.6 {
+            if effVerify, !strong, v.issue_kind == "error", v.issue_confidence >= 0.6 {
                 context.verifying = v.issue_where + (v.say.isEmpty ? "" : " – \(v.say)")
                 let (v2, i2, o2) = try await CopilotBrain.look(context, imageBase64: image, strong: true)
                 tokensIn += i2; tokensOut += o2; looks += 1
@@ -274,6 +294,7 @@ final class CopilotSession {
                 noteSpoken(text, level: v.hint_level)
                 await speak?(text, urgent)
             }
+            await offerTimer(v)
         } catch {
             status = error.localizedDescription
             if case CopilotBrain.BrainError.noBackend = error {
@@ -294,7 +315,7 @@ final class CopilotSession {
         guard w.target > 0, value > 0 else { return }
         if value >= w.target * 0.995 {
             let over = value > w.target * 1.06 ? " – schon etwas drüber" : ""
-            watch = nil
+            watch = nil; watchManual = false
             eye?.watch(unit: nil)
             Task { await speak?("Stopp, \(Self.number(w.target)) \(Self.unitWord(w.unit))\(over)!", true) }
             lastSpoke = now
@@ -315,9 +336,10 @@ final class CopilotSession {
     }
 
     private func apply(_ v: CopilotVerdict) {
-        if !v.steps.isEmpty { steps = v.steps }
-        // Messwert-Wache setzen/beenden (nur Kamera)
-        if !source.isScreen, v.watch_target > 0, !v.watch_unit.isEmpty {
+        if !v.steps.isEmpty, !stepsManual { steps = v.steps }
+        // Messwert-Wache setzen/beenden (nur Kamera; eine vom Nutzer gesetzte bleibt)
+        if watchManual {
+        } else if !source.isScreen, v.watch_target > 0, !v.watch_unit.isEmpty {
             if watch?.target != v.watch_target || watch?.unit != v.watch_unit {
                 watch = (v.watch_label, v.watch_target, v.watch_unit, Date(), false)
                 eye?.watch(unit: v.watch_unit)
@@ -327,14 +349,20 @@ final class CopilotSession {
             eye?.watch(unit: nil)
             watchText = ""
         }
-        if v.step_index >= 0 { stepIndex = min(v.step_index, max(0, steps.count)) }
+        if v.step_index >= 0 {
+            // Nie mehr als einen Schritt pro Blick weiter – so geht kein Schritt (z. B. Abkühlzeit) unbemerkt unter
+            let newIndex = min(v.step_index, max(0, steps.count), stepIndex + 1)
+            // Ein von Hand festgelegter nächster Schritt gilt, bis es zum nächsten Schritt weitergeht
+            if newIndex > stepIndex || v.step_done { manualNextStep = nil }
+            stepIndex = newIndex
+        } else if v.step_done { manualNextStep = nil }
         if !v.observation.isEmpty {
             lastObservation = v.observation
             observations.append(v.observation)
             if observations.count > 6 { observations.removeFirst() }
         }
-        if !v.next_step.isEmpty { nextStep = v.next_step }
-        else if stepIndex < steps.count { nextStep = steps[stepIndex] }
+        if !v.next_step.isEmpty { autoNextStep = v.next_step }
+        else if stepIndex < steps.count { autoNextStep = steps[stepIndex] }
         // Takt der Blicke: eigener Abstand gilt fest; beim Standard darf das Modell in Wartephasen verlängern (Teig geht)
         if intervalManual {
             nextRoutine = lastCheck.addingTimeInterval(checkInterval)
@@ -344,24 +372,108 @@ final class CopilotSession {
         }
     }
 
+    // MARK: Timer für Wartezeiten
+
+    /// Wartezeit erkannt (Abkühlen, Gehen lassen …) → einmal einen Timer anbieten. Antwort „ja“ stellt ihn (AppModel).
+    private func offerTimer(_ v: CopilotVerdict) async {
+        guard v.timer_minutes > 0, v.timer_minutes <= 600 else { return }
+        let label = v.timer_label.isEmpty ? "Wartezeit" : v.timer_label
+        let key = label.lowercased() + "\(v.timer_minutes)"
+        guard !offeredLabels.contains(key) else { return }
+        offeredLabels.insert(key)
+        offeredTimer = (v.timer_minutes, label)
+        let text = "\(label): \(v.timer_minutes) Minuten. Soll ich dir einen Timer stellen?"
+        lastSpoke = Date()
+        await speak?(text, false)
+    }
+
+    /// Angebotenen Timer annehmen oder verwerfen. Liefert das Angebot zum Stellen.
+    func takeOfferedTimer() -> (minutes: Int, label: String)? {
+        defer { offeredTimer = nil }
+        return offeredTimer
+    }
+
+    // MARK: Von Hand überschreiben
+
+    var effSettle: TimeInterval { tuning.settle ?? chattiness.settle(profile) }
+    var effCooldown: TimeInterval { tuning.cooldown ?? chattiness.cooldown(profile) }
+    var effSelfCorrection: TimeInterval { tuning.selfCorrection ?? profile.selfCorrection }
+    var effVerify: Bool { tuning.verifyErrors ?? profile.verifyErrors }
+    var effStuck: TimeInterval { tuning.stuck ?? profile.stuck }
+
+    /// Schritte von Hand setzen (Reihenfolge, Text, hinzufügen, löschen) – das Modell übernimmt sie.
+    func setSteps(_ list: [String]) {
+        steps = list.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        stepsManual = true
+        stepIndex = min(stepIndex, steps.count)
+    }
+
+    /// Aktuellen Schritt von Hand setzen („da bin ich gerade“).
+    func setCurrentStep(_ i: Int) {
+        stepIndex = max(0, min(i, steps.count))
+        manualNextStep = nil
+        autoNextStep = stepIndex < steps.count ? steps[stepIndex] : ""
+    }
+
+    /// Schritte wieder dem Modell überlassen.
+    func releaseSteps() { stepsManual = false; recipe = nil }
+
+    /// Rezept-Link laden und exakt übernehmen (Schritte wörtlich, Zutaten als feste Vorgabe fürs Modell).
+    func loadRecipe(_ url: URL) async throws -> CopilotRecipe {
+        let r = try await CopilotRecipe.load(url)
+        recipe = r
+        if !r.title.isEmpty { goal = r.title }
+        setSteps(r.steps)
+        setCurrentStep(0)
+        return r
+    }
+
+    /// Messwert-Wache von Hand (z. B. „Mehl, 250 g“). Bleibt, bis sie erreicht oder gelöscht ist.
+    func setWatch(label: String, target: Double, unit: String) {
+        guard target > 0, !unit.isEmpty, !source.isScreen else { return }
+        watch = (label, target, unit, Date(), false)
+        watchManual = true
+        eye?.watch(unit: unit)
+        watchText = "\(label): – / \(Self.number(target)) \(unit)"
+    }
+
+    func clearWatch() {
+        watch = nil; watchManual = false
+        eye?.watch(unit: nil)
+        watchText = ""
+    }
+
+    var watchTarget: (label: String, target: Double, unit: String)? { watch.map { ($0.label, $0.target, $0.unit) } }
+
+    /// Hinweise ans Modell, was der Nutzer selbst festgelegt hat.
+    private var userSetNotes: [String] {
+        var n: [String] = []
+        if let r = recipe { n.append(r.promptNote) }
+        if stepsManual { n.append("Die Schrittliste ist festgelegt\(recipe != nil ? " (wörtlich aus dem Rezept)" : " (vom Nutzer)") – gib in `steps` nichts zurück, ändere sie nicht.") }
+        if let m = manualNextStep { n.append("Nächster Schritt laut Nutzer: „\(m)“.") }
+        if watchManual, let w = watch { n.append("Messwert-Wache vom Nutzer: \(w.label) \(Self.number(w.target)) \(w.unit).") }
+        if let x = tuning.extraInstruction?.trimmingCharacters(in: .whitespacesAndNewlines), !x.isEmpty { n.append("Anweisung des Nutzers: \(x)") }
+        return n
+    }
+
     /// Takt: Soll OSKAR das jetzt sagen? Liefert Text und ob es dringend ist.
     private func decide(_ v: CopilotVerdict) -> (String, Bool)? {
         let now = Date()
         let say = v.say.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cooldown = chattiness.cooldown(profile)
+        let cooldown = effCooldown
         let cooled = now.timeIntervalSince(lastSpoke) >= cooldown
         switch v.issue_kind {
         case "safety" where v.issue_confidence >= 0.5:
             return say.isEmpty ? nil : (say, true)
         case "error" where v.issue_confidence >= 0.75:
             guard !say.isEmpty, chattiness != .onAsk else { return nil }
-            guard profile.selfCorrection > 0 else { return cooled ? (say, false) : nil }
+            guard effSelfCorrection > 0 else { return cooled ? (say, false) : nil }
             // Selbstkorrektur abwarten: erst ansprechen, wenn der Fehler beim Nachsehen noch da ist
             guard let p = pendingIssue else {
-                pendingIssue = (now, now.addingTimeInterval(profile.selfCorrection), false)
+                pendingIssue = (now, now.addingTimeInterval(effSelfCorrection), false)
                 return nil
             }
-            if !p.hinted, now.timeIntervalSince(p.since) >= profile.selfCorrection * 0.8 {
+            if !p.hinted, now.timeIntervalSince(p.since) >= effSelfCorrection * 0.8 {
                 pendingIssue = (p.since, now.addingTimeInterval(40), true)
                 return (say, false)
             }

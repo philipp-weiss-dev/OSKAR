@@ -53,6 +53,10 @@ struct CopilotProfile: Identifiable, Hashable {
         guidance: """
         Du begleitest jemanden beim Backen oder Kochen. Wenn das Ziel ein Gericht nennt und noch keine Schritte bekannt sind,
         stell eine sinnvolle Schrittliste auf (kurze Schritte, mit Mengen, wo üblich) und gib sie in `steps` zurück.
+        Beurteile die QUALITÄT, nicht nur ob etwas getan wurde: Teig glatt und elastisch oder noch rissig/klebrig,
+        Eischnee steif, Butter wirklich weich, Farbe/Bräunung, Konsistenz, Größe der Stücke. Ist etwas noch nicht gut genug,
+        sag es ehrlich und konkret mit Kriterium und Dauer („Noch nicht ganz – knete noch drei, vier Minuten, bis er glatt ist
+        und beim Eindrücken zurückfedert.“) und markiere den Schritt NICHT als fertig.
         Achte darauf, welcher Schritt gerade erledigt wurde. Ist ein Schritt fertig: kurz bestätigen und den nächsten
         Schritt nennen („Schön glatt. Als Nächstes die Eier einzeln unterrühren.“). Weise auf Fehler hin, die das Ergebnis
         verderben (falsche Zutat, Menge deutlich daneben, Reihenfolge wichtig). Sicherheit hat Vorrang: offene Flamme oder
@@ -144,4 +148,35 @@ enum CopilotChattiness: Int, CaseIterable, Identifiable {
     }
 
     func save(for profile: CopilotProfile) { UserDefaults.standard.set(rawValue, forKey: "copilotLevel.\(profile.id)") }
+}
+
+/// Von Hand überschriebene Einstellungen einer Aufgabe (nil = Standard). Wird je Aufgabe gemerkt.
+struct CopilotTuning: Codable, Equatable {
+    /// Ruhe nach Aktivität, bis ein Schritt als fertig gilt (s).
+    var settle: Double?
+    /// Mindestabstand zwischen zwei Kommentaren (s).
+    var cooldown: Double?
+    /// So lange warten, ob ein Fehler selbst bemerkt wird (s, 0 = sofort ansprechen).
+    var selfCorrection: Double?
+    /// Fehler mit dem starken Modell nachprüfen.
+    var verifyErrors: Bool?
+    /// Festhängen nach so vielen Sekunden Stillstand ansprechen (0 = nie).
+    var stuck: Double?
+    /// Von selbst aufhören nach so vielen Minuten ohne Person/Eingabe.
+    var autoStopMinutes: Double?
+    /// Gesichter vor dem Upload verpixeln.
+    var blurFaces: Bool?
+    /// Zusätzliche Anweisung an OSKAR für diese Aufgabe („sprich mich mit Namen an“, „Mengen immer in Tassen“ …).
+    var extraInstruction: String?
+
+    var isEmpty: Bool { self == CopilotTuning() }
+
+    static func saved(for profile: CopilotProfile) -> CopilotTuning {
+        guard let d = UserDefaults.standard.data(forKey: "copilotTuning.\(profile.id)") else { return CopilotTuning() }
+        return (try? JSONDecoder().decode(CopilotTuning.self, from: d)) ?? CopilotTuning()
+    }
+
+    func save(for profile: CopilotProfile) {
+        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "copilotTuning.\(profile.id)") }
+    }
 }

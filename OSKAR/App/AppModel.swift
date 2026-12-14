@@ -1791,7 +1791,18 @@ final class AppModel {
         try await CopilotSession.shared.start(profile: profile, goal: goal, source: source)
         lines.append(.init(role: .system, text: "Mitschauen: \(profile.title)\(goal.isEmpty ? "" : " – \(goal)") · \(source.label)"))
         if handsFree, !voiceMode { startConversation() }
-        let hello = profile.greeting
+        var hello = profile.greeting
+        // Rezept-Link im Ziel → exakt übernehmen
+        if let url = CopilotRecipe.link(in: goal) {
+            status = "Lade Rezept …"
+            do {
+                let r = try await CopilotSession.shared.loadRecipe(url)
+                hello = "Rezept übernommen: „\(r.title)“, \(r.ingredients.count) Zutaten, \(r.steps.count) Schritte – genau wie auf der Seite. Los geht's mit: \(r.steps.first ?? "")"
+            } catch {
+                hello = "\(error.localizedDescription) Ich schaue trotzdem mit."
+            }
+            status = ""
+        }
         lines.append(.init(role: .oskar, text: hello))
         if speak { await SpeechOutput.shared.speak(hello) }
     }
@@ -1840,6 +1851,17 @@ final class AppModel {
             if speak { await SpeechOutput.shared.speak(bye) }
             return bye
         }
+        // Angebotener Timer („Abkühlen: 20 Minuten. Soll ich dir einen Timer stellen?“) → „ja“ / „nein“
+        if session.active, session.offeredTimer != nil {
+            let t = text.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted.union(.whitespaces))
+            if t.range(of: #"^(ja|jo|jep|gerne?|bitte|ok(ay)?|klar|mach( das| mal)?|ja,? bitte|ja gerne|stell (ihn|den timer)|yes)\b"#, options: .regularExpression) != nil {
+                return await copilotSetTimer(speak: speak)
+            }
+            if t.range(of: #"^(nein|nee|nö|nicht nötig|brauch ich nicht|no)\b"#, options: .regularExpression) != nil {
+                _ = session.takeOfferedTimer()
+                return await copilotReply("Okay, kein Timer.", speak)
+            }
+        }
         if session.active, let level = CopilotSession.matchChattiness(text, current: session.chattiness) {
             session.chattiness = level
             let reply: String
@@ -1870,6 +1892,15 @@ final class AppModel {
         } catch {
             return await copilotReply(error.localizedDescription, speak)
         }
+    }
+
+    /// Den vom Mitschauen angebotenen Timer stellen.
+    @discardableResult
+    func copilotSetTimer(speak: Bool = true) async -> String {
+        guard let offer = CopilotSession.shared.takeOfferedTimer() else { return "" }
+        let req = AlarmControl.TimerRequest(minutes: offer.minutes)
+        let result = await Self.direct("manage_alarms", ["action": "set", "time": .string("in \(offer.minutes) min")]) { await AlarmControl.runTimer(req) }
+        return await copilotReply("\(offer.label): \(result)", speak)
     }
 
     private func copilotReply(_ reply: String, _ speak: Bool) async -> String {

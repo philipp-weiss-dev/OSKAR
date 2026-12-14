@@ -203,6 +203,15 @@ struct RootView: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(.white.opacity(0.08), in: Capsule())
+            if let offer = copilot.offeredTimer {
+                Button { Task { await model.copilotSetTimer() } } label: {
+                    Label("Timer: \(offer.label), \(offer.minutes) Min", systemImage: "timer")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.plain).foregroundStyle(accent)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(.white.opacity(0.08), in: Capsule())
+            }
             // Nächster Mikroschritt – groß, damit man ihn aus der Entfernung lesen kann (Küche, Schreibtisch)
             if !copilot.nextStep.isEmpty {
                 HStack(spacing: 8) {
