@@ -1840,6 +1840,17 @@ final class AppModel {
             if speak { await SpeechOutput.shared.speak(bye) }
             return bye
         }
+        if session.active, let level = CopilotSession.matchChattiness(text, current: session.chattiness) {
+            session.chattiness = level
+            let reply: String
+            switch level {
+            case .onAsk: reply = "Okay, ich sag nur noch was, wenn du fragst – oder wenn's gefährlich wird."
+            case .reserved: reply = "Okay, ich halte mich zurück und melde mich nur bei Fehlern."
+            case .accompanying: reply = "Okay, ich sag bei fertigen Schritten kurz was."
+            case .commentator: reply = "Alles klar, ich kommentiere jeden Schritt."
+            }
+            return await copilotReply(reply, speak)
+        }
         guard let m = CopilotSession.matchStart(text) else { return nil }
         let source: CopilotSourceChoice
         #if os(macOS)

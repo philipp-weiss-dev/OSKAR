@@ -155,6 +155,24 @@ Der wichtigste Teil für „fühlt sich menschlich an“:
 - **Leise Signale statt Worte:** Der Schwarm zeigt „schaut gerade hin“ (kurzes Aufleuchten) – zugleich ehrlicher
   Hinweis, dass ein Bild verschickt wird. Ein leises „mhm“ (vorhandene Rückmeldelaute) bei Schrittende ohne Kommentar.
 
+### Gesprächigkeit (einstellbar, je Profil gemerkt, auch per Sprache)
+
+| Stufe | OSKAR sagt von sich aus |
+|---|---|
+| Nur auf Frage | nichts – außer Gefahr, Fragen, Hingehaltenem |
+| Zurückhaltend | + Fehler, langes Festhängen |
+| Begleitend | + kurzer Kommentar mit nächstem Schritt, wenn ein Schritt fertig ist |
+| Kommentator | bestätigt jeden Schritt in 2–6 Wörtern, schaut öfter hin |
+
+### Hingehaltenes und Messwerte
+
+- **Etwas in die Kamera halten** (Hand nah an der Kamera, ruhig, Bild verändert): OSKAR schaut sofort hin und geht darauf
+  ein – Feedback zur Aufgabe, Infos zur Zutat (was, wie viel im Rezept, worauf achten).
+- **Messwert-Wache:** Hat ein Schritt eine Menge/Temperatur und ist eine Anzeige zu sehen, setzt das Modell einen Zielwert;
+  das lokale Auge liest die Anzeige ~2× pro Sekunde selbst ab (Texterkennung auf dem Gerät). Bei ~85 % „Gleich da“,
+  am Ziel sofort „Stopp, 250 Gramm!“ – ohne Modell, ohne Verzögerung. Lässt sich die Anzeige lokal nicht lesen,
+  schaut das Modell alle ~5 s selbst drauf.
+
 ## 5. Kamera
 
 - **Auswahl:** eingebaute Kamera, angeschlossene USB-Kamera, **iPhone als Continuity-Kamera** und – besonders

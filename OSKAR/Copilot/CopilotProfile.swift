@@ -76,3 +76,53 @@ struct CopilotProfile: Identifiable, Hashable {
 
     static func byID(_ id: String) -> CopilotProfile { all.first { $0.id == id } ?? .free }
 }
+
+/// Wie stark OSKAR beim Mitschauen von sich aus spricht. Sicherheitswarnungen, Antworten auf Fragen und
+/// Hingehaltenes („schau mal, die Zutat“) gibt es auf jeder Stufe.
+enum CopilotChattiness: Int, CaseIterable, Identifiable {
+    case onAsk = 0, reserved, accompanying, commentator
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .onAsk: "Nur auf Frage"
+        case .reserved: "Zurückhaltend"
+        case .accompanying: "Begleitend"
+        case .commentator: "Kommentator"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .onAsk: "Spricht nur, wenn du fragst, etwas hinhältst oder es gefährlich wird."
+        case .reserved: "Dazu Fehler und wenn du lange festhängst."
+        case .accompanying: "Dazu bei fertigen Schritten ein kurzer Kommentar mit dem nächsten Schritt."
+        case .commentator: "Bestätigt jeden Schritt kurz („Eier sind drin.“) und schaut öfter hin."
+        }
+    }
+
+    /// Mindestabstand zwischen zwei Kommentaren (Sekunden), Faktor für Blickabstand und Ruhezeit.
+    func cooldown(_ p: CopilotProfile) -> TimeInterval { self == .commentator ? 6 : p.cooldown }
+    func minInterval(_ p: CopilotProfile) -> TimeInterval { self == .commentator ? max(5, p.minInterval * 0.6) : p.minInterval }
+    func settle(_ p: CopilotProfile) -> TimeInterval { self == .commentator ? max(1.5, p.settle * 0.6) : p.settle }
+
+    var prompt: String {
+        switch self {
+        case .onAsk:
+            return "Gesprächigkeit „Nur auf Frage“: Lass `say` leer, außer bei Gefahr, einer Frage oder wenn dir etwas hingehalten wird."
+        case .reserved:
+            return "Gesprächigkeit „Zurückhaltend“: Sprich nur bei Fehlern, Gefahr, langem Festhängen, Fragen oder Hingehaltenem – keine Kommentare zu fertigen Schritten."
+        case .accompanying:
+            return "Gesprächigkeit „Begleitend“: Bei einem fertigen Schritt ein kurzer Kommentar mit dem nächsten Schritt; sonst wie üblich zurückhaltend."
+        case .commentator:
+            return "Gesprächigkeit „Kommentator“: Bestätige JEDEN erkennbar erledigten Schritt sofort mit einer sehr kurzen Bemerkung (2–6 Wörter, z. B. „Eier sind drin.“, „Zeile passt.“), bei Bedarf mit dem nächsten Schritt. Abwechslungsreich, nicht immer gleich, kein Dauerlob."
+        }
+    }
+
+    static func saved(for profile: CopilotProfile) -> CopilotChattiness {
+        if let raw = UserDefaults.standard.object(forKey: "copilotLevel.\(profile.id)") as? Int, let c = CopilotChattiness(rawValue: raw) { return c }
+        return profile.id == CopilotProfile.free.id ? .reserved : .accompanying
+    }
+
+    func save(for profile: CopilotProfile) { UserDefaults.standard.set(rawValue, forKey: "copilotLevel.\(profile.id)") }
+}

@@ -12,6 +12,7 @@ struct CopilotView: View {
     @State private var cameras: [AVCaptureDevice] = []
     @State private var windows: [(id: UInt32, title: String)] = []
     @State private var handsFree = true
+    @State private var level = CopilotChattiness.saved(for: .homework)
     @State private var error: String?
     @State private var starting = false
     private let glow = Color(red: 0.42, green: 0.72, blue: 1)
@@ -35,6 +36,7 @@ struct CopilotView: View {
         .task { await loadSources() }
         .onChange(of: profileID) { _, id in
             if let saved = CopilotSourceChoice.saved(for: id) { source = saved }
+            level = CopilotChattiness.saved(for: CopilotProfile.byID(id))
         }
     }
 
@@ -69,6 +71,10 @@ struct CopilotView: View {
         }
 
         Section {
+            chattinessPicker($level)
+        } header: { Text("Wie viel soll ich von mir aus sagen?") } footer: { Text(level.detail + " Ändern geht auch per Sprache: „kommentier mehr“, „sei ruhiger“, „nur wenn ich frage“.") }
+
+        Section {
             Toggle("Freihändig (Gesprächsmodus)", isOn: $handsFree)
             Button {
                 Task { await start() }
@@ -76,7 +82,7 @@ struct CopilotView: View {
             .disabled(source == nil || starting)
             if let error { Text(error).font(.footnote).foregroundStyle(.red) }
         } footer: {
-            Text("Ich schaue nur an wichtigen Momenten genauer hin (Schritt fertig, etwas verändert, auf Frage) und schicke dann ein einzelnes Bild an Claude – Gesichter werden vorher verpixelt, nichts wird gespeichert. Sag „schau mal“, „ist das richtig?“ oder „und jetzt?“, wenn du etwas wissen willst.")
+            Text("Halte mir etwas in die Kamera (ein Blatt, eine Zutat), dann gehe ich direkt darauf ein. Ich schaue nur an wichtigen Momenten genauer hin (Schritt fertig, etwas verändert, auf Frage, Hingehaltenes) und schicke dann ein einzelnes Bild an Claude – Gesichter werden vorher verpixelt, nichts wird gespeichert. Sag „schau mal“, „ist das richtig?“ oder „und jetzt?“, wenn du etwas wissen willst.")
         }
     }
 
@@ -116,12 +122,20 @@ struct CopilotView: View {
         guard let source else { return }
         starting = true; error = nil
         defer { starting = false }
+        level.save(for: CopilotProfile.byID(profileID))
         do {
             try await model.startCopilot(profile: CopilotProfile.byID(profileID), goal: goal, source: source, handsFree: handsFree)
             dismiss()
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private func chattinessPicker(_ value: Binding<CopilotChattiness>) -> some View {
+        Picker("Gesprächigkeit", selection: value) {
+            ForEach(CopilotChattiness.allCases) { c in Text(c.title).tag(c) }
+        }
+        .pickerStyle(.segmented)
     }
 
     // MARK: Läuft
@@ -142,6 +156,8 @@ struct CopilotView: View {
             LabeledContent("Aufgabe", value: session.profile.title + (session.goal.isEmpty ? "" : " – \(session.goal)"))
             LabeledContent("Quelle", value: session.source.label)
             LabeledContent("Status", value: session.status)
+            if !session.watchText.isEmpty { LabeledContent("Messwert", value: session.watchText) }
+            chattinessPicker(Binding(get: { session.chattiness }, set: { session.chattiness = $0 }))
             LabeledContent("Modell", value: CopilotBrain.backendLabel)
             LabeledContent("Verbrauch", value: session.usageText)
         }

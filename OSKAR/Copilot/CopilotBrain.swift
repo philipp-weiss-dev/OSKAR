@@ -14,9 +14,14 @@ struct CopilotVerdict: Decodable {
     var say: String
     var hint_level: Int
     var next_check_s: Int
+    /// Messwert-Wache: Zielwert auf einer Anzeige (Waage, Thermometer, Messbecher) – 0 = keine.
+    var watch_label: String
+    var watch_target: Double
+    var watch_unit: String
 
     private enum K: String, CodingKey {
         case observation, steps, step_index, step_done, issue_kind, issue_confidence, issue_where, say, hint_level, next_check_s
+        case watch_label, watch_target, watch_unit
     }
 
     /// Tolerant: Modelle ohne strenges JSON-Schema lassen gern Felder weg oder schreiben Zahlen als Text.
@@ -38,6 +43,9 @@ struct CopilotVerdict: Decodable {
         say = str(.say)
         hint_level = Int(num(.hint_level) ?? 0)
         next_check_s = Int(num(.next_check_s) ?? 60)
+        watch_label = str(.watch_label)
+        watch_target = num(.watch_target) ?? 0
+        watch_unit = str(.watch_unit)
     }
 }
 
@@ -59,6 +67,9 @@ enum CopilotBrain {
         var question: String?
         /// Zweiter Blick: Der schnelle Blick meldete einen Fehler – bitte gründlich nachprüfen.
         var verifying: String?
+        var chattiness: CopilotChattiness = .accompanying
+        /// Der Nutzer hält etwas aktiv in die Kamera.
+        var shown = false
     }
 
     static let schema: JSON = [
@@ -74,9 +85,12 @@ enum CopilotBrain {
             "say": ["type": "string", "description": "Was du jetzt sagen würdest – kurz, gesprochen, natürlich. Leer, wenn Schweigen besser ist"],
             "hint_level": ["type": "integer", "description": "Stufe des Denkanstoßes in `say` (0 = keiner, 1–4)"],
             "next_check_s": ["type": "integer", "description": "In wie vielen Sekunden du spätestens wieder schauen möchtest (10–900)"],
+            "watch_label": ["type": "string", "description": "Messwert-Wache: was abgemessen wird (z. B. „Mehl“, „Milch“) – leer, wenn nichts zu überwachen ist"],
+            "watch_target": ["type": "number", "description": "Zielwert, wie er auf der Anzeige erscheinen soll (z. B. 250) – 0 = keine Wache"],
+            "watch_unit": ["type": "string", "enum": ["", "g", "kg", "ml", "l", "°C"]],
         ],
         "required": ["observation", "steps", "step_index", "step_done", "issue_kind", "issue_confidence", "issue_where",
-                     "say", "hint_level", "next_check_s"],
+                     "say", "hint_level", "next_check_s", "watch_label", "watch_target", "watch_unit"],
         "additionalProperties": false,
     ]
 
@@ -96,7 +110,13 @@ enum CopilotBrain {
         Sprich die Person direkt an (du).
         - Sicherheit (`issue_kind` = safety) nur bei echter Gefahr, dann deutlich und sofort.
         - Ist das Bild unscharf, dunkel oder zeigt es nicht die Tätigkeit, sag nichts und beschreibe es in `observation`.
+        - Messwert-Wache: Geht es im aktuellen Schritt um eine Menge oder Temperatur und ist eine Anzeige zu sehen \
+        (Küchenwaage, Thermometer, digitale Anzeige), setze watch_label/watch_target/watch_unit auf den Zielwert, \
+        so wie er auf der Anzeige erscheinen wird (bei Waage mit Schüssel: Tara beachten – Zielwert ist die Gesamtanzeige, \
+        falls nicht genullt). Die App liest die Anzeige dann selbst ab und sagt rechtzeitig „Stopp“. Sonst 0 bzw. leer.
+        - Sei aufmerksam und interaktiv, wo es hilft: Mengen, Zeiten, Temperaturen, Reihenfolge – aber ohne zu nerven.
         \(english ? "- Antworte in `say` auf Englisch." : "- Antworte in `say` auf Deutsch.")
+        - \(c.chattiness.prompt)
 
         \(Emotion.promptHint)
         """
@@ -116,6 +136,12 @@ enum CopilotBrain {
         if let v = c.verifying {
             t += "\nEin schneller erster Blick meinte, hier sei ein Fehler: „\(v)“. Prüfe das gründlich selbst nach (rechne nach, lies genau). " +
                  "Ist es wirklich falsch, formuliere den Hinweis; ist es doch richtig oder unklar, setze issue_kind auf none und say leer.\n"
+        }
+        if c.shown {
+            t += "\nDer Nutzer hält dir gerade AKTIV etwas in die Kamera hin (im Vordergrund, meist in der Hand) und will, dass du darauf eingehst. " +
+                 "Antworte in `say` in jedem Fall, kurz und nützlich: Bei einer Aufgabe oder einem Blatt ein Feedback dazu (Stimmt es? Wo hakt es? – " +
+                 "Regeln des Profils beachten, z. B. keine Lösung vorsagen); bei einer Zutat oder einem Gegenstand, was es ist und eine hilfreiche Info " +
+                 "im Zusammenhang mit dem Ziel (wofür/wie viel im Rezept, worauf achten, Ersatz, Haltbarkeit o. Ä.). Erkennst du es nicht sicher, frag kurz nach.\n"
         }
         if let q = c.question { t += "\nDer Nutzer fragt gerade: „\(q)“ – beantworte das in `say` (Takt-Regel: auf Fragen immer antworten).\n" }
         return t

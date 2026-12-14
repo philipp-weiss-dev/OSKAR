@@ -26,6 +26,11 @@ final class SceneEye: @unchecked Sendable {
         var handsAt = Date.distantPast
         /// Bewegung zwischen den letzten beiden Bildern (für die Anzeige).
         var motion: Double = 0
+        /// Wie lange schon eine Hand nah an der Kamera ruhig etwas hält (0 = gerade nicht) – „schau mal, das hier“.
+        var heldSteady: TimeInterval = 0
+        /// Abgelesene Zahl einer Anzeige (nur während einer Messwert-Wache) und wann.
+        var reading: Double?
+        var readingAt = Date.distantPast
     }
 
     let isScreen: Bool
@@ -34,6 +39,12 @@ final class SceneEye: @unchecked Sendable {
     private var previous: [Float]?
     private var reference: [Float]?
     private var frames = 0
+    private var steadySince: Date?
+    /// Messwert-Wache aktiv: Einheit, nach der auf der Anzeige gesucht wird („g“, „°C“ …, leer = egal).
+    private var watchUnit: String?
+    private var lastOCR = Date.distantPast
+
+    func watch(unit: String?) { lock.lock(); watchUnit = unit; if unit == nil { snap.reading = nil }; lock.unlock() }
 
     init(isScreen: Bool) { self.isScreen = isScreen }
 
@@ -72,13 +83,30 @@ final class SceneEye: @unchecked Sendable {
             bodyReq.upperBodyOnly = true
             if frames % 3 == 0 { requests.append(bodyReq) }
             try? VNImageRequestHandler(cgImage: image).perform(requests)
-            hands = (handReq.results ?? []).contains { $0.confidence > 0.5 }
+            let seen = (handReq.results ?? []).filter { $0.confidence > 0.5 }
+            hands = !seen.isEmpty
+            // Nah an der Kamera = große Hand im Bild; ruhig gehalten = kaum Bewegung
+            let near = seen.contains { obs in
+                guard let pts = try? obs.recognizedPoints(.all).values.filter({ $0.confidence > 0.3 }), pts.count >= 5 else { return false }
+                let xs = pts.map(\.location.x), ys = pts.map(\.location.y)
+                return max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0)) > 0.22
+            }
+            if near, motion < 0.03 { if steadySince == nil { steadySince = now } } else { steadySince = nil }
             person = hands || !(bodyReq.results ?? []).isEmpty
             // Kleine Schwankungen (Rauschen, Licht) zählen nicht als Bewegung
             active = motion > 0.018 || hands
         }
 
+        // Messwert-Wache: Anzeige ablesen (Texterkennung auf dem Gerät, ~2× pro Sekunde)
+        lock.lock(); let unit = watchUnit; lock.unlock()
+        var reading: Double?
+        if let unit, now.timeIntervalSince(lastOCR) >= 0.45 {
+            lastOCR = now
+            reading = Self.readDisplay(image, unit: unit)
+        }
+
         lock.lock()
+        if let reading { snap.reading = reading; snap.readingAt = now }
         if let thumb {
             previous = thumb
             if reference == nil { reference = thumb }
@@ -90,7 +118,35 @@ final class SceneEye: @unchecked Sendable {
         if active { snap.activeAt = now; snap.activitySinceCheck = true }
         if person { snap.personAt = now }
         if hands { snap.handsAt = now }
+        snap.heldSteady = steadySince.map { now.timeIntervalSince($0) } ?? 0
         lock.unlock()
+    }
+
+    // MARK: Anzeige ablesen
+
+    /// Liest die wahrscheinlichste Zahl einer Anzeige: bevorzugt mit passender Einheit, sonst die größte Ziffernfolge im Bild.
+    static func readDisplay(_ image: CGImage, unit: String) -> Double? {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = false
+        req.minimumTextHeight = 0.03
+        try? VNImageRequestHandler(cgImage: image).perform([req])
+        let rx = try! NSRegularExpression(pattern: #"(-?\d{1,4}(?:[.,]\d{1,2})?)\s*(kg|g|ml|l|°c|°|c)?"#, options: [.caseInsensitive])
+        var best: (value: Double, score: Double)?
+        for obs in req.results ?? [] {
+            guard let cand = obs.topCandidates(1).first else { continue }
+            let text = cand.string.replacingOccurrences(of: "O", with: "0").replacingOccurrences(of: "o", with: "0")
+            let ns = text as NSString
+            for m in rx.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                guard let v = Double(ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: ".")) else { continue }
+                let u = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)).lowercased() : ""
+                let unitMatch = !unit.isEmpty && (u == unit.lowercased() || (unit == "°C" && (u == "°" || u == "c" || u == "°c")))
+                // Große Ziffern (Displays) und passende Einheit gewinnen
+                let score = Double(obs.boundingBox.height) * (unitMatch ? 3 : 1) * Double(cand.confidence)
+                if best == nil || score > best!.score { best = (v, score) }
+            }
+        }
+        return best?.value
     }
 
     // MARK: Bildvergleich

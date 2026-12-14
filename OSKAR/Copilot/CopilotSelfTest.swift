@@ -12,6 +12,29 @@ enum CopilotSelfTest {
                 print("[OSKAR.Copilot] KIT-Modelle: \(models.joined(separator: ", "))")
             } else { print("[OSKAR.Copilot] KIT-Modelle: nicht abrufbar (Schlüssel lesbar: \(!Keychain.get("kitToolboxKey").isEmpty))") }
             if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "models" { print("[OSKAR.Copilot] fertig"); return }
+            if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "v2" {
+                // Anzeige ablesen
+                for txt in ["248 g", "250g", "1,25 kg", "37°C"] {
+                    let img = render(lines: ["", txt], font: NSFont.monospacedDigitSystemFont(ofSize: 140, weight: .bold), dark: true)
+                    let unit = txt.contains("kg") ? "kg" : (txt.contains("°") ? "°C" : "g")
+                    print("[OSKAR.Copilot] Anzeige „\(txt)“ → \(SceneEye.readDisplay(img, unit: unit).map { String($0) } ?? "nichts")")
+                }
+                // Hingehaltene Zutat beim Backen
+                let pack = render(lines: ["Weizenmehl", "Type 405", "1 kg"], font: NSFont.boldSystemFont(ofSize: 90), dark: false)
+                if let b64 = SceneEye.upload(pack, crisp: false, blurFaces: false) {
+                    let c = CopilotBrain.Context(profile: .baking, goal: "Zimtschnecken", isScreen: false,
+                                                 steps: ["Hefe in lauwarmer Milch auflösen", "500 g Mehl abwiegen", "Butter und Zucker dazugeben", "Teig kneten"],
+                                                 stepIndex: 1, observations: ["Hefe ist in der Milch aufgelöst"], hints: [], minutes: 6,
+                                                 reason: CopilotSession.shownReason, question: nil, verifying: nil, chattiness: .commentator, shown: true)
+                    let t0 = Date()
+                    do {
+                        let (v, _, _) = try await CopilotBrain.look(c, imageBase64: b64, strong: false)
+                        print(String(format: "[OSKAR.Copilot] Hingehalten %.1f s: say=%@ | Wache=%@ %.0f %@ | %@", Date().timeIntervalSince(t0),
+                                     v.say, v.watch_label, v.watch_target, v.watch_unit, v.observation))
+                    } catch { print("[OSKAR.Copilot] Fehler: \(error.localizedDescription)") }
+                }
+                print("[OSKAR.Copilot] fertig"); return
+            }
             if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] == "camera" {
                 let eye = SceneEye(isScreen: false)
                 let cams = CopilotCamera.devices()
@@ -62,15 +85,18 @@ enum CopilotSelfTest {
     }
 
     static func render(lines: [String]) -> CGImage {
+        render(lines: lines, font: NSFont(name: "Bradley Hand", size: 54) ?? NSFont.systemFont(ofSize: 54), dark: false)
+    }
+
+    static func render(lines: [String], font: NSFont, dark: Bool) -> CGImage {
         let size = NSSize(width: 1200, height: 800)
         let img = NSImage(size: size)
         img.lockFocus()
-        NSColor(white: 0.97, alpha: 1).setFill()
+        (dark ? NSColor(white: 0.12, alpha: 1) : NSColor(white: 0.97, alpha: 1)).setFill()
         NSRect(origin: .zero, size: size).fill()
-        let font = NSFont(name: "Bradley Hand", size: 54) ?? NSFont.systemFont(ofSize: 54)
         for (i, l) in lines.enumerated() {
-            (l as NSString).draw(at: NSPoint(x: 80, y: size.height - 140 - CGFloat(i) * 110),
-                                 withAttributes: [.font: font, .foregroundColor: NSColor(red: 0.1, green: 0.15, blue: 0.5, alpha: 1)])
+            (l as NSString).draw(at: NSPoint(x: 80, y: size.height - 140 - CGFloat(i) * font.pointSize * 1.6),
+                                 withAttributes: [.font: font, .foregroundColor: dark ? NSColor(red: 0.5, green: 1, blue: 0.6, alpha: 1) : NSColor(red: 0.1, green: 0.15, blue: 0.5, alpha: 1)])
         }
         img.unlockFocus()
         return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
