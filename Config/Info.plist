@@ -20,7 +20,9 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Für „Lautlos sprechen“: OSKAR erkennt angelernte Befehle an deinen Mundbewegungen. Alles bleibt auf dem Gerät, es wird nichts gespeichert außer deinen Lern-Beispielen.</string>
+	<string>Für „Lautlos sprechen“, die Anwesenheit und „Mitschauen“. Beim Mitschauen schickt OSKAR an wichtigen Momenten einzelne Bilder (Gesichter verpixelt) an Claude, um dich bei einer Tätigkeit zu begleiten; gespeichert wird nichts.</string>
+	<key>NSCameraUseContinuityCameraDeviceType</key>
+	<true/>
 	<key>NSMotionUsageDescription</key>
 	<string>SafeWake erkennt an Schritten und Bewegung, ob du nach dem Wecker wirklich aufgestanden bist.</string>
 	<key>NSAlarmKitUsageDescription</key>

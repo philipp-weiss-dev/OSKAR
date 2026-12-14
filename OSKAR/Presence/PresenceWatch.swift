@@ -237,6 +237,11 @@ final class PresenceWatch {
                 lookWhileTalking(every: look)
                 return
             }
+            // Mitschauen über die Kamera sieht gerade jemanden (Hausaufgaben, Backen) → da, ohne eigene Kameraprüfung
+            if CopilotSession.shared.personSeen(within: look) {
+                if !loggedStillThere { loggedStillThere = true; PresenceLog.add("Keine Eingabe, aber Mitschauen sieht jemanden – gilt als da") }
+                return
+            }
             // Mit Kamera: sitzt doch jemand davor (liest, schaut ein Video)? Dann nicht weg.
             if Prefs.presenceCamera || watchWithCamera {
                 if Date().timeIntervalSince(faceSeenAt) < look { return }

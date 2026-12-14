@@ -67,6 +67,9 @@ final class AppModel {
     init() {
         #if DEBUG
         if ProcessInfo.processInfo.environment["OSKAR_SPEECH_TEST"] != nil { SpeechOutput.selfTest() }
+        #if os(macOS)
+        if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
+        #endif
         if ProcessInfo.processInfo.environment["OSKAR_SMARTTURN_TEST"] != nil {
             SmartTurn.shared.load()
             Task { @MainActor in
@@ -79,6 +82,7 @@ final class AppModel {
         }
         #endif
         agent.onStatus = { [weak self] s in self?.status = s }
+        CopilotSession.shared.speak = { [weak self] text, urgent in await self?.copilotSay(text, urgent: urgent) }
         ToolBox.onEvent = { [weak self] event in self?.record(event) }
         SafeWakeRunner.onBriefing = { [weak self] b, result in
             guard let self else { return }
@@ -926,6 +930,8 @@ final class AppModel {
         // Lernen durch Vorführen: zuschauen, Ablauf nachmachen
         if let reply = await demoTurn(text, speak: speak) { return reply }
         #endif
+        // Mitschauen starten/beenden („begleite mich bei den Hausaufgaben“, „hör auf zuzuschauen“)
+        if let reply = await copilotCommand(text, speak: speak) { return reply }
         // „Lass uns reden“ → Gesprächsmodus
         if Self.startsConversation(text) {
             #if os(macOS)
@@ -1013,6 +1019,10 @@ final class AppModel {
             lines.append(.init(role: .oskar, text: done))
             if speak { await SpeechOutput.shared.speak(done) }
             return done
+        }
+        // Beim Mitschauen: Fragen zum Gesehenen („ist das richtig?“, „und jetzt?“) beantwortet der Blick aufs aktuelle Bild
+        if CopilotSession.shared.active, CopilotSession.isLookRequest(text) {
+            return await copilotAsk(text, speak: speak, echo: false)
         }
         isBusy = true
         status = "Denke nach …"
@@ -1444,8 +1454,9 @@ final class AppModel {
             lines.append(.init(role: .system, text: "Gesprächsmodus nicht gestartet – niemand Vertrautes vor der Kamera."))
             return
         }
-        // Full-Duplex über Haru statt Hören-Antworten-Schleife (nicht bei Simulationen – die brauchen die Rolle)
-        if Prefs.haruEnabled, simulation == nil {
+        // Full-Duplex über Haru statt Hören-Antworten-Schleife (nicht bei Simulationen – die brauchen die Rolle –
+        // und nicht beim Mitschauen, dessen Fragen über `send` laufen)
+        if Prefs.haruEnabled, simulation == nil, !CopilotSession.shared.active {
             voiceMode = true
             startHaru()
             return
@@ -1771,6 +1782,89 @@ final class AppModel {
         let t = text.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
         if ["stopp", "stop", "ende", "tschüss", "tschüs", "bye", "goodbye"].contains(t) { return true }
         return t.range(of: #"(das war'?s|das wars|gespräch beenden|beende das gespräch|gesprächsmodus aus|danke,? oskar$|bis später$|that'?s all|end (the )?conversation)"#, options: .regularExpression) != nil
+    }
+
+    // MARK: Mitschauen
+
+    /// Mitschauen starten; spricht die Begrüßung des Profils. `handsFree` startet den Gesprächsmodus dazu.
+    func startCopilot(profile: CopilotProfile, goal: String, source: CopilotSourceChoice, handsFree: Bool, speak: Bool = true) async throws {
+        try await CopilotSession.shared.start(profile: profile, goal: goal, source: source)
+        lines.append(.init(role: .system, text: "Mitschauen: \(profile.title)\(goal.isEmpty ? "" : " – \(goal)") · \(source.label)"))
+        if handsFree, !voiceMode { startConversation() }
+        let hello = profile.greeting
+        lines.append(.init(role: .oskar, text: hello))
+        if speak { await SpeechOutput.shared.speak(hello) }
+    }
+
+    func stopCopilot() {
+        let bye = CopilotSession.shared.stop()
+        if !bye.isEmpty { lines.append(.init(role: .oskar, text: bye)) }
+    }
+
+    /// Frage zum Gesehenen beantworten (Knopf „Jetzt hinschauen“ oder gesprochene Frage).
+    @discardableResult
+    func copilotAsk(_ question: String, speak: Bool = true, echo: Bool = true) async -> String {
+        if echo { lines.append(.init(role: .user, text: question)) }
+        isBusy = true
+        status = "Schaue hin …"
+        SwarmSignal.shared.mode = .thinking
+        let reply = await CopilotSession.shared.ask(question)
+        isBusy = false; status = ""
+        SwarmSignal.shared.mode = .idle
+        lines.append(.init(role: .oskar, text: reply))
+        if speak { await SpeechOutput.shared.speak(reply) }
+        return reply
+    }
+
+    /// Von sich aus sprechen (Schritt fertig, Denkanstoß, Warnung): auf eine freie Gelegenheit warten, nicht ins Wort fallen.
+    func copilotSay(_ text: String, urgent: Bool) async {
+        if !urgent {
+            for _ in 0..<40 {
+                if !isBusy, !SpeechOutput.shared.isActive, partial.isEmpty { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            // Nach 20 s immer noch keine Lücke → der Moment ist vorbei
+            if isBusy || SpeechOutput.shared.isActive { return }
+        } else if SpeechOutput.shared.isActive {
+            SpeechOutput.shared.stop()
+        }
+        lines.append(.init(role: .oskar, text: text))
+        await SpeechOutput.shared.speak(text)
+    }
+
+    private func copilotCommand(_ text: String, speak: Bool) async -> String? {
+        let session = CopilotSession.shared
+        if session.active, CopilotSession.matchesStop(text) {
+            let bye = session.stop()
+            lines.append(.init(role: .oskar, text: bye))
+            if speak { await SpeechOutput.shared.speak(bye) }
+            return bye
+        }
+        guard let m = CopilotSession.matchStart(text) else { return nil }
+        let source: CopilotSourceChoice
+        #if os(macOS)
+        if m.screen { source = .screen }
+        else if let saved = CopilotSourceChoice.saved(for: m.profile.id) { source = saved }
+        else if let cam = CopilotCamera.devices().first(where: CopilotCamera.isDeskView) ?? CopilotCamera.devices().first { source = .camera(id: cam.uniqueID) }
+        else { source = .screen }
+        #else
+        guard let cam = CopilotSourceChoice.saved(for: m.profile.id) ?? CopilotCamera.devices().first.map({ .camera(id: $0.uniqueID) }) else {
+            return await copilotReply(CopilotSourceError.noCamera.localizedDescription, speak)
+        }
+        source = cam
+        #endif
+        do {
+            try await startCopilot(profile: m.profile, goal: m.goal, source: source, handsFree: false, speak: speak)
+            return m.profile.greeting
+        } catch {
+            return await copilotReply(error.localizedDescription, speak)
+        }
+    }
+
+    private func copilotReply(_ reply: String, _ speak: Bool) async -> String {
+        lines.append(.init(role: .oskar, text: reply))
+        if speak { await SpeechOutput.shared.speak(reply) }
+        return reply
     }
 
     // MARK: Simulation

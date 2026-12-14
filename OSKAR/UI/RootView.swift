@@ -9,6 +9,8 @@ struct RootView: View {
     #endif
     @State private var showSafeWake = false
     @State private var showSimulation = false
+    @State private var showCopilot = false
+    @State private var copilot = CopilotSession.shared
     /// Textfeld ist standardmäßig versteckt – nach oben wischen zeigt es, nach unten wischen versteckt es.
     @State private var showInput = false
     @FocusState private var inputFocused: Bool
@@ -53,6 +55,7 @@ struct RootView: View {
             VStack(spacing: 0) {
                 topBar
                 if model.voiceMode || model.simulation != nil { modeBanner.padding(.top, 6).transition(.opacity) }
+                if copilot.active { copilotBanner.padding(.top, 6).transition(.opacity) }
                 #if os(macOS)
                 if demo.isRecording || demo.playing != nil { demoBanner.padding(.top, 6).transition(.opacity) }
                 #endif
@@ -71,6 +74,7 @@ struct RootView: View {
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showSafeWake) { SafeWakeView() }
         .sheet(isPresented: $showSimulation) { SimulationView() }
+        .sheet(isPresented: $showCopilot) { CopilotView() }
         // Browser legt sich bildschirmfüllend über alles (kein Sheet)
         .overlay {
             if browser.showSheet {
@@ -136,6 +140,7 @@ struct RootView: View {
                 iconButton(model.voiceMode ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
                            label: model.voiceMode ? "Gespräch beenden" : "Gesprächsmodus") { model.toggleVoiceMode() }
                 iconButton("theatermasks", label: "Simulation") { showSimulation = true }
+                iconButton(copilot.active ? "eye.fill" : "eye", label: "Mitschauen") { showCopilot = true }
                 Spacer()
                 if browser.used {
                     iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
@@ -180,6 +185,23 @@ struct RootView: View {
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(.white.opacity(0.08), in: Capsule())
         .animation(.easeOut(duration: 0.25), value: model.voiceMode)
+    }
+
+    /// Mitschauen läuft – mit Blick-Anzeige und Knopf zum Beenden.
+    private var copilotBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: copilot.looking ? "eye.fill" : "eye")
+                .foregroundStyle(accent)
+                .symbolEffect(.pulse, isActive: copilot.looking)
+            Text("Schaue mit: \(copilot.profile.title) · \(copilot.source.label)")
+                .font(.footnote.weight(.medium)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            Button("Details") { showCopilot = true }
+                .font(.footnote.weight(.semibold)).buttonStyle(.plain).foregroundStyle(accent)
+            Button { model.stopCopilot() } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain).foregroundStyle(.white.opacity(0.5)).accessibilityLabel("Mitschauen beenden")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.white.opacity(0.08), in: Capsule())
     }
 
     #if os(macOS)

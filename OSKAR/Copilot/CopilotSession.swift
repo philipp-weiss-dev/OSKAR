@@ -1,0 +1,322 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Observation
+
+/// Mitschauen: OSKAR begleitet eine Tätigkeit über Kamera oder Bildschirm.
+///
+/// Das lokale Auge (`SceneEye`) läuft ständig und kostet nichts; nur an Schlüsselmomenten – Schritt vermutlich fertig,
+/// Szene verändert, lange Stillstand, Nachsehen nach einem Fehler, Routineblick, Frage des Nutzers – geht *ein* Bild an
+/// Claude. Ob OSKAR dann spricht, entscheiden die Takt-Regeln hier (Standard: Schweigen).
+@MainActor @Observable
+final class CopilotSession {
+    static let shared = CopilotSession()
+
+    private(set) var active = false
+    private(set) var profile = CopilotProfile.free
+    private(set) var goal = ""
+    private(set) var source: CopilotSourceChoice = .screen
+    private(set) var status = ""
+    private(set) var lastObservation = ""
+    private(set) var lastSaid = ""
+    private(set) var steps: [String] = []
+    private(set) var stepIndex = 0
+    private(set) var looks = 0
+    private(set) var tokensIn = 0
+    private(set) var tokensOut = 0
+    /// Gerade geht ein Bild raus (Anzeige + Schwarm).
+    private(set) var looking = false
+    /// Vorschau fürs Fenster (~1 Bild pro Sekunde).
+    private(set) var preview: CGImage?
+
+    /// Sprechen über die App (wartet auf eine freie Gelegenheit). `urgent` = Sicherheit, sofort.
+    @ObservationIgnored var speak: ((String, _ urgent: Bool) async -> Void)?
+
+    @ObservationIgnored private var frameSource: CopilotFrameSource?
+    @ObservationIgnored private var eye: SceneEye?
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var startedAt = Date()
+    @ObservationIgnored private var lastCheck = Date()
+    @ObservationIgnored private var nextRoutine = Date()
+    @ObservationIgnored private var lastSpoke = Date.distantPast
+    @ObservationIgnored private var observations: [String] = []
+    @ObservationIgnored private var hints: [(level: Int, text: String)] = []
+    @ObservationIgnored private var inFlight = false
+    @ObservationIgnored private var stuckReported = false
+    /// Gesehener Fehler, der noch nicht (oder schon) angesprochen wurde – für Selbstkorrektur und Denkanstoß-Leiter.
+    @ObservationIgnored private var pendingIssue: (since: Date, recheckAt: Date, hinted: Bool)?
+
+    /// Kosten grob: Bildanzahl und Token (für die Anzeige).
+    var usageText: String {
+        "\(looks) Blick\(looks == 1 ? "" : "e") · \(tokensIn / 1000)k / \(tokensOut / 1000)k Token"
+    }
+
+    /// Wurde in letzter Zeit eine Person im Kamerabild gesehen? (Anwesenheit sperrt dann nicht.)
+    func personSeen(within seconds: TimeInterval) -> Bool {
+        guard active, let eye, !eye.isScreen else { return false }
+        return Date().timeIntervalSince(eye.snapshot.personAt) < seconds
+    }
+
+    // MARK: Start / Stopp
+
+    func start(profile: CopilotProfile, goal: String, source: CopilotSourceChoice) async throws {
+        stop(silently: true)
+        guard CopilotBrain.backend != nil else { throw CopilotBrain.BrainError.noBackend }
+        let src: CopilotFrameSource
+        switch source {
+        case .camera(let id): src = CopilotCamera(deviceID: id)
+        #if os(macOS)
+        case .screen: src = CopilotScreen(windowID: nil)
+        case .window(let id, _): src = CopilotScreen(windowID: id)
+        #else
+        case .screen, .window: throw CopilotSourceError.screenDenied
+        #endif
+        }
+        let eye = SceneEye(isScreen: source.isScreen)
+        src.onFrame = { [eye] image in eye.feed(image) }
+        try await src.start()
+        self.frameSource = src
+        self.eye = eye
+        self.profile = profile
+        self.goal = goal
+        self.source = source
+        source.save(for: profile.id)
+        steps = []; stepIndex = 0; looks = 0; tokensIn = 0; tokensOut = 0
+        observations = []; hints = []; pendingIssue = nil; stuckReported = false
+        lastObservation = ""; lastSaid = ""
+        startedAt = Date(); lastCheck = Date(); lastSpoke = .distantPast
+        // Erster Blick nach kurzer Eingewöhnung (Schrittliste, Überblick)
+        nextRoutine = Date().addingTimeInterval(4)
+        status = "Schaut zu"
+        active = true
+        loop = Task { [weak self] in await self?.run() }
+    }
+
+    /// Beendet das Mitschauen. Liefert einen kurzen Abschluss-Satz.
+    @discardableResult
+    func stop(silently: Bool = false) -> String {
+        guard active || frameSource != nil else { return "" }
+        loop?.cancel(); loop = nil
+        frameSource?.stop(); frameSource = nil
+        eye = nil
+        active = false
+        looking = false
+        preview = nil
+        status = ""
+        let minutes = Int(Date().timeIntervalSince(startedAt) / 60)
+        return "Okay, ich schaue nicht mehr zu." + (minutes >= 2 ? " Wir waren \(minutes) Minuten dabei." : "")
+    }
+
+    // MARK: Schleife
+
+    private func run() async {
+        var lastPreview = Date.distantPast
+        while !Task.isCancelled, active, let eye {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, active else { return }
+            let s = eye.snapshot
+            let now = Date()
+            if now.timeIntervalSince(lastPreview) >= 1, let f = s.frame { preview = f; lastPreview = now }
+            #if os(macOS)
+            if let screen = frameSource as? CopilotScreen { status = screen.pausedReason.map { "Pausiert: \($0)" } ?? "Schaut zu" }
+            #endif
+            if autoStopIfAbandoned(s, now: now) { return }
+            guard !inFlight, let reason = keyMoment(s, now: now) else { continue }
+            Task { _ = await self.look(reason: reason) }
+        }
+    }
+
+    /// Niemand mehr da → von selbst aufhören (Kamera: 5 Min ohne Person, Bildschirm: 10 Min ohne Eingabe).
+    private func autoStopIfAbandoned(_ s: SceneEye.Snapshot, now: Date) -> Bool {
+        let quiet = source.isScreen ? 600.0 : 300.0
+        let last = max(source.isScreen ? s.activeAt : s.personAt, startedAt)
+        guard now.timeIntervalSince(last) > quiet else { return false }
+        let text = stop(silently: true)
+        let reply = source.isScreen ? "Du warst eine Weile nicht am Rechner – ich habe aufgehört zuzuschauen."
+                                    : "Ich sehe schon länger niemanden – ich habe aufgehört zuzuschauen."
+        Task { await speak?(reply, false) }
+        _ = text
+        return true
+    }
+
+    /// Ist jetzt ein Schlüsselmoment? Liefert den Anlass (fürs Modell) oder nil.
+    private func keyMoment(_ s: SceneEye.Snapshot, now: Date) -> String? {
+        guard s.frame != nil else { return nil }
+        let since = now.timeIntervalSince(lastCheck)
+        let calm = now.timeIntervalSince(s.activeAt)
+        if stuckReported, calm < 2 { stuckReported = false }
+        guard since >= profile.minInterval || now >= nextRoutine && since >= 3 else { return nil }
+        if s.activitySinceCheck, calm >= profile.settle, s.change > 0.03 {
+            return source.isScreen ? "Eingabepause nach Aktivität – etwas ist vermutlich fertig" : "Aktivität hat aufgehört – Schritt vermutlich fertig"
+        }
+        if s.change > 0.12, calm >= 1 { return "Das Bild hat sich deutlich verändert" }
+        if let p = pendingIssue, now >= p.recheckAt { return "Nachsehen, ob der zuvor gesehene Fehler noch da ist" }
+        if profile.stuck > 0, !stuckReported, calm >= profile.stuck, since >= profile.stuck,
+           source.isScreen || now.timeIntervalSince(s.personAt) < 10 {
+            stuckReported = true
+            return "Schon lange keine Bewegung/Eingabe, aber die Person ist da – vielleicht festgefahren"
+        }
+        if now >= nextRoutine {
+            // Routineblick nur, wenn sich überhaupt etwas getan hat – sonst nur Zeit verschieben
+            if s.change < 0.008, !s.activitySinceCheck, looks > 0 {
+                nextRoutine = now.addingTimeInterval(profile.maxInterval)
+                return nil
+            }
+            return looks == 0 ? "Erster Blick – verschaff dir einen Überblick" : "Routineblick"
+        }
+        return nil
+    }
+
+    // MARK: Blick
+
+    /// Frage des Nutzers zum Gesehenen („ist das richtig?“, „und jetzt?“). Liefert die Antwort zum Vorlesen.
+    func ask(_ question: String) async -> String {
+        for _ in 0..<60 where inFlight { try? await Task.sleep(for: .milliseconds(250)) }
+        return await look(reason: "Der Nutzer fragt etwas", question: question)
+            ?? "Ich kann gerade nichts erkennen – halt es mir mal etwas näher hin."
+    }
+
+    /// Ein Blick: Bild aufbereiten, Modell fragen, Takt-Regeln anwenden. Bei einer Frage kommt die Antwort zurück
+    /// (die App liest sie vor); sonst spricht die Sitzung selbst, wenn es etwas zu sagen gibt.
+    private func look(reason: String, question: String? = nil) async -> String? {
+        guard active, let eye, let frame = eye.snapshot.frame else { return nil }
+        inFlight = true; looking = true
+        defer { inFlight = false; looking = false }
+        SwarmSignal.shared.pulse(0.35)
+        let crisp = profile.crisp
+        guard let image = await Task.detached(priority: .userInitiated, operation: {
+            SceneEye.upload(frame, crisp: crisp, blurFaces: true)
+        }).value else { return nil }
+        eye.markChecked()
+        lastCheck = Date()
+        nextRoutine = lastCheck.addingTimeInterval(profile.maxInterval)
+
+        var context = CopilotBrain.Context(
+            profile: profile, goal: goal, isScreen: source.isScreen, steps: steps, stepIndex: stepIndex,
+            observations: observations, hints: hints, minutes: Int(Date().timeIntervalSince(startedAt) / 60),
+            reason: reason, question: question, verifying: nil)
+        do {
+            let strong = question != nil && profile.verifyErrors
+            var (v, i, o) = try await CopilotBrain.look(context, imageBase64: image, strong: strong)
+            tokensIn += i; tokensOut += o; looks += 1
+            // Fehler beim schnellen Blick → mit dem starken Modell nachprüfen, bevor etwas gesagt wird
+            if profile.verifyErrors, !strong, v.issue_kind == "error", v.issue_confidence >= 0.6 {
+                context.verifying = v.issue_where + (v.say.isEmpty ? "" : " – \(v.say)")
+                let (v2, i2, o2) = try await CopilotBrain.look(context, imageBase64: image, strong: true)
+                tokensIn += i2; tokensOut += o2; looks += 1
+                v = v2
+            }
+            guard active else { return nil }
+            apply(v)
+            if let question {
+                _ = question
+                let text = v.say.isEmpty ? (v.observation.isEmpty ? nil : v.observation) : v.say
+                if let text { noteSpoken(text, level: v.hint_level) }
+                return text
+            }
+            if let (text, urgent) = decide(v) {
+                noteSpoken(text, level: v.hint_level)
+                await speak?(text, urgent)
+            }
+        } catch {
+            status = error.localizedDescription
+            if case CopilotBrain.BrainError.noBackend = error {
+                let reply = stop(silently: true)
+                await speak?(error.localizedDescription + " " + reply, false)
+            }
+        }
+        return nil
+    }
+
+    private func apply(_ v: CopilotVerdict) {
+        if !v.steps.isEmpty { steps = v.steps }
+        if v.step_index >= 0 { stepIndex = min(v.step_index, max(0, steps.count)) }
+        if !v.observation.isEmpty {
+            lastObservation = v.observation
+            observations.append(v.observation)
+            if observations.count > 6 { observations.removeFirst() }
+        }
+        // Das Modell sagt, wann es wieder schauen will (beim Gehenlassen lange, beim Unterheben kurz)
+        let wish = TimeInterval(max(10, min(900, v.next_check_s)))
+        nextRoutine = lastCheck.addingTimeInterval(max(profile.minInterval, wish))
+    }
+
+    /// Takt: Soll OSKAR das jetzt sagen? Liefert Text und ob es dringend ist.
+    private func decide(_ v: CopilotVerdict) -> (String, Bool)? {
+        let now = Date()
+        let say = v.say.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cooled = now.timeIntervalSince(lastSpoke) >= profile.cooldown
+        switch v.issue_kind {
+        case "safety" where v.issue_confidence >= 0.5:
+            return say.isEmpty ? nil : (say, true)
+        case "error" where v.issue_confidence >= 0.75:
+            guard !say.isEmpty else { return nil }
+            guard profile.selfCorrection > 0 else { return cooled ? (say, false) : nil }
+            // Selbstkorrektur abwarten: erst ansprechen, wenn der Fehler beim Nachsehen noch da ist
+            guard let p = pendingIssue else {
+                pendingIssue = (now, now.addingTimeInterval(profile.selfCorrection), false)
+                return nil
+            }
+            if !p.hinted, now.timeIntervalSince(p.since) >= profile.selfCorrection * 0.8 {
+                pendingIssue = (p.since, now.addingTimeInterval(40), true)
+                return (say, false)
+            }
+            if p.hinted, now.timeIntervalSince(lastSpoke) >= max(profile.cooldown, 40) {
+                pendingIssue = (p.since, now.addingTimeInterval(40), true)
+                return (say, false) // nächste Stufe der Leiter
+            }
+            return nil
+        default:
+            pendingIssue = nil
+        }
+        guard !say.isEmpty, cooled else { return nil }
+        if v.issue_kind == "stuck", v.issue_confidence >= 0.6 { return (say, false) }
+        if v.step_done { return (say, false) }
+        // Sonst nur, wenn das Modell es ausdrücklich für wert hält – im freien Modus seltener
+        return now.timeIntervalSince(lastSpoke) >= profile.cooldown * 2 ? (say, false) : nil
+    }
+
+    private func noteSpoken(_ text: String, level: Int) {
+        lastSaid = text
+        lastSpoke = Date()
+        if level > 0 {
+            hints.append((level, EmotionText(text).plain))
+            if hints.count > 6 { hints.removeFirst() }
+        }
+    }
+
+    // MARK: Sprache erkennen
+
+    /// „Begleite mich bei den Hausaufgaben“, „schau mir beim Backen zu“, „schau auf meinen Bildschirm“ …
+    static func matchStart(_ text: String) -> (profile: CopilotProfile, goal: String, screen: Bool)? {
+        let t = text.lowercased()
+        let starts = t.range(of: #"\b(begleite? mich|schau(e)? (mir )?(mal )?(beim|bei|zu|mit|auf (meinen|den) bildschirm)|guck (mir )?(beim|bei|zu|mit|auf (meinen|den) bildschirm)|(schau|guck)e? (mir |mal )*(bei|beim)\b.*\b(mit|zu)\b|mitschauen|schau mit\b|watch me|watch my screen)"#,
+                             options: .regularExpression) != nil
+        guard starts else { return nil }
+        let screen = t.range(of: #"bildschirm|monitor|screen|am mac|am rechner|am computer|programmier|code|excel|tabelle"#, options: .regularExpression) != nil
+        let profile: CopilotProfile
+        if t.range(of: #"hausaufgab|aufgabe|lern|mathe|rechn|übung|homework|vokabel|klausur"#, options: .regularExpression) != nil { profile = .homework }
+        else if t.range(of: #"back|koch|kuchen|rezept|teig|pizza|brot|plätzchen|essen|bake|cook"#, options: .regularExpression) != nil { profile = .baking }
+        else { profile = .free }
+        // Ziel = was nach „beim/bei“ kommt („beim Zimtschnecken-Backen“)
+        var goal = ""
+        if let r = text.range(of: #"(?i)\b(beim|bei der|bei den|bei|mit)\s+(.+?)(\s+zu)?[.!?]*$"#, options: .regularExpression) {
+            goal = String(text[r])
+                .replacingOccurrences(of: #"(?i)^(beim|bei der|bei den|bei|mit)\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)\s+(und\s+)?(zu|mit)(zu)?(schauen|gucken)?(\s+und\s+(zu|mit)(zu)?(schauen|gucken))?[.!?]*$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: " .!?"))
+        }
+        return (profile, goal, screen)
+    }
+
+    static func matchesStop(_ text: String) -> Bool {
+        text.lowercased().range(of: #"(hör|hoer) (auf|mal auf) (zu ?zu ?schauen|zuzugucken|mitzuschauen)|aufhören,? (zu|mit)zu(schauen|gucken)|nicht mehr (zu|mit)schauen|mitschauen (aus|beenden|stopp)|stopp? (das )?mitschauen|stop watching"#,
+                                options: .regularExpression) != nil
+    }
+
+    /// Bezieht sich die Frage auf das, was OSKAR gerade sieht?
+    static func isLookRequest(_ text: String) -> Bool {
+        text.lowercased().range(of: #"\b(schau|guck|sieh|siehst|stimmt (das|so)|ist (das|es) (so )?(richtig|falsch|gut|okay|ok|fertig)|richtig so|passt (das|so)|fertig|und jetzt|was jetzt|wie weiter|was (kommt|mach ich) (jetzt|als nächstes|dann)|nächster schritt|tipp|hinweis|hilf mir|komm nicht weiter|hänge|wie viel .* noch|hab ich\b.*\b(schon|vergessen)|look|is this (right|correct)|what now|what'?s next)\b"#,
+                                options: .regularExpression) != nil
+    }
+}
