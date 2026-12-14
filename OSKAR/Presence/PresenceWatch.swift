@@ -162,6 +162,7 @@ final class PresenceWatch {
     @ObservationIgnored private var unverified = false
     /// Letzte echte (Hardware-)Eingabe – OSKARs eigene Klicks und Tastendrücke zählen nicht.
     @ObservationIgnored private var realInputAt = Date()
+    @ObservationIgnored private var loggedStillThere = false
 
     private init() {}
 
@@ -178,7 +179,7 @@ final class PresenceWatch {
         observers.append(dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.comeBack(authenticated: true) }
         })
-        SpotifyService.log("Anwesenheit: an (weg nach \(Prefs.durationText(Prefs.presenceAwaySeconds)))")
+        PresenceLog.add("an (weg nach \(Prefs.durationText(Prefs.presenceAwaySeconds)))")
     }
 
     private func screenLocked() {
@@ -224,7 +225,7 @@ final class PresenceWatch {
         switch state {
         case .present:
             rememberPlace()
-            if idle < 5 { watchWithCamera = false }
+            if idle < 5 { watchWithCamera = false; loggedStillThere = false }
             let limit = TimeInterval(Prefs.presenceAwaySeconds)
             let look = min(60, limit) // Kamera-Blick höchstens einmal pro Minute, bei kurzer Einstellung öfter
             guard idle >= limit else { return }
@@ -232,6 +233,7 @@ final class PresenceWatch {
             // einfach jemand anderes weiter. Mit angelernten Personen muss eine davon vor der Kamera sitzen.
             let voice = Date().timeIntervalSince(voiceAt) < limit
             if voice, Prefs.presenceVerify, FaceGate.shared.isTrained {
+                if !loggedStillThere { loggedStillThere = true; PresenceLog.add("Keine Eingabe, aber kürzlich Stimme – Kamera prüft, wer spricht") }
                 lookWhileTalking(every: look)
                 return
             }
@@ -243,7 +245,11 @@ final class PresenceWatch {
                     Task {
                         let faces = await FaceCamera.faces(count: 1, timeout: 2)
                         if faces == 0 { self.leave(reason: "\(Prefs.durationText(Prefs.presenceAwaySeconds)) keine Eingabe, niemand vor der Kamera") }
-                        else { self.faceSeenAt = Date() }
+                        else {
+                            // Einmal pro Ruhephase festhalten, warum OSKAR nicht „weg“ meldet
+                            if !self.loggedStillThere { self.loggedStillThere = true; PresenceLog.add("Keine Eingabe, aber Gesicht vor der Kamera – gilt als da") }
+                            self.faceSeenAt = Date()
+                        }
                     }
                 }
                 return
@@ -252,7 +258,10 @@ final class PresenceWatch {
             leave(reason: "\(Prefs.durationText(Prefs.presenceAwaySeconds)) keine Eingabe")
         case .away:
             if rechecking { break } // Kamera ist gerade beim Nachsehen
-            if idle < 5, !lockedByScreen, Date() > nextCheck { Task { await comeBack(authenticated: false, byInput: true) } }
+            if idle < 5, !lockedByScreen, Date() > nextCheck {
+                PresenceLog.add("Eingabe während der Abwesenheit – prüfe, wer da ist")
+                Task { await comeBack(authenticated: false, byInput: true) }
+            }
             // Auch ohne Eingabe einmal pro Minute schauen: Setzt sich jemand nur hin (liest), zählt das als zurück.
             // Ein Vorbeigehender zählt nicht – das Gesicht muss in zwei Bildern im Abstand von ~1 s zu sehen sein.
             else if Prefs.presenceCamera, !lockedByScreen, !lookingWhileAway, Date() > nextCheck,
@@ -263,7 +272,7 @@ final class PresenceWatch {
                     let faces = await FaceCamera.faces(count: 2, timeout: 3)
                     self.lookingWhileAway = false
                     guard faces >= 2 else { return }
-                    SpotifyService.log("Anwesenheit: Gesicht vor der Kamera, ohne Eingabe")
+                    PresenceLog.add("Gesicht vor der Kamera, ohne Eingabe")
                     await self.comeBack(authenticated: false)
                 }
             }
@@ -288,7 +297,7 @@ final class PresenceWatch {
         // Gesperrt hat man selbst – da gibt es nichts nachzusehen
         provisional = !confirmed && Prefs.presenceRecheck && !lockedByScreen
         lastEvent = "Weg seit \(Self.time(since)) – \(reason)" + (provisional ? " (Kamera sieht in \(Prefs.durationText(Prefs.presenceRecheckSeconds)) nochmal nach)" : "")
-        SpotifyService.log("Anwesenheit: weg (\(reason))\(provisional ? " – vorläufig" : "")")
+        PresenceLog.add("weg (\(reason))\(provisional ? " – vorläufig" : "")")
         if provisional { Task { await recheck(since: since) } } else { pauseMusic(); confirmAway(since) }
     }
 
@@ -397,7 +406,7 @@ final class PresenceWatch {
         }
         voiceDeniedAt = Date()
         lastEvent = "Stimme, aber niemand sicher erkannt um \(Self.time(Date())) – nichts verraten"
-        SpotifyService.log("Anwesenheit: zurück, aber nicht sicher erkannt – Spracheingabe abgewiesen")
+        PresenceLog.add("zurück, aber nicht sicher erkannt – Spracheingabe abgewiesen")
         onAway?()
         return false
     }
@@ -422,7 +431,7 @@ final class PresenceWatch {
         default: "Stimme, aber niemand sicher erkannt"
         }
         lastEvent = "\(what) um \(Self.time(Date())) – nichts verraten\(lock ? ", gesperrt" : "")"
-        SpotifyService.log("Anwesenheit: \(what) – Spracheingabe abgewiesen")
+        PresenceLog.add("\(what) – Spracheingabe abgewiesen")
         switch verdict {
         case .stranger:
             nextCheck = Date().addingTimeInterval(60)
@@ -503,7 +512,7 @@ final class PresenceWatch {
             nextCheck = Date().addingTimeInterval(60)
             await strangerSeen(photo: photo, "Unbekannte Person am Mac", lock: Prefs.presenceLockStranger)
             lastEvent = "Unbekannte Person am Mac um \(Self.time(Date()))\(Prefs.presenceLockStranger ? " – gesperrt" : "")"
-            SpotifyService.log("Anwesenheit: weg bestätigt – unbekannte Person vor der Kamera")
+            PresenceLog.add("weg bestätigt – unbekannte Person vor der Kamera")
             rechecking = false
             pauseMusic()
             denyAway(since)
@@ -516,10 +525,10 @@ final class PresenceWatch {
             watchWithCamera = true
             faceSeenAt = Date()
             lastEvent = "Doch da (Kamera, \(Self.time(Date()))) – Abwesenheit nicht gezählt"
-            SpotifyService.log("Anwesenheit: doch da – nicht gezählt")
+            PresenceLog.add("doch da – nicht gezählt")
         } else {
             lastEvent = "Weg seit \(Self.time(since)) – von der Kamera bestätigt"
-            SpotifyService.log("Anwesenheit: weg bestätigt")
+            PresenceLog.add("weg bestätigt")
             pauseMusic()
             confirmAway(since)
         }
@@ -532,8 +541,12 @@ final class PresenceWatch {
         lockedByScreen = false
         state = .checking
         var name: String? = knownName
+        if !authenticated, !(Prefs.presenceVerify && FaceGate.shared.isTrained) {
+            PresenceLog.add(Prefs.presenceVerify ? "Keine Gesichtsprüfung: niemand angelernt (mit aktuellem Verfahren)" : "Keine Gesichtsprüfung: „Prüfen, wer zurückkommt“ ist aus")
+        }
         if Prefs.presenceVerify, !authenticated, FaceGate.shared.isTrained {
             let (verdict, photo) = await FaceGate.shared.check(withPhoto: true)
+            PresenceLog.add("Gesichtsprüfung: \(verdict)\(byInput ? " (mit Eingabe)" : "")")
             if verdict != .unsure { unsureCount = 0 }
             switch verdict {
             case .trusted(let n): name = n
@@ -558,19 +571,19 @@ final class PresenceWatch {
                     // später wieder hinsehen. Tippt die Person, entscheidet der Weg über die Eingabe.
                     nextCheck = Date().addingTimeInterval(60)
                     lastEvent = "Jemand vor der Kamera, dreimal nicht sicher erkannt – gilt weiter als weg"
-                    SpotifyService.log("Anwesenheit: dreimal nicht sicher erkannt, keine Eingabe – bleibt weg")
+                    PresenceLog.add("dreimal nicht sicher erkannt, keine Eingabe – bleibt weg")
                     state = .away(since: since)
                     return
                 }
                 state = .present
                 unverified = true
                 lastEvent = "Zurück um \(Self.time(Date())) – nicht sicher erkannt, ohne Zusammenfassung"
-                SpotifyService.log("Anwesenheit: nicht sicher erkannt – ohne Zusammenfassung")
+                PresenceLog.add("nicht sicher erkannt – ohne Zusammenfassung")
                 return
             case .stranger:
                 nextCheck = Date().addingTimeInterval(60)
                 lastEvent = "Unbekannte Person am Mac um \(Self.time(Date()))"
-                SpotifyService.log("Anwesenheit: unbekannte Person – keine Zusammenfassung")
+                PresenceLog.add("unbekannte Person – keine Zusammenfassung")
                 await strangerSeen(photo: photo, "Unbekannte Person am Mac", lock: Prefs.presenceLockStranger)
                 state = .away(since: since) // für OSKAR ist der Nutzer weiter weg
                 if provisional { provisional = false; pauseMusic() }
@@ -594,19 +607,19 @@ final class PresenceWatch {
             // Zurück, bevor die Kamera nachsehen konnte → zählt nicht als Abwesenheit
             provisional = false
             lastEvent = "Zurück nach \(Prefs.durationText(Int(Date().timeIntervalSince(since)))) – nicht gezählt"
-            SpotifyService.log("Anwesenheit: gleich wieder da – nicht gezählt")
+            PresenceLog.add("gleich wieder da – nicht gezählt")
             if pausedMusic { pausedMusic = false; _ = await SpotifyService.control("resume") }
             return
         }
         lastEvent = "Zurück um \(Self.time(Date()))\(name.map { " – \($0) erkannt" } ?? "")"
-        SpotifyService.log("Anwesenheit: zurück nach \(Int(Date().timeIntervalSince(since) / 60)) min")
+        PresenceLog.add("zurück nach \(Int(Date().timeIntervalSince(since) / 60)) min")
         if pausedMusic {
             pausedMusic = false
             _ = await SpotifyService.control("resume")
         }
         onTrustedReturn?()
         let (text, photos) = await welcome(since: since, name: name)
-        SpotifyService.log("Anwesenheit: \(text)")
+        PresenceLog.add("\(text)")
         if let f = onWelcomePhotos { f(text, Prefs.presenceSpeak, photos) } else { onWelcome?(text, Prefs.presenceSpeak) }
     }
 
@@ -614,7 +627,7 @@ final class PresenceWatch {
     private func lockAway(since: Date, _ reason: String, photo: CGImage?) async {
         nextCheck = Date().addingTimeInterval(60)
         lastEvent = "\(reason) um \(Self.time(Date())) – gesperrt"
-        SpotifyService.log("Anwesenheit: \(reason) – sperre")
+        PresenceLog.add("\(reason) – sperre")
         await strangerSeen(photo: photo, reason, lock: true)
         state = .away(since: since)
         if provisional { provisional = false; pauseMusic() }
@@ -736,13 +749,32 @@ final class PresenceWatch {
         if let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW),
            let sym = dlsym(h, "SACLockScreenImmediate") {
             typealias Fn = @convention(c) () -> Int32
-            _ = unsafeBitCast(sym, to: Fn.self)()
+            let r = unsafeBitCast(sym, to: Fn.self)()
+            PresenceLog.add("Bildschirm sperren (Rückgabe \(r))")
             return
         }
+        PresenceLog.add("Sperren über Systemfunktion nicht möglich – schalte nur den Bildschirm aus")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         p.arguments = ["displaysleepnow"]
         try? p.run()
     }
 }
+/// Protokoll der Anwesenheit (letzte 300 Einträge): Warum OSKAR „weg“, „zurück“ oder „gesperrt“ entschieden hat.
+@MainActor
+enum PresenceLog {
+    private static let key = "presenceLog"
+    static var lines: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+    static func add(_ s: String) {
+        SpotifyService.log("Anwesenheit: \(s)")
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "de_DE")
+        f.dateFormat = "dd.MM. HH:mm:ss"
+        var l = lines
+        l.append("\(f.string(from: Date()))  \(s)")
+        UserDefaults.standard.set(Array(l.suffix(300)), forKey: key)
+    }
+    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
 #endif

@@ -81,6 +81,7 @@ struct PresenceView: View {
                 if !presence.lastEvent.isEmpty {
                     Text(presence.lastEvent).font(.caption).foregroundStyle(.secondary)
                 }
+                NavigationLink("Protokoll der Anwesenheit") { PresenceLogView() }
             } footer: {
                 Text("Gehst du weg (keine Eingabe oder Bildschirm gesperrt), merkt sich OSKAR, wo du warst – die Musik läuft weiter, außer du lässt sie oben pausieren. Kommst du zurück, sagt er kurz, wo du warst, wie viele Mails kamen und was als Nächstes ansteht. Mit Kamera schaut er vor dem Wegmelden und während du weg bist einmal pro Minute kurz hin – so gilt Lesen oder Video schauen nicht als weg, und er merkt auch, wenn du dich nur hinsetzt. Mit „Nochmal nachsehen“ ist das Wegmelden erst vorläufig: Sitzt du nach \(Prefs.durationText(recheckSeconds)) doch noch da (oder bist in der Zeit zurück), zählt es nicht – kein Willkommen. Pausiert OSKAR beim Weggehen die Musik, dann erst, wenn die Kamera bestätigt, dass niemand da ist. Mit angelernten Personen hebt nur eine vertraute Person die Abwesenheit auf.")
             }
@@ -218,4 +219,22 @@ struct PresenceView: View {
         }
     }
 }
+/// Was die Anwesenheit wann und warum entschieden hat.
+private struct PresenceLogView: View {
+    @State private var lines = PresenceLog.lines.reversed() as [String]
+    var body: some View {
+        List {
+            if lines.isEmpty { Text("Noch nichts aufgezeichnet.").foregroundStyle(.secondary) }
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, l in
+                Text(l).font(.footnote.monospacedDigit()).textSelection(.enabled)
+            }
+        }
+        .navigationTitle("Anwesenheit – Protokoll")
+        .toolbar {
+            Button("Aktualisieren") { lines = PresenceLog.lines.reversed() }
+            Button("Leeren", role: .destructive) { PresenceLog.clear(); lines = [] }.disabled(lines.isEmpty)
+        }
+    }
+}
+
 #endif
