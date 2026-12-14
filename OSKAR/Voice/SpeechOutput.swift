@@ -69,6 +69,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var marks: [(offset: Int, emotion: Emotion)]
         /// Kurzer Laut (Füllwort, Rückmeldung) statt Antworttext – zählt nicht als „gesagt“.
         var isClip = false
+        /// Ausdrückliche Sprechpause danach („[pause 400]“) in Millisekunden – ersetzt die übliche Satzpause.
+        var pauseAfter: Int? = nil
     }
 
     override init() {
@@ -364,13 +366,18 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let lead = parsed.plain.prefix { $0.isWhitespace }.utf16.count
         let emotion = parsed.emotion(at: lead) ?? carryEmotion
         carryEmotion = parsed.last ?? carryEmotion
-        guard !plain.isEmpty else { return nextPart() }
+        let pause = SpeechPause.atEnd(piece)
+        guard !plain.isEmpty else {
+            // Nur eine Pause (z. B. zwei hintereinander oder ganz am Anfang): reine Stille einreihen
+            if let pause { return Part(plain: "", emotion: nil, marks: [], isClip: true, pauseAfter: pause) }
+            return nextPart()
+        }
         if language == nil { language = Self.detectLanguage(plain) }
         partsHanded += 1
         handedPlain += (handedPlain.isEmpty ? "" : " ") + plain
         lastPlain = handedPlain
         let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
-        return Part(plain: plain, emotion: emotion, marks: marks)
+        return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause)
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
@@ -379,9 +386,20 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var lastEnd: String.Index?
         var clause: String.Index?
         var count = 0
+        // Folgt direkt auf das Satzende eine Pause, gehört sie zu diesem Stück (ersetzt dann die Satzpause statt sich zu addieren)
+        func withPause(_ e: String.Index) -> String.Index {
+            var j = e
+            while j < text.endIndex, text[j] == " " { j = text.index(after: j) }
+            guard j < text.endIndex, text[j] == "[", let p = SpeechPause.leading(text[j...]) else { return e }
+            return text.index(j, offsetBy: p.length)
+        }
         var i = text.startIndex
         while i < text.endIndex {
             let c = text[i]
+            // Sprechpause („[pause 400]“): Stück endet genau hinter der Markierung, damit die Stille an der richtigen Stelle sitzt
+            if c == "[", let p = SpeechPause.leading(text[i...]) {
+                return text.index(i, offsetBy: p.length)
+            }
             let next = text.index(after: i)
             count += 1
             let atBreak = next == text.endIndex ? finished : text[next].isWhitespace
@@ -393,12 +411,12 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             } else if ",;:–—".contains(c), atBreak, count >= 40 {
                 clause = next
             }
-            if let e = lastEnd, count >= limit { return e }
-            if first, let e = lastEnd { return e }
+            if let e = lastEnd, count >= limit { return withPause(e) }
+            if first, let e = lastEnd { return withPause(e) }
             i = next
         }
         if finished { return text.endIndex }
-        if let e = lastEnd { return e }
+        if let e = lastEnd { return withPause(e) }
         // Erstes Stück: langer Satz ohne Ende → am Komma beginnen, damit OSKAR nicht stumm wartet
         if first, let c = clause { return c }
         return nil
@@ -409,8 +427,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private func render(_ part: Part) -> Task<AVAudioPCMBuffer?, Never> {
         let lang = language ?? "de-DE"
         return Task { @MainActor in
+            if part.plain.isEmpty, let ms = part.pauseAfter { return Self.silence(ms) }
             let buf = await self.synthesize(part.plain, emotion: part.emotion, language: lang)
-            return buf.map { Self.polish($0, endingWith: part.plain) }
+            return buf.map { Self.polish($0, endingWith: part.plain, pauseMs: part.pauseAfter) }
         }
     }
 
@@ -615,12 +634,22 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     // MARK: Audio aufbereiten
 
+    /// Reine Stille im Wiedergabeformat (für „[pause …]“ ohne Text davor).
+    static func silence(_ ms: Int) -> AVAudioPCMBuffer? {
+        let frames = AVAudioFrameCount(playFormat.sampleRate * Double(ms) / 1000)
+        guard let out = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: max(1, frames)),
+              let dst = out.floatChannelData?[0] else { return nil }
+        dst.update(repeating: 0, count: Int(max(1, frames)))
+        out.frameLength = max(1, frames)
+        return out
+    }
+
     /// Ins einheitliche Wiedergabeformat umrechnen.
     static func convert(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? { convertNonisolated(buf, to: playFormat) }
 
     /// Stille an den Rändern abschneiden und eine zur Satzgrenze passende Pause anhängen –
     /// gleichmäßige Übergänge statt zufälliger Lücken zwischen den Stücken.
-    static func polish(_ buf: AVAudioPCMBuffer, endingWith text: String) -> AVAudioPCMBuffer {
+    static func polish(_ buf: AVAudioPCMBuffer, endingWith text: String, pauseMs: Int? = nil) -> AVAudioPCMBuffer {
         guard let data = buf.floatChannelData?[0], buf.frameLength > 0 else { return buf }
         let n = Int(buf.frameLength)
         let rate = buf.format.sampleRate
@@ -644,7 +673,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         case ":", "–", "—": pause = 0.20
         default: pause = 0.12
         }
-        let padding = Int(rate * pause)
+        let padding = Int(rate * (pauseMs.map { Double($0) / 1000 } ?? pause))
         let length = last - first + 1
         guard let out = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: AVAudioFrameCount(length + padding)),
               let dst = out.floatChannelData?[0] else { return buf }

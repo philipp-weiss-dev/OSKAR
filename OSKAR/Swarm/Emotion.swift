@@ -91,6 +91,9 @@ enum Emotion: String, CaseIterable, Sendable {
     Tags werden nicht vorgelesen, sondern lassen deinen Partikelschwarm entsprechend reagieren. \
     Setze meist eins ganz am Anfang und bei einem echten Stimmungswechsel ein weiteres an dieser Stelle, \
     höchstens drei pro Antwort, und nur, wenn die Emotion wirklich passt.
+    Sprechpausen: Mit „[pause 400]“ machst du an dieser Stelle eine Pause von 400 Millisekunden (erlaubt 50 bis 3000). \
+    Nutze sie sparsam für Wirkung – vor einer Pointe, einer Überraschung oder nach einer wichtigen Aussage, \
+    z. B. „Und der Gewinner ist … [pause 800] Thomas!“. Normale Satzpausen macht die Stimme von selbst.
     """
 
     /// Wie die Emotion den Schwarm verändert. Alle Werte werden weich überblendet.
@@ -175,7 +178,7 @@ struct EmotionText {
     /// Jede Regie-Anweisung in eckigen Klammern („[freude]“, „[lacht]“, „[still]“, „[kurze Pause]“) – aber keine
     /// Markdown-Links „[Text](url)“ und keine Häkchen „[x]“. Bekannte Emotionen steuern Schwarm und Stimme,
     /// alles andere wird nur entfernt; angezeigt oder vorgelesen wird nichts davon.
-    private static let regex = try! NSRegularExpression(pattern: #"\[\s*([A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß \-]{1,30}?)\s*\](?!\()"#)
+    private static let regex = try! NSRegularExpression(pattern: #"\[\s*((?i:(?:pause|stille|break)\s*:?\s*\d{1,5}\s*(?:ms)?)|[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß \-]{1,30}?)\s*\](?!\()"#)
 
     init(_ raw: String) {
         let ns = raw as NSString
@@ -208,4 +211,32 @@ struct EmotionText {
         // nur hinten kürzen, damit die Positionen in `marks` stimmen
         while let c = plain.last, c.isWhitespace { plain.removeLast() }
     }
+}
+
+/// Sprechpause mit Millisekunden-Angabe: „[pause 400]“, „[Pause 400 ms]“, „[stille: 1200]“.
+enum SpeechPause {
+    static let range = 50...3000
+    private static let anchored = try! NSRegularExpression(
+        pattern: #"^\[\s*(?:pause|stille|break)\s*:?\s*(\d{1,5})\s*(?:ms)?\s*\]"#, options: [.caseInsensitive])
+    private static let trailing = try! NSRegularExpression(
+        pattern: #"\[\s*(?:pause|stille|break)\s*:?\s*(\d{1,5})\s*(?:ms)?\s*\]\s*$"#, options: [.caseInsensitive])
+
+    /// Beginnt `text` mit einer Pause? Liefert Länge des Tags (in Zeichen) und Millisekunden.
+    static func leading(_ text: Substring) -> (length: Int, ms: Int)? {
+        let s = String(text.prefix(40))
+        let ns = s as NSString
+        guard let m = anchored.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)),
+              let ms = Int(ns.substring(with: m.range(at: 1))) else { return nil }
+        return (ns.substring(with: m.range).count, clamp(ms))
+    }
+
+    /// Endet `text` mit einer Pause? (Millisekunden)
+    static func atEnd(_ text: String) -> Int? {
+        let ns = text as NSString
+        guard let m = trailing.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              let ms = Int(ns.substring(with: m.range(at: 1))) else { return nil }
+        return clamp(ms)
+    }
+
+    static func clamp(_ ms: Int) -> Int { min(range.upperBound, max(range.lowerBound, ms)) }
 }
