@@ -77,6 +77,11 @@ struct SettingsView: View {
                         settingsRow("Anwesenheit", detail: Prefs.presenceOn ? (Prefs.presenceVerify ? "An – prüft, wer zurückkommt" : "An") : "Aus", symbol: "figure.walk.arrival")
                     }
                     NavigationLink {
+                        HaruSettingsView()
+                    } label: {
+                        settingsRow("Gesprächsmodus mit Haru", detail: Prefs.haruEnabled ? "An – Full-Duplex, lokal" : "Aus", symbol: "person.wave.2")
+                    }
+                    NavigationLink {
                         SituationRemindersView()
                     } label: {
                         let n = SituationWatch.shared.reminders.count
@@ -304,6 +309,11 @@ struct SettingsView: View {
                     NavigationLink { LessonsView() } label: {
                         Label("Gelernte Abläufe", systemImage: "graduationcap")
                     }
+                    #if os(macOS)
+                    NavigationLink { RoutinesView() } label: {
+                        Label("Vorgeführte Abläufe", systemImage: "hand.point.up.left")
+                    }
+                    #endif
                 } footer: {
                     Text("Nach längeren oder holprigen Aufgaben merkt sich OSKAR knappe Vorgehens-Regeln, damit es beim nächsten Mal schneller geht. Nur Abläufe, keine Inhalte – alles bleibt auf dem Gerät.")
                 }

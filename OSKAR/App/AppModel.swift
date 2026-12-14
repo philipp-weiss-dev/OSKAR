@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import SilentSpeechKit
+import CoreML
 import Observation
 #if os(iOS)
 import UIKit
@@ -15,9 +16,11 @@ struct ChatLine: Identifiable, Equatable {
     let text: String
     /// Nur bei role == .tool: der Arbeitsschritt.
     var step: ToolStep?
+    /// Mitgeschickte Fotos (z. B. Unbekannte am Mac, während man weg war).
+    var photos: [URL] = []
 
-    init(role: Role, text: String, id: UUID = UUID(), step: ToolStep? = nil) {
-        self.id = id; self.role = role; self.text = text; self.step = step
+    init(role: Role, text: String, id: UUID = UUID(), step: ToolStep? = nil, photos: [URL] = []) {
+        self.id = id; self.role = role; self.text = text; self.step = step; self.photos = photos
     }
 }
 
@@ -42,7 +45,16 @@ final class AppModel {
     var status = ""
     var partial = ""
     var isBusy = false
+    /// Gesprächsmodus: freihändig hin und her, ohne Antippen.
     var voiceMode = false
+    /// Laufende Übungs-Simulation (Rollenspiel), sonst nil.
+    var simulation: RolePlay?
+    @ObservationIgnored private var replyFinished = true
+    #if DEBUG
+    static var demoTestStarted = false
+    #endif
+    /// Letzte Eingabe wurde von OSKAR an einer Satzgrenze beendet (langer Monolog).
+    @ObservationIgnored private var tookOver = false
     var lastBriefing: Briefing?
     /// Welches Modell zuletzt geantwortet hat ("lokal", "KIT KI-Toolbox", "Claude").
     var backendLabel = ""
@@ -78,8 +90,21 @@ final class AppModel {
     var needsSetup: Bool { (try? Assistant.plan()) == nil }
 
     /// Nach dem Start prüfen, ob die App von einem Wecker/Kurzbefehl geöffnet wurde.
+    /// `onLaunch` hängt an `.onAppear` des Fensters – das feuert öfter (Fenster wieder geöffnet, Wiederherstellung).
+    /// Hintergrunddienste (Rewind, Anwesenheit, Situationen …) dürfen aber nur einmal starten.
+    @ObservationIgnored private var launched = false
+
     func onLaunch() {
+        #if DEBUG
+        fputs(launched ? "ONLAUNCH erneut – übersprungen\n" : "ONLAUNCH\n", stderr)
+        #endif
+        guard !launched else { return }
+        launched = true
         agent.prewarm()
+        #if os(macOS)
+        // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
+        HaruServer.cleanUpOrphans()
+        #endif
         #if DEBUG
         // Diagnose: App mit Startargument „-oskarTestSpotify <Song>“ starten → spielt den Song und protokolliert.
         if let q = UserDefaults.standard.string(forKey: "oskarTestSpotify") {
@@ -122,7 +147,15 @@ final class AppModel {
                 let reader = await Task.detached { EnglishLipReader(bundle: .main) }.value
                 SpotifyService.log("AVSR: geladen=\(reader != nil) in \(String(format: "%.1f", Date().timeIntervalSince(t))) s")
                 let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("sample.gray")
-                guard let reader, let gray = try? Data(contentsOf: url) else { SpotifyService.log("AVSR: keine Probe"); return }
+                guard let reader else { SpotifyService.log("AVSR: kein Modell"); return }
+                SpotifyService.log("AVSR: Strahlbreite \(reader.beam)")
+                // Ohne Probe: glattes Kunstvideo (nur für die Rechenzeit)
+                var synthetic = [UInt8](repeating: 0, count: 150 * 7744)
+                for i in synthetic.indices {
+                    let phase: Double = Double(i % 7744) / 300 + Double(i / 7744) / 4
+                    synthetic[i] = UInt8(128 + 40 * sin(phase))
+                }
+                let gray = (try? Data(contentsOf: url)) ?? Data(synthetic)
                 let total = gray.count / 7744
                 for n in [total, total, 80, 63, 81] { // gleiche Länge = warm, andere Längen: neu übersetzen?
                     t = Date()
@@ -131,6 +164,30 @@ final class AppModel {
                 }
             }
         }
+        #if DEBUG && os(macOS)
+        // Diagnose: „-oskarTestPersonalLoad <ordner>“ → Export aus personalize.py kompilieren, laden, eine Probe lesen
+        if let dir = UserDefaults.standard.string(forKey: "oskarTestPersonalLoad") {
+            Task.detached {
+                let src = URL(fileURLWithPath: dir), out = src.appendingPathComponent("compiled")
+                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+                do {
+                    for name in ["AVSREncoder", "AVSRDecoder"] {
+                        let c = try await MLModel.compileModel(at: src.appendingPathComponent("\(name).mlpackage"))
+                        try? FileManager.default.removeItem(at: out.appendingPathComponent("\(name).mlmodelc"))
+                        try FileManager.default.moveItem(at: c, to: out.appendingPathComponent("\(name).mlmodelc"))
+                    }
+                    try? FileManager.default.copyItem(at: src.appendingPathComponent("avsr_vocab.txt"), to: out.appendingPathComponent("avsr_vocab.txt"))
+                    guard let r = EnglishLipReader(directory: out) else { fputs("[OSKAR] " + "PERSONAL: laden fehlgeschlagen" + "\n", stderr); return }
+                    for f in (UserDefaults.standard.string(forKey: "oskarTestPersonalClips") ?? "").split(separator: ",") {
+                        let g = try Data(contentsOf: URL(fileURLWithPath: String(f)))
+                        let text = try await r.read(MouthClip(gray: g, count: g.count / 7744, fps: 25))
+                        fputs("[OSKAR] " + "PERSONAL: \((String(f) as NSString).lastPathComponent) → „\(text)“" + "\n", stderr)
+                    }
+                    fputs("[OSKAR] " + "PERSONAL fertig, Strahl \(r.beam)" + "\n", stderr)
+                } catch { fputs("[OSKAR] " + "PERSONAL Fehler: \(error)" + "\n", stderr) }
+            }
+        }
+        #endif
         // Diagnose: „-oskarTestEmbed 1“ → Rechenzeit der Netz-Merkmale für typische Satzlängen (ohne Kamera)
         if UserDefaults.standard.string(forKey: "oskarTestEmbed") != nil {
             Task {
@@ -292,19 +349,25 @@ final class AppModel {
             guard let self else { return }
             self.lines.append(.init(role: .oskar, text: "Erinnerung: \(r.text)"))
             SwarmSignal.shared.feel(.neugierig, hold: 4)
-            guard !self.isBusy, !self.isListening, !SpeechOutput.shared.isSpeaking else { return }
+            guard !self.isBusy, !self.isListening, !self.haruActive, !SpeechOutput.shared.isSpeaking else { return }
             Task { await SpeechOutput.shared.speak("Kleine Erinnerung: \(r.text)") }
         }
         watch.start()
         #if os(macOS)
         let presence = PresenceWatch.shared
         presence.onTrustedReturn = { SituationWatch.shared.markReturned() }
-        presence.onWelcome = { [weak self] text, speak in
+        presence.onWelcomePhotos = { [weak self] text, speak, photos in
             guard let self else { return }
-            self.lines.append(.init(role: .oskar, text: text))
+            self.lines.append(.init(role: .oskar, text: text, photos: photos))
             SwarmSignal.shared.feel(.zuneigung, hold: 4)
-            guard speak, !self.isBusy, !self.isListening, !SpeechOutput.shared.isSpeaking else { return }
+            guard speak, !self.isBusy, !self.isListening, !self.haruActive, !SpeechOutput.shared.isSpeaking else { return }
             Task { await SpeechOutput.shared.speak(text) }
+        }
+        // Abwesenheit steht fest → freihändiges Zuhören beenden (sonst redet jemand anderes einfach weiter)
+        presence.onAway = { [weak self] in
+            guard let self, self.voiceMode else { return }
+            SpotifyService.log("Anwesenheit: weg – Gesprächsmodus beendet")
+            self.stopConversation()
         }
         presence.start()
         #if DEBUG
@@ -322,6 +385,147 @@ final class AppModel {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
                 self.runSafeWake()
+            }
+        }
+        #if os(macOS)
+        if UserDefaults.standard.bool(forKey: "oskarTestDemoParse") {
+            Task { @MainActor in
+                for t in ["Ich zeig dir, wie man die Zeiterfassung macht", "Ich zeige dir mal wie ich meine Spesen einreiche.", "Schau mir zu", "Oskar, schau mal zu wie man den Drucker einrichtet",
+                          "Lern von mir", "Zeig mir, wie das Wetter wird", "Ich zeige dir mein Foto", "Let me show you how to export the report"] {
+                    print("DSTART \(AppModel.demoStart(t).map { "„\($0)“" } ?? "nil") | \(t)")
+                }
+                let saved = Routines.all
+                Routines.all = [Routine(name: "Zeiterfassung", triggers: ["Zeiterfassung", "Stunden buchen", "Trag meine Zeiten ein"], steps: [DemoStep(kind: .key)])]
+                for t in ["Zeiterfassung", "Mach die Zeiterfassung für Projekt Beta", "Buch meine Stunden", "Stunden buchen für heute", "Was ist eine Zeiterfassung?",
+                          "Trag meine Zeiten ein", "Wie viele Stunden hat ein Tag", "Lösch den Ablauf Zeiterfassung"] {
+                    print("DMATCH \(Routines.match(t)?.name ?? "-") | \(t)")
+                }
+                Routines.all = saved
+                var steps: [DemoStep] = []
+                var a = DemoStep(kind: .app); a.app = "Safari"; a.bundle = "com.apple.Safari"; steps.append(a)
+                var c = DemoStep(kind: .click); c.app = "Safari"; c.label = "Adresse und Suche"; c.role = "AXTextField"; steps.append(c)
+                var ty = DemoStep(kind: .type); ty.text = "zeiterfassung.firma.de"; steps.append(ty)
+                var k = DemoStep(kind: .key); k.text = "return"; steps.append(k)
+                var c2 = DemoStep(kind: .click); c2.app = "Safari"; c2.label = "Projekt"; c2.role = "AXTextField"; steps.append(c2)
+                var ty2 = DemoStep(kind: .type); ty2.text = "Projekt Alpha"; steps.append(ty2)
+                var c3 = DemoStep(kind: .click); c3.app = "Safari"; c3.label = "Stunden"; c3.role = "AXTextField"; steps.append(c3)
+                var ty3 = DemoStep(kind: .type); ty3.text = "7,5"; steps.append(ty3)
+                var c4 = DemoStep(kind: .click); c4.app = "Safari"; c4.label = "Speichern"; c4.role = "AXButton"; steps.append(c4)
+                var d = DemoStep(kind: .click); d.app = "Dock"; d.label = "OSKAR"; steps.append(d)
+                let cleaned = Demonstrator.cleaned(steps)
+                print("DCLEAN \(steps.count) → \(cleaned.count)")
+                let r = await DemoLearner.generalize(cleaned, name: "Zeiterfassung")
+                print("DLEARN name=\(r.name) | summary=\(r.summary) | triggers=\(r.triggers) | params=\(r.params.map { "\($0.step):\($0.name)=\($0.example)" })")
+                let v = await DemoLearner.values(for: r, request: "Mach die Zeiterfassung für Projekt Beta mit 6 Stunden")
+                print("DVALUES \(v.sorted { $0.key < $1.key })")
+                exit(0)
+            }
+        }
+        // Echter Durchlauf mit TextEdit: vorführen (synthetische Eingaben), lernen, mit anderem Wert nachmachen, aufräumen
+        // Aufräumen nach Tests: offene Sichern-Dialoge in TextEdit abbrechen, Testdokumente ohne Sichern schließen
+        if UserDefaults.standard.bool(forKey: "oskarTestCleanTE"), !Self.demoTestStarted {
+            Self.demoTestStarted = true
+            Task { @MainActor in
+                if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").first {
+                    let ax = AXUIElementCreateApplication(app.processIdentifier)
+                    var q = [ax], pressed = 0, seen = 0
+                    while !q.isEmpty, seen < 3000 {
+                        let e = q.removeFirst(); seen += 1
+                        if AX.string(e, kAXRoleAttribute) == "AXButton", ["Abbrechen", "Cancel"].contains(AX.string(e, kAXTitleAttribute) ?? "") {
+                            AXUIElementPerformAction(e, "AXPress" as CFString); pressed += 1
+                        }
+                        q += AX.children(e)
+                    }
+                    print("CLEAN pressed=\(pressed)")
+                    // Sichern-Dialog läuft in einem eigenen Prozess – Escape an TextEdit bricht ihn ab
+                    for w in (AX.children(ax)) where AX.string(w, kAXRoleAttribute) == "AXWindow" {
+                        app.activate(); try? await Task.sleep(for: .milliseconds(400))
+                        AXUIElementPerformAction(w, kAXRaiseAction as CFString); try? await Task.sleep(for: .milliseconds(300))
+                        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { try? MacControl.key("escape") }
+                        try? await Task.sleep(for: .milliseconds(400))
+                    }
+                    try? await Task.sleep(for: .seconds(1))
+                    print("CLEAN " + ((try? await MacScript.appleScript("tell application id \"com.apple.TextEdit\" to close every document saving no\ntell application id \"com.apple.TextEdit\" to quit")) ?? "fehler"))
+                }
+                exit(0)
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "oskarTestDemoLive"), !Self.demoTestStarted {
+            Self.demoTestStarted = true
+            Task { @MainActor in
+                let te = "com.apple.TextEdit"
+                let already = NSRunningApplication.runningApplications(withBundleIdentifier: te).filter { !$0.isTerminated && kill($0.processIdentifier, 0) == 0 }
+                // Läuft TextEdit ohne offene Dokumente, stört der Test nichts
+                let docs = already.isEmpty ? "0" : ((try? await MacScript.appleScript("tell application id \"com.apple.TextEdit\" to count documents")) ?? "?")
+                guard already.isEmpty || docs.trimmingCharacters(in: .whitespacesAndNewlines) == "0" else { print("DLIVE skip: TextEdit läuft schon \(already.map { "\($0.processIdentifier) \($0.bundleURL?.path ?? "")" })"); exit(0) }
+                @MainActor func front() -> Bool { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == te }
+                @MainActor func docText() -> String {
+                    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: te).first,
+                          let w = AX.focusedWindow(AXUIElementCreateApplication(app.processIdentifier)) else { return "?" }
+                    var q = [w], out = ""
+                    while !q.isEmpty, out.isEmpty { let e = q.removeFirst(); if AX.string(e, kAXRoleAttribute) == "AXTextArea" { out = AX.string(e, kAXValueAttribute) ?? "" }; q += AX.children(e) }
+                    return out
+                }
+                do {
+                    try Demonstrator.shared.start(name: "Notiz anlegen")
+                    try await Task.sleep(for: .seconds(2)) // OSKARs eigenes Fenster erst fertig erscheinen lassen
+                    _ = try await MacApps.open("TextEdit")
+                    for _ in 0..<20 where !front() {
+                        NSRunningApplication.runningApplications(withBundleIdentifier: te).first?.activate()
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    try await Task.sleep(for: .seconds(1))
+                    guard front() else { print("DLIVE abort: TextEdit nicht vorne"); Demonstrator.shared.cancel(); exit(1) }
+                    try MacControl.key("cmd+n"); try await Task.sleep(for: .seconds(1))
+                    guard front() else { print("DLIVE abort"); Demonstrator.shared.cancel(); exit(1) }
+                    try await MacControl.typeSlowly("Einkaufsliste für Anna"); try await Task.sleep(for: .milliseconds(600))
+                    print("DLIVE doc1=\(docText())")
+                    let steps = Demonstrator.shared.stop()
+                    for (i, s) in steps.enumerated() { print("DSTEP \(i + 1). \(s.spoken) [\(s.kind.rawValue) \(s.bundle)]") }
+                    let r = await DemoLearner.generalize(steps, name: "Notiz anlegen")
+                    print("DLEARN \(r.name) params=\(r.params.map { "\($0.step):\($0.name)=\($0.example)" })")
+                    var values: [Int: String] = [:]
+                    if let ti = r.steps.firstIndex(where: { $0.kind == .type }) { values[ti] = "Einkaufsliste für Berta" }
+                    let out = await RoutinePlayer.run(r, values: values)
+                    try await Task.sleep(for: .milliseconds(600))
+                    print("DRUN \(out)")
+                    print("DLIVE doc2=\(docText())")
+                } catch { print("DLIVE error \(error.localizedDescription)") }
+                _ = try? await MacScript.appleScript("tell application id \"com.apple.TextEdit\" to close every document saving no\ntell application id \"com.apple.TextEdit\" to quit")
+                exit(0)
+            }
+        }
+        #endif
+        if UserDefaults.standard.bool(forKey: "oskarTestModes") {
+            Task {
+                let spoken = "Morgen wird es kalt, etwa drei Grad, und am Nachmittag regnet es in Karlsruhe."
+                for p in ["Morgen wird es kalt etwa", "wird es kalt drei Grad und", "Stopp", "warte mal kurz", "Wie wird das Wetter am Wochenende in Berlin", "morgen kalt regnet Karlsruhe Nachmittag"] {
+                    print("BARGE \(AppModel.isBargeIn(p, spoken: spoken)) | \(p)")
+                }
+                for t in ["Ich wollte fragen, ob du mir", "Wie wird das Wetter morgen in", "Ich habe Wirtschaftsinformatik studiert und", "ähm", "Wie wird das Wetter morgen in Berlin?", "Ja", "Ich möchte morgen nach Berlin fahren", "Also ich glaube das ist eine gute Idee.", "Weil ich, ähm"] {
+                    print("SHAPE \(SpeechInput.utteranceShape(t)) | \(t)")
+                }
+                for p in ["mhm ja genau", "ja okay", "nein warte", "aha stimmt das ist so", "das stimmt nicht", "was meinst du damit"] { print("BARGE \(AppModel.isBargeIn(p, spoken: spoken)) | \(p)") }
+                print("STRIP \(AppModel.stripEcho("regnet es in Karlsruhe wie ist es morgen in Berlin", spoken: spoken))")
+                for t in ["Danke, das war's", "stopp", "Tschüss", "Wie ist das Wetter?", "Danke Oskar", "Was war's nochmal?"] { print("END \(AppModel.endsConversation(t)) | \(t)") }
+                for t in ["Lass uns reden", "Gesprächsmodus an", "Lass uns ein Vorstellungsgespräch üben", "Ich will eine Gehaltsverhandlung simulieren", "Simuliere ein Telefonat mit meinem Vermieter", "Lass uns Englisch sprechen üben", "Ich übe heute Gitarre", "Erinnere mich an die Prüfung"] {
+                    print("START conv=\(AppModel.startsConversation(t)) sim=\(RolePlay.match(t)?.title ?? "-") | \(t)")
+                }
+                do {
+                    let p = RolePlay.presets[0]
+                    let sim = try RolePlay(title: p.title, scenario: p.scenario + "\nWunsch des Nutzers: Werkstudentenstelle Softwareentwicklung", language: p.language)
+                    print("SIM1 \(try await sim.open())")
+                    print("SIM2 \(try await sim.reply(to: "Hallo, ich bewerbe mich auf die Werkstudentenstelle in der Softwareentwicklung. Ich studiere Wirtschaftsinformatik im fünften Semester."))")
+                    print("SIM3 \(try await sim.reply(to: "Meine größte Schwäche ist, dass ich zu perfektionistisch bin."))")
+                    print("FEEDBACK \(try await sim.feedback())")
+                    let c = RolePlay.presets[3]
+                    let rude = try RolePlay(title: c.title, scenario: c.scenario + "\nWunsch des Nutzers: Kollegen kritisieren ihre neue Marketingidee", language: c.language)
+                    _ = try await rude.open()
+                    print("R1 \(try await rude.reply(to: "Ich denke, das ist echt eine Scheißidee."))")
+                    print("R2 \(try await rude.reply(to: "Weil sie dumm sind."))")
+                    print("RUDEFEEDBACK \(try await rude.feedback())")
+                } catch { print("SIMFEHLER \(error.localizedDescription)") }
+                exit(0)
             }
         }
         if UserDefaults.standard.bool(forKey: "oskarTestShow") {
@@ -570,6 +774,130 @@ final class AppModel {
         }
     }
 
+    // MARK: Lernen durch Vorführen
+
+    #if os(macOS)
+    /// Steuert Zuschauen und Nachmachen. nil = nicht zuständig.
+    private func demoTurn(_ text: String, speak: Bool) async -> String? {
+        let demo = Demonstrator.shared
+        let t = text.lowercased()
+        if demo.playing != nil, t.range(of: #"\b(stopp?|halt|anhalten|abbrechen|hör auf)\b"#, options: .regularExpression) != nil {
+            demo.stopPlayback = true
+            return await say("Okay, ich halte an.", speak)
+        }
+        if demo.isRecording {
+            if t.range(of: #"\b(abbrechen|vergiss es|cancel)\b"#, options: .regularExpression) != nil {
+                cancelDemo()
+                return await say("Okay, verworfen – ich habe mir nichts gemerkt.", speak)
+            }
+            if let r = text.range(of: #"(?i)\b(?:das |es )?(?:heißt|heisst|nenn(?:e)? (?:es|das|ihn))\s+"#, options: .regularExpression) {
+                demo.name = Self.cleanTopic(String(text[r.upperBound...]))
+                if t.range(of: #"\b(fertig|das war'?s|done)\b"#, options: .regularExpression) == nil {
+                    return await say("Alles klar, der Ablauf heißt „\(demo.name ?? "")“. Ich schaue weiter zu.", speak)
+                }
+            }
+            if t.range(of: #"\b(fertig|das war'?s|das wars|done|finished|that'?s it|ende|stopp?)\b"#, options: .regularExpression) != nil {
+                return await finishDemo(speak: speak)
+            }
+            return await say("Ich schaue noch zu (\(demo.steps.count) Schritte bisher). Sag „fertig“, wenn du durch bist.", speak)
+        }
+        if let topic = Self.demoStart(text) { return await startDemo(topic, speak: speak) }
+        if let r = Routines.match(text) { return await runRoutine(r, request: text, speak: speak) }
+        return nil
+    }
+
+    /// „Ich zeig dir, wie man die Zeiterfassung macht“ → „Zeiterfassung“; „Schau mir zu“ → ""; sonst nil.
+    static func demoStart(_ text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = t.range(of: #"(?i)\bich (?:zeig|zeige|führ|führe|demonstrier|demonstriere) dir(?: mal| jetzt| kurz)*,? wie (?:man |ich |du |das )?"#,
+                           options: .regularExpression) {
+            return cleanTopic(String(t[r.upperBound...]))
+        }
+        if let r = t.range(of: #"(?i)\b(?:let me show you|i'?ll show you) how (?:to )?"#, options: .regularExpression) {
+            return cleanTopic(String(t[r.upperBound...]))
+        }
+        let plain = #"(?i)^(?:oskar,?\s*)?(?:schau (?:mir )?(?:mal )?(?:kurz )?zu|pass auf,? ich zeig(?:e)? dir (?:was|etwas|mal was)|lern(?:e)? (?:mal )?(?:von mir|durch zuschauen|durch vorführen)|ich (?:führ|führe) dir (?:mal )?(?:was|etwas) vor|watch me|let me show you)\b"#
+        if t.range(of: plain, options: .regularExpression) != nil {
+            if let r = t.range(of: #"(?i)\b(?:wie (?:man |ich )?)"#, options: .regularExpression) { return cleanTopic(String(t[r.upperBound...])) }
+            return ""
+        }
+        return nil
+    }
+
+    static func cleanTopic(_ s: String) -> String {
+        var t = s.trimmingCharacters(in: CharacterSet(charactersIn: " .!?,„“\"'"))
+        t = t.replacingOccurrences(of: #"(?i)\s+(macht|mache|machst|geht|funktioniert|works|is done)$"#, with: "", options: .regularExpression)
+        var words = t.split(separator: " ").map(String.init)
+        // „… meine Spesen einreiche“ → „Spesen einreichen“: Verb am Ende (klein, hinter einem Nomen) in die Grundform
+        if words.count >= 2, let last = words.last, last.first?.isLowercase == true,
+           words.dropLast().contains(where: { $0.first?.isUppercase == true }) {
+            var v = last
+            if v.hasSuffix("st") { v = String(v.dropLast(2)) + "en" }
+            else if v.hasSuffix("et") || v.hasSuffix("t") { v = String(v.dropLast(v.hasSuffix("et") ? 2 : 1)) + "en" }
+            else if v.hasSuffix("e") { v += "n" }
+            words[words.count - 1] = v
+        }
+        t = words.joined(separator: " ")
+        t = t.replacingOccurrences(of: #"(?i)^(die|den|das|der|meine|meinen|meinem|the|my)\s+"#, with: "", options: .regularExpression)
+        guard !t.isEmpty else { return "" }
+        return t.prefix(1).uppercased() + t.dropFirst()
+    }
+
+    private func say(_ reply: String, _ speak: Bool) async -> String {
+        lines.append(.init(role: .oskar, text: reply))
+        if speak { await SpeechOutput.shared.speak(reply) }
+        return reply
+    }
+
+    private func startDemo(_ topic: String, speak: Bool) async -> String {
+        let demo = Demonstrator.shared
+        do { try demo.start(name: topic.isEmpty ? nil : topic) } catch { return await say(error.localizedDescription, speak) }
+        demo.onFinish = { [weak self] in Task { @MainActor in _ = await self?.finishDemo(speak: true) } }
+        demo.onCancel = { [weak self] in Task { @MainActor in self?.cancelDemo() } }
+        let reply = topic.isEmpty
+            ? "Okay, ich schaue zu. Mach es einfach vor – wenn du durch bist, klick oben auf „Fertig“ oder sag „fertig“."
+            : "Okay, zeig mir, wie „\(topic)“ geht. Ich schaue zu – klick oben auf „Fertig“, wenn du durch bist."
+        return await say(reply, speak)
+    }
+
+    func finishDemo(speak: Bool) async -> String {
+        let demo = Demonstrator.shared
+        guard demo.isRecording else { return "" }
+        let name = demo.name
+        let steps = demo.stop()
+        guard !steps.isEmpty else {
+            return await say("Ich habe nichts gesehen, was ich nachmachen könnte – keine Klicks oder Eingaben in anderen Apps.", speak)
+        }
+        status = "Lerne den Ablauf …"
+        let routine = await DemoLearner.generalize(steps, name: name)
+        status = ""
+        Routines.save(routine)
+        var reply = "Gelernt: „\(routine.name)“ mit \(steps.count) Schritten. Sag einfach „\(routine.name)“, dann mache ich es nach."
+        if !routine.params.isEmpty {
+            reply += " Veränderlich: " + routine.params.map { "\($0.name) (diesmal „\($0.example)“)" }.joined(separator: ", ")
+                + " – das kannst du beim Aufruf mitsagen."
+        }
+        if steps.contains(where: { $0.kind == .secret }) {
+            reply += " Dein Passwort habe ich nicht mitgeschrieben – das gibst du beim Nachmachen selbst ein."
+        }
+        return await say(reply, speak)
+    }
+
+    func cancelDemo() {
+        Demonstrator.shared.cancel()
+    }
+
+    private func runRoutine(_ r: Routine, request: String, speak: Bool) async -> String {
+        status = "Mache „\(r.name)“ nach …"
+        let values = await DemoLearner.values(for: r, request: request)
+        let text = await Self.direct("learned_routine", ["action": "run", "name": .string(r.name)]) {
+            await RoutinePlayer.run(r, values: values)
+        }
+        status = ""
+        return await say(text, speak)
+    }
+    #endif
+
     // MARK: Text & Sprache
 
     @discardableResult
@@ -577,6 +905,31 @@ final class AppModel {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         lines.append(.init(role: .user, text: text))
+        // Simulation läuft: alles geht an die Rolle – keine Werkzeuge, nichts wird ausgeführt
+        if let sim = simulation {
+            return await simulationTurn(sim, text, speak: speak)
+        }
+        #if os(macOS)
+        // Lernen durch Vorführen: zuschauen, Ablauf nachmachen
+        if let reply = await demoTurn(text, speak: speak) { return reply }
+        #endif
+        // „Lass uns reden“ → Gesprächsmodus
+        if Self.startsConversation(text) {
+            #if os(macOS)
+            if PresenceWatch.shared.blocksHandsFree { startConversation(); return nil } // lehnt mit Hinweis ab
+            #endif
+            let reply = Prefs.language.hasPrefix("en") ? "Sure, I'm listening. Say “thanks, that's all” when you're done."
+                                                       : "Klar, ich höre zu. Sag einfach „Danke, das war's“, wenn du fertig bist."
+            lines.append(.init(role: .oskar, text: reply))
+            if speak { await SpeechOutput.shared.speak(reply) }
+            startConversation()
+            return reply
+        }
+        // „Lass uns ein Vorstellungsgespräch üben“ → Simulation
+        if let m = RolePlay.match(text) {
+            await startSimulation(title: m.title, scenario: m.scenario, language: m.language, speak: speak)
+            return nil
+        }
         // „Stopp die Nachwecker“ direkt ausführen
         if AlarmControl.matchesStop(text) {
             let reply = await Self.direct("manage_alarms", ["action": "stop_followups"]) { AlarmControl.stopFollowUps() }
@@ -771,7 +1124,9 @@ final class AppModel {
 
     func submitTyped(_ text: String) {
         // Auch getippte Fragen werden vorgelesen – abschaltbar unter Einstellungen → Stimme.
-        Task { await send(text, speak: voiceMode || UserDefaults.standard.object(forKey: "speakTypedReplies") as? Bool ?? true) }
+        // Während Haru spricht, nicht dazwischenreden (Haru würde OSKARs Stimme sonst als Nutzer hören)
+        let speak = !haruActive && (voiceMode || UserDefaults.standard.object(forKey: "speakTypedReplies") as? Bool ?? true)
+        Task { await send(text, speak: speak) }
     }
 
     private(set) var isListening = false {
@@ -798,6 +1153,11 @@ final class AppModel {
     /// Spricht OSKAR gerade, unterbricht das Tippen ihn und er hört zu.
     func tapToTalk() {
         if isListening { SpeechInput.shared.stop(); silent.cancel(); return }
+        if voiceMode {
+            // Gesprächsmodus hört selbst wieder zu – Antippen unterbricht nur OSKAR
+            if SpeechOutput.shared.isSpeaking { SpeechOutput.shared.stop() }
+            return
+        }
         if SpeechOutput.shared.isSpeaking {
             SpeechOutput.shared.stop()
             // kurz warten, bis die laufende Antwort-Runde abgeschlossen ist
@@ -818,11 +1178,13 @@ final class AppModel {
 
     /// Freies Lippenlesen aus den Einstellungen übernehmen (Dienst sofort, englisches Modell sobald geladen).
     func configureLipServer() {
+        MouthAlignment.standard = Prefs.lipAlignment
         let mode = Prefs.freeReading
         let s = Prefs.lipServer.trimmingCharacters(in: .whitespaces)
         silent.server = mode == .german
             ? URL(string: s).flatMap { $0.scheme?.hasPrefix("http") == true ? LipReadingServer(url: $0) : nil } : nil
-        silent.englishReader = mode == .english ? loadedEnglishReader : nil
+        let personal = Prefs.usePersonalLip ? loadedPersonalReader : nil
+        silent.englishReader = mode == .english ? (personal ?? loadedEnglishReader) : nil
         // Das Netz macht auch angelernte (deutsche) Sätze trennscharf – unabhängig vom freien Lesen
         silent.encoder = Prefs.silentSpeech ? loadedEnglishReader : nil
     }
@@ -838,19 +1200,67 @@ final class AppModel {
     @discardableResult
     func prepareFreeReading() async -> Bool {
         configureLipServer()
-        if Prefs.freeReading == .english || Prefs.silentSpeech, englishLipModelBundled, loadedEnglishReader == nil {
-            let task = englishReaderLoad ?? Task.detached(priority: .userInitiated) { EnglishLipReader(bundle: .main) }
-            englishReaderLoad = task
-            loadedEnglishReader = await task.value
-            if loadedEnglishReader == nil { englishReaderLoad = nil }
-            // GPU-Programme einmal vorab übersetzen – sonst dauert der erste echte Versuch ~20 s
-            if let r = loadedEnglishReader {
-                let full = Prefs.freeReading == .english
-                Task.detached(priority: .utility) { r.warmUp(decoder: full) }
-            }
+        let personal = Prefs.freeReading == .english && Prefs.usePersonalLip && personalLipModelAvailable
+        if personal, loadedPersonalReader == nil {
+            _ = await loadPersonalLipReader()
+            configureLipServer()
+        }
+        // Original: für angelernte Sätze (deren Beispiele stammen vom Original) und freies Lesen ohne eigenes Modell
+        if (Prefs.freeReading == .english && !personal) || Prefs.silentSpeech, englishLipModelBundled, loadedEnglishReader == nil {
+            _ = await loadEnglishLipReader(warmDecoder: Prefs.freeReading == .english && !personal)
             configureLipServer()
         }
         return silent.readsFreeText
+    }
+
+    // MARK: Persönliches Lippenlese-Modell (auf dem Mac an die eigenen Lippen angepasst)
+
+    /// Ordner des aktiven persönlichen Modells.
+    static var personalLipDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("OSKAR/PersonalLipModel/active", isDirectory: true)
+    }
+    var personalLipModelAvailable: Bool {
+        FileManager.default.fileExists(atPath: Self.personalLipDir.appendingPathComponent("AVSREncoder.mlmodelc").path)
+    }
+    @ObservationIgnored private var loadedPersonalReader: EnglishLipReader?
+
+    func loadPersonalLipReader() async -> EnglishLipReader? {
+        if let r = loadedPersonalReader { return r }
+        guard personalLipModelAvailable else { return nil }
+        let dir = Self.personalLipDir
+        loadedPersonalReader = await Task.detached(priority: .userInitiated) { EnglishLipReader(directory: dir) }.value
+        if let r = loadedPersonalReader { Task.detached(priority: .utility) { r.warmUp(decoder: true) } }
+        return loadedPersonalReader
+    }
+
+    /// Das Modell, mit dem frei gelesen wird: das persönliche, wenn vorhanden und eingeschaltet, sonst das Original.
+    func loadFreeLipReader() async -> EnglishLipReader? {
+        if Prefs.usePersonalLip, let r = await loadPersonalLipReader() { return r }
+        return await loadEnglishLipReader()
+    }
+
+    /// Nach neuem Training oder Umschalten: persönliches Modell neu laden.
+    func reloadPersonalLipModel() async {
+        loadedPersonalReader = nil
+        configureLipServer()
+        if Prefs.usePersonalLip, Prefs.freeReading == .english { _ = await loadPersonalLipReader() }
+        configureLipServer()
+    }
+
+    /// Lädt das englische Lippenlese-Netz (einmalig) – auch unabhängig von den Einstellungen, z. B. für die Messung.
+    func loadEnglishLipReader(warmDecoder: Bool = true) async -> EnglishLipReader? {
+        if let r = loadedEnglishReader { return r }
+        guard englishLipModelBundled else { return nil }
+        let task = englishReaderLoad ?? Task.detached(priority: .userInitiated) { EnglishLipReader(bundle: .main) }
+        englishReaderLoad = task
+        loadedEnglishReader = await task.value
+        if loadedEnglishReader == nil { englishReaderLoad = nil }
+        // GPU-Programme einmal vorab übersetzen – sonst dauert der erste echte Versuch ~20 s
+        if let r = loadedEnglishReader {
+            Task.detached(priority: .utility) { r.warmUp(decoder: warmDecoder) }
+        }
+        return loadedEnglishReader
     }
 
     /// Einmal von den Lippen lesen und den erkannten Satz wie gesprochen ausführen.
@@ -899,6 +1309,14 @@ final class AppModel {
                         return
                     }
                 }
+                #if os(macOS)
+                // Wer lautlos spricht, während man weg ist, muss sich vor der Kamera ausweisen
+                guard await PresenceWatch.shared.admitVoice() else {
+                    SwarmSignal.shared.mode = .idle
+                    lines.append(.init(role: .system, text: "Nicht ausgeführt – niemand Vertrautes vor der Kamera."))
+                    return
+                }
+                #endif
                 isListening = false
                 status = ""
                 partial = text
@@ -922,8 +1340,19 @@ final class AppModel {
                 hearing = true
                 defer { isListening = false; hearing = false }
                 let heard = try await SpeechInput.shared.listen()
-                isListening = false
                 hearing = false
+                #if os(macOS)
+                // Stimme erzeugt keine Eingabe – wer redet, während man weg ist, muss sich vor der Kamera ausweisen.
+                // isListening bleibt bis dahin an, damit ein zweites Antippen keine parallele Runde startet.
+                if !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    guard await PresenceWatch.shared.admitVoice() else {
+                        partial = ""
+                        lines.append(.init(role: .system, text: "Nicht beantwortet – niemand Vertrautes vor der Kamera."))
+                        return
+                    }
+                }
+                #endif
+                isListening = false
                 // Erkannten Satz während der Bearbeitung zeigen, danach ausblenden
                 partial = heard
                 await send(heard)
@@ -935,48 +1364,351 @@ final class AppModel {
         }
     }
 
-    /// Sprachmodus: hören → denken → sprechen → wieder hören, bis ausgeschaltet.
-    func toggleVoiceMode() {
-        voiceMode.toggle()
-        voiceTask?.cancel()
-        guard voiceMode else {
-            SpeechInput.shared.cancel()
-            SpeechOutput.shared.stop()
+    // MARK: Gesprächsmodus
+
+    func toggleVoiceMode() { voiceMode ? stopConversation() : startConversation() }
+
+    /// Gesprächsmodus: hören → antworten → wieder hören, ohne Antippen. Während OSKAR spricht, kann man
+    /// dazwischenreden. Endet mit „Danke, das war's“ oder nach zweimal Stille.
+    func startConversation() {
+        guard !voiceMode else { return }
+        #if os(macOS)
+        // Gilt man als weg (oder ist nicht sicher erkannt), startet kein freihändiges Zuhören – sonst könnte jemand
+        // anderes einfach mit OSKAR bzw. Haru reden.
+        if PresenceWatch.shared.blocksHandsFree {
+            lines.append(.init(role: .system, text: "Gesprächsmodus nicht gestartet – niemand Vertrautes vor der Kamera."))
             return
         }
-        voiceTask = Task {
-            var silentRounds = 0
-            SpeechInput.shared.onPartial = { [weak self] in if self?.hearing == true { self?.partial = $0 } }
-            while voiceMode && !Task.isCancelled {
+        // Full-Duplex über Haru statt Hören-Antworten-Schleife (nicht bei Simulationen – die brauchen die Rolle)
+        if Prefs.haruEnabled, simulation == nil {
+            voiceMode = true
+            startHaru()
+            return
+        }
+        #endif
+        voiceMode = true
+        SpeechOutput.shared.conversationAudio = true
+        voiceTask?.cancel()
+        voiceTask = Task { await conversationLoop() }
+    }
+
+    func stopConversation() {
+        guard voiceMode else { return }
+        #if os(macOS)
+        if HaruConversation.shared.isActive {
+            voiceMode = false
+            status = ""
+            partial = ""
+            HaruConversation.shared.stop()   // ruft onEnded(.stopped)
+            return
+        }
+        #endif
+        voiceMode = false
+        SpeechOutput.shared.conversationAudio = false
+        voiceTask?.cancel()
+        voiceTask = nil
+        SpeechInput.shared.cancel()
+        isListening = false
+        hearing = false
+    }
+
+    /// Läuft gerade ein Haru-Gespräch? Dann spricht OSKAR nichts dazwischen.
+    var haruActive: Bool {
+        #if os(macOS)
+        return HaruConversation.shared.isActive
+        #else
+        return false
+        #endif
+    }
+
+    #if os(macOS)
+    /// Gesprächsmodus über Haru: Haru plaudert, OSKAR schreibt mit und übernimmt Aufträge („Oskar, …“).
+    private func startHaru() {
+        let haru = HaruConversation.shared
+        haru.onUser = { [weak self] text in
+            self?.lines.append(.init(role: .user, text: text))
+            self?.partial = ""
+        }
+        haru.onOskar = { [weak self] text in self?.lines.append(.init(role: .oskar, text: text)) }
+        haru.onPartial = { [weak self] text in self?.partial = text }
+        // Sprechen zählt als Anwesenheit; ist man weg, prüft OSKAR, wer da spricht (ggf. Sperre → onAway beendet Haru)
+        haru.onUserSpeech = { PresenceWatch.shared.noteVoice() }
+        haru.onCommand = { [weak self] task in
+            guard let self else { return }
+            // Haru-Sitzung endet gleich danach; der normale Assistent übernimmt (schreibt den Auftrag selbst in den Chat)
+            self.voiceMode = false
+            self.status = ""
+            self.partial = ""
+            Task {
+                guard await PresenceWatch.shared.admitVoice() else {
+                    self.lines.append(.init(role: .system, text: "Nicht ausgeführt – niemand Vertrautes vor der Kamera."))
+                    return
+                }
+                await self.send(task, speak: true)
+            }
+        }
+        haru.onEnded = { [weak self] reason in
+            guard let self else { return }
+            self.voiceMode = false
+            self.status = ""
+            self.partial = ""
+            if let m = reason.message { self.lines.append(.init(role: .system, text: m)) }
+            if case .userEnded = reason {
+                let bye = Prefs.language.hasPrefix("en") ? "Alright, talk soon." : "Alles klar, bis später."
+                self.lines.append(.init(role: .oskar, text: bye))
+                Task { await SpeechOutput.shared.speak(bye) }
+            }
+        }
+        haru.start()
+    }
+    #endif
+
+    private func conversationLoop() async {
+        var silentRounds = 0
+        var carried: String?
+        let english = { (self.simulation?.language ?? Prefs.language).hasPrefix("en") }
+        while voiceMode && !Task.isCancelled {
+            // Warten, bis OSKAR frei ist (z. B. noch spricht oder denkt)
+            while voiceMode && (isBusy || SpeechOutput.shared.isSpeaking || isListening) && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            guard voiceMode, !Task.isCancelled else { break }
+            var heard = ""
+            if let c = carried {
+                heard = c; carried = nil
+            } else {
                 do {
-                    hearing = true
-                    let heard = try await SpeechInput.shared.listen()
-                    hearing = false
-                    partial = heard
-                    if heard.isEmpty {
-                        silentRounds += 1
-                        if silentRounds >= 3 { voiceMode = false }
-                        continue
+                    SpeechInput.shared.onPartial = { [weak self] in if self?.hearing == true { self?.partial = $0 } }
+                    hearing = true; isListening = true
+                    heard = try await SpeechInput.shared.listen(language: simulation?.language ?? Prefs.language, silence: 1.2,
+                                                                takeoverAfter: simulation != nil ? 30 : 45)
+                    hearing = false; isListening = false
+                    // OSKAR hat nach langem Monolog das Wort ergriffen → die Rolle darf einhaken
+                    if SpeechInput.shared.endedByTakeover, simulation != nil, !heard.isEmpty {
+                        tookOver = true
                     }
-                    silentRounds = 0
-                    let lower = heard.lowercased()
-                    if ["stopp", "stop", "danke oskar", "thanks oskar", "ende"].contains(where: lower.hasSuffix) {
-                        voiceMode = false
-                        await SpeechOutput.shared.speak(Prefs.language.hasPrefix("en") ? "Okay, talk soon." : "Alles klar, bis gleich.")
-                        break
-                    }
-                    await send(heard)
-                    fadeOutHeard(heard)
                 } catch {
-                    hearing = false
-                    partial = ""
-                    if !(error is CancellationError) {
-                        lines.append(.init(role: .system, text: error.localizedDescription))
-                        voiceMode = false
-                    }
+                    hearing = false; isListening = false; partial = ""
+                    if !(error is CancellationError) { lines.append(.init(role: .system, text: error.localizedDescription)) }
+                    stopConversation()
                     break
                 }
             }
+            heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard voiceMode else { break }
+            if heard.isEmpty {
+                silentRounds += 1
+                if silentRounds >= 2, simulation == nil {
+                    stopConversation()
+                    await SpeechOutput.shared.speak(english() ? "I'll be here if you need me." : "Ich bin da, wenn du mich brauchst.")
+                    break
+                }
+                continue
+            }
+            silentRounds = 0
+            #if os(macOS)
+            // Wer spricht, während man als weg gilt, muss sich vor der Kamera ausweisen – sonst endet das Gespräch
+            guard await PresenceWatch.shared.admitVoice() else {
+                partial = ""
+                stopConversation()
+                break
+            }
+            // Während der Prüfung beendet?
+            guard voiceMode, !Task.isCancelled else { partial = ""; break }
+            #endif
+            partial = heard
+            if simulation == nil, Self.endsConversation(heard) {
+                lines.append(.init(role: .user, text: heard))
+                stopConversation()
+                let bye = english() ? "Alright, talk soon." : "Alles klar, bis später."
+                lines.append(.init(role: .oskar, text: bye))
+                await SpeechOutput.shared.speak(bye)
+                fadeOutHeard(heard)
+                break
+            }
+            // Antworten – und währenddessen auf Dazwischenreden achten
+            replyFinished = false
+            let watcher = Task { await self.watchBargeIn() }
+            // Denkt OSKAR länger, kurz signalisieren, dass er dran ist – wie im echten Gespräch
+            let filler = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1700))
+                guard !Task.isCancelled, !self.replyFinished, !SpeechOutput.shared.isSpeaking, self.voiceMode else { return }
+                await SpeechOutput.shared.speak(self.fillerWord())
+            }
+            await send(heard)
+            filler.cancel()
+            replyFinished = true
+            let interruption = await watcher.value
+            fadeOutHeard(heard)
+            if let interruption, !interruption.isEmpty { carried = interruption }
+        }
+    }
+
+    private func fillerWord() -> String {
+        let en = (simulation?.language ?? Prefs.language).hasPrefix("en")
+        let words = simulation != nil ? (en ? ["Hmm.", "Mhm."] : ["Hm.", "Mhm."])
+                                      : (en ? ["Hmm, one sec.", "Okay, let me see."] : ["Hm, Moment.", "Okay, mal sehen.", "Einen Moment."])
+        return words.randomElement() ?? "Hm."
+    }
+
+    /// Hört zu, solange OSKAR antwortet (auch über mehrere Sprechabschnitte, z. B. Füllwort + Antwort).
+    /// Sagt der Nutzer etwas, das nicht OSKARs Echo und kein bloßes „mhm“ ist, verstummt OSKAR und das Gesagte wird die nächste Eingabe.
+    private func watchBargeIn() async -> String? {
+        while voiceMode && !Task.isCancelled {
+            while !SpeechOutput.shared.isSpeaking {
+                if replyFinished || !voiceMode || Task.isCancelled { return nil }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+            if let heard = await listenDuringSpeech() { return heard }
+            // Abschnitt zu Ende ohne Unterbrechung – auf den nächsten warten (oder Ende der Antwort)
+            if replyFinished && !SpeechOutput.shared.isSpeaking { return nil }
+        }
+        return nil
+    }
+
+    private func listenDuringSpeech() async -> String? {
+        var triggered = false
+        SpeechInput.shared.onPartial = { [weak self] p in
+            guard let self else { return }
+            if !triggered, Self.isBargeIn(p, spoken: SpeechOutput.shared.spokenText) {
+                triggered = true
+                SpeechOutput.shared.stop()
+                SwarmSignal.shared.mode = .listening
+                self.hearing = true
+            }
+            if triggered { self.partial = Self.stripEcho(p, spoken: SpeechOutput.shared.spokenText) }
+        }
+        // Antwort zu Ende, ohne dass jemand dazwischengeredet hat → Mithören beenden
+        let monitor = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                if !triggered && !SpeechOutput.shared.isSpeaking {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if !triggered && !SpeechOutput.shared.isSpeaking { SpeechInput.shared.cancel(); return }
+                }
+            }
+        }
+        defer { monitor.cancel(); hearing = false }
+        do {
+            let heard = try await SpeechInput.shared.listen(language: simulation?.language ?? Prefs.language, silence: 1.3, bargeIn: true)
+            return triggered ? Self.stripEcho(heard, spoken: SpeechOutput.shared.spokenText) : nil
+        } catch {
+            return nil
+        }
+    }
+
+    private static func words(_ s: String) -> [String] {
+        s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+
+    /// Ist das Gehörte der Nutzer – und nicht OSKARs eigene Stimme aus dem Lautsprecher?
+    static func isBargeIn(_ partial: String, spoken: String) -> Bool {
+        let heard = words(partial)
+        guard !heard.isEmpty else { return false }
+        let own = Set(words(spoken))
+        // Zustimmungslaute („mhm“, „ja genau“) unterbrechen nicht – im echten Gespräch auch nicht
+        let backchannel: Set<String> = ["ja", "jaja", "mhm", "hm", "hmm", "aha", "okay", "ok", "genau", "stimmt", "richtig", "klar", "achso", "ah", "oh", "äh", "ähm",
+                                        "yes", "yeah", "yep", "right", "sure", "uh", "huh", "mm", "um"]
+        let novel = heard.filter { !own.contains($0) && !backchannel.contains($0) }
+        let stops: Set<String> = ["stopp", "stop", "warte", "halt", "moment", "wait", "hold", "nein", "no"]
+        if let first = heard.first(where: { !own.contains($0) }), stops.contains(first) { return true }
+        // Widerspruch darf sofort unterbrechen, sonst erst ab vier eigenen Wörtern (nicht beim bloßen Zustimmen)
+        let objection: Set<String> = ["nicht", "falsch", "quatsch", "stimmt nicht", "doch", "aber", "wrong", "not", "actually"]
+        if novel.count >= 2, novel.contains(where: objection.contains) { return true }
+        return novel.count >= 4 && novel.count * 2 >= heard.count
+    }
+
+    /// Echo-Wörter am Anfang entfernen (das Mikrofon hat OSKAR selbst noch mitgehört).
+    static func stripEcho(_ text: String, spoken: String) -> String {
+        let own = Set(words(spoken))
+        var parts = text.split(separator: " ").map(String.init)
+        while let w = parts.first, own.contains(words(w).first ?? "") { parts.removeFirst() }
+        return parts.joined(separator: " ")
+    }
+
+    static func startsConversation(_ text: String) -> Bool {
+        let t = text.lowercased()
+        return t.range(of: #"\b(lass uns (reden|quatschen|plaudern|unterhalten)|gesprächsmodus|unterhalte dich mit mir|lass uns ein gespräch führen|conversation mode|let'?s (talk|chat))\b"#, options: .regularExpression) != nil
+    }
+
+    static func endsConversation(_ text: String) -> Bool {
+        let t = text.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        if ["stopp", "stop", "ende", "tschüss", "tschüs", "bye", "goodbye"].contains(t) { return true }
+        return t.range(of: #"(das war'?s|das wars|gespräch beenden|beende das gespräch|gesprächsmodus aus|danke,? oskar$|bis später$|that'?s all|end (the )?conversation)"#, options: .regularExpression) != nil
+    }
+
+    // MARK: Simulation
+
+    func startSimulation(title: String, scenario: String, language: String, speak: Bool = true) async {
+        // Haru kann keine Rolle spielen – erst beenden, die Simulation läuft im klassischen Gesprächsmodus
+        if haruActive { stopConversation() }
+        do {
+            let sim = try RolePlay(title: title, scenario: scenario, language: language)
+            simulation = sim
+            isBusy = true
+            status = "Simulation wird vorbereitet …"
+            defer { isBusy = false; status = "" }
+            let english = language.hasPrefix("en")
+            lines.append(.init(role: .system, text: english
+                ? "Simulation: \(title). Say “hint” for a tip, “feedback” or “end simulation” to finish."
+                : "Simulation: \(title). „Tipp“ gibt einen Hinweis, „Feedback“ oder „Simulation beenden“ beendet die Übung."))
+            let opening = try await sim.open()
+            lines.append(.init(role: .oskar, text: opening))
+            if speak { await SpeechOutput.shared.speak(opening) }
+            startConversation() // Üben geht am besten freihändig
+        } catch {
+            simulation = nil
+            lines.append(.init(role: .system, text: "Simulation: \(error.localizedDescription)"))
+        }
+    }
+
+    /// Simulation beenden – mit gesprochenem Feedback oder ohne.
+    func endSimulation(feedback: Bool, speak: Bool = true) async {
+        guard let sim = simulation else { return }
+        simulation = nil
+        guard feedback else {
+            let t = sim.language.hasPrefix("en") ? "Simulation cancelled." : "Simulation abgebrochen."
+            lines.append(.init(role: .system, text: t))
+            return
+        }
+        isBusy = true
+        status = "Werte das Gespräch aus …"
+        defer { isBusy = false; status = "" }
+        do {
+            let fb = try await sim.feedback()
+            lines.append(.init(role: .oskar, text: fb))
+            if speak { await SpeechOutput.shared.speak(fb) }
+        } catch {
+            lines.append(.init(role: .system, text: "Feedback: \(error.localizedDescription)"))
+        }
+    }
+
+    private func simulationTurn(_ sim: RolePlay, _ text: String, speak: Bool) async -> String? {
+        let t = text.lowercased()
+        if t.range(of: #"\b(abbrechen|cancel)\b"#, options: .regularExpression) != nil {
+            await endSimulation(feedback: false, speak: speak)
+            return nil
+        }
+        if t.range(of: #"(simulation beenden|beende die simulation|übung beenden|ende der übung|feedback|wie war ich|how did i do|end (the )?simulation)"#, options: .regularExpression) != nil
+            || Self.endsConversation(text) {
+            await endSimulation(feedback: true, speak: speak)
+            return nil
+        }
+        isBusy = true
+        status = "…"
+        defer { isBusy = false; status = "" }
+        SwarmSignal.shared.mode = .thinking
+        do {
+            let cutIn = tookOver
+            tookOver = false
+            let reply = try await sim.reply(to: text, cutIn: cutIn)
+            lines.append(.init(role: .oskar, text: reply))
+            if speak { await SpeechOutput.shared.speak(reply) } else { SwarmSignal.shared.mode = .idle }
+            return reply
+        } catch {
+            SwarmSignal.shared.mode = .idle
+            lines.append(.init(role: .system, text: error.localizedDescription))
+            return nil
         }
     }
 

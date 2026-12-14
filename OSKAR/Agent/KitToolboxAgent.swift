@@ -8,6 +8,8 @@ final class KitToolboxAgent {
     nonisolated static let defaultBaseURL = "https://ki-toolbox.scc.kit.edu/api/v1"
     var onStatus: ((String) -> Void)?
     private var history: [JSON] = []
+    /// Eigener System-Prompt statt OSKARs (z. B. für Rollenspiele).
+    private var systemOverride: String?
     private var lastActivity = Date.distantPast
 
     private var baseURL: String { Prefs.kitBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) }
@@ -127,7 +129,7 @@ final class KitToolboxAgent {
         guard let url = URL(string: baseURL + "/chat/completions") else { throw err("Ungültige KI-Toolbox-URL.") }
         var body: [String: JSON] = [
             "model": .string(Prefs.kitModel),
-            "messages": .array([["role": "system", "content": .string(OskarAgent.systemPrompt)]] + history),
+            "messages": .array([["role": "system", "content": .string(systemOverride ?? OskarAgent.systemPrompt)]] + history),
         ]
         if withTools { body["tools"] = .array(tools) }
 
@@ -173,6 +175,14 @@ final class KitToolboxAgent {
             throw agent.err("KI-Toolbox lieferte kein gültiges Briefing.")
         }
         return try JSONDecoder().decode(Briefing.self, from: Data(text[open...close].utf8))
+    }
+
+    /// Freies Gespräch mit eigenem System-Prompt, ohne Werkzeuge (Verlauf im OpenAI-Format: role/content).
+    static func chat(system: String, messages: [JSON]) async throws -> String {
+        let agent = KitToolboxAgent()
+        agent.systemOverride = system
+        agent.history = messages
+        return try await agent.complete(withTools: false)["content"]?.string ?? ""
     }
 
     /// Einfache Ein-Satz-Anfrage ohne Werkzeuge und Verlauf.

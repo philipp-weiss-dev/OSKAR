@@ -34,6 +34,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     var isSpeaking: Bool { synth.isSpeaking || thorstenActive }
+    /// Was OSKAR gerade sagt (ohne Emotions-Tags) – zum Ausfiltern des eigenen Echos beim Dazwischenreden.
+    var spokenText: String { current.plain }
+    /// Gesprächsmodus: Audio so einrichten, dass während des Sprechens zugehört werden kann (iOS: voiceChat mit Echounterdrückung).
+    var conversationAudio = false
 
     /// Kennung der Thorsten-Stimme in den Einstellungen.
     static let thorstenID = "thorsten"
@@ -63,7 +67,14 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         #if os(iOS)
         // duckOthers: Musik wird beim Sprechen nur leiser, nicht pausiert. Kein .spokenAudio – das
         // lässt manche Apps pausieren statt leiser werden.
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
+        if conversationAudio {
+            let s = AVAudioSession.sharedInstance()
+            if s.category != .playAndRecord || s.mode != .voiceChat {
+                try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+            }
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
+        }
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
         let lang = Self.detectLanguage(text)

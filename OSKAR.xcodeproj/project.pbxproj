@@ -42,8 +42,21 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		A20000000000000000000001 /* OSKAR */ = {isa = PBXFileSystemSynchronizedRootGroup; path = OSKAR; sourceTree = "<group>"; };
+		A20000000000000000000001 /* OSKAR */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (A20000000000000000000002 /* Exceptions for "OSKAR" folder in "OSKAR" target */, ); path = OSKAR; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		A20000000000000000000002 /* Exceptions for "OSKAR" folder in "OSKAR" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			platformFiltersByRelativePath = {
+				Resources/LipReading/AVSRDecoder.mlpackage = (ios, );
+				Resources/LipReading/AVSREncoder.mlpackage = (ios, );
+				Resources/LipReadingMac/AVSRDecoder.mlpackage = (macos, );
+				Resources/LipReadingMac/AVSREncoder.mlpackage = (macos, );
+			};
+			target = A50000000000000000000001 /* OSKAR */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		A30000000000000000000001 /* Frameworks */ = {

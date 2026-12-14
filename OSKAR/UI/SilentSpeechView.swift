@@ -45,6 +45,21 @@ extension Prefs {
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "lipFreeMode") }
     }
+    /// Ausrichtung der Mundbilder fürs freie englische Lesen (die Messung übernimmt die beste).
+    static var lipAlignment: MouthAlignment {
+        get { UserDefaults.standard.string(forKey: "lipAlignment").flatMap(MouthAlignment.init(rawValue:)) ?? .fourPoint }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "lipAlignment") }
+    }
+    /// Persönlich angepasstes Lippenlese-Modell nutzen (wenn eines trainiert wurde).
+    static var usePersonalLip: Bool {
+        get { UserDefaults.standard.object(forKey: "usePersonalLip") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "usePersonalLip") }
+    }
+    /// Projektordner mit Tools/avsr (für das Training auf dem Mac).
+    static var lipToolsPath: String {
+        get { UserDefaults.standard.string(forKey: "lipToolsPath") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "lipToolsPath") }
+    }
     /// Strenge der Erkennung (0.8 großzügig … 1.25 streng).
     static var silentStrictness: Float {
         get { UserDefaults.standard.object(forKey: "silentStrictness") as? Float ?? 1 }
@@ -104,6 +119,20 @@ struct SilentSpeechView: View {
                     if v == .english { loadEnglish() }
                 }
                 if freeMode == .english {
+                    NavigationLink {
+                        LipEvalView()
+                    } label: {
+                        Label("Genauigkeit messen", systemImage: "gauge.with.dots.needle.33percent")
+                    }
+                    .disabled(!model.englishLipModelBundled || recording)
+                    #if os(macOS)
+                    NavigationLink {
+                        LipTrainView()
+                    } label: {
+                        Label("Auf meine Lippen anpassen", systemImage: "person.crop.square.badge.camera")
+                    }
+                    .disabled(!model.englishLipModelBundled || recording)
+                    #endif
                     Label(englishStatus.isEmpty ? (model.englishLipModelBundled ? "Modell an Bord" : "Modell fehlt in dieser App-Version") : englishStatus,
                           systemImage: model.englishLipModelBundled ? "checkmark.seal" : "exclamationmark.triangle")
                         .font(.footnote)
@@ -349,7 +378,7 @@ struct SilentSpeechView: View {
 
 /// Kamera-Vorschau beim Anlernen (damit man sieht, ob das Gesicht im Bild ist).
 #if os(iOS)
-private struct CameraPreview: UIViewRepresentable {
+struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     func makeUIView(context: Context) -> PreviewView { let v = PreviewView(); v.layer0.session = session; v.layer0.videoGravity = .resizeAspectFill; return v }
     func updateUIView(_ v: PreviewView, context: Context) {}
@@ -359,7 +388,7 @@ private struct CameraPreview: UIViewRepresentable {
     }
 }
 #else
-private struct CameraPreview: NSViewRepresentable {
+struct CameraPreview: NSViewRepresentable {
     let session: AVCaptureSession
     func makeNSView(context: Context) -> NSView {
         let v = NSView(); v.wantsLayer = true

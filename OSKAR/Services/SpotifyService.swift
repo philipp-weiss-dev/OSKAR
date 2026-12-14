@@ -231,15 +231,98 @@ enum SpotifyService {
 
 
     /// Was läuft gerade? (für den Stimmungs-Visualizer)
-    static func playbackState() async -> (playing: Bool, uri: String?, name: String, artist: String, progress: Double?)? {
+    static func playbackState() async -> (playing: Bool, uri: String?, name: String, artist: String, progress: Double?, duration: Double?)? {
         guard SpotifyAuth.shared.isLoggedIn, let token = try? await SpotifyAuth.shared.token(),
               let s = try? await request(URL(string: "https://api.spotify.com/v1/me/player")!, token: token) else { return nil }
-        if s.status == 204 { return (false, nil, "", "", nil) }
+        if s.status == 204 { return (false, nil, "", "", nil, nil) }
         guard let j = try? JSON.parse(s.data) else { return nil }
         let item = j["item"]
         return (j["is_playing"]?.bool ?? false, item?["uri"]?.string, item?["name"]?.string ?? "",
                 (item?["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", "),
-                j["progress_ms"]?.double.map { $0 / 1000 })
+                j["progress_ms"]?.double.map { $0 / 1000 }, item?["duration_ms"]?.double.map { $0 / 1000 })
+    }
+
+    // MARK: - Audio-Analyse (Song-Abschnitte)
+
+    /// Spotifys Analyse eines Songs: echte Abschnittsgrenzen mit Lautstärke, Tonart und Tempo.
+    struct AudioAnalysis: Sendable {
+        struct Section: Sendable {
+            let start: Double, duration: Double, loudness: Double, tempo: Double
+            let key: Int, mode: Int, confidence: Double
+        }
+        let duration: Double?
+        /// Gemessenes Song-Tempo, falls Spotify sich halbwegs sicher ist.
+        let tempo: Float?
+        let sections: [Section]
+
+        /// Kurzbeschreibung für das Modell: „0:00 leise, a-Moll, 92 BPM | 0:41 laut, C-Dur, 128 BPM“.
+        var promptText: String {
+            let loudest = sections.map(\.loudness).max() ?? 0
+            let keys = ["C", "Cis", "D", "Es", "E", "F", "Fis", "G", "As", "A", "B", "H"]
+            return sections.map { s in
+                let diff = s.loudness - loudest
+                var parts = [MoodTimeline.clock(s.start), diff > -2 ? "laut" : diff > -5 ? "mittel" : diff > -10 ? "leise" : "sehr leise"]
+                if (0..<12).contains(s.key), s.mode == 0 || s.mode == 1 {
+                    parts.append(s.mode == 1 ? "\(keys[s.key])-Dur" : "\(keys[s.key].lowercased())-Moll")
+                }
+                if s.tempo > 0 { parts.append("\(Int(s.tempo.rounded())) BPM") }
+                return parts.joined(separator: ", ")
+            }.joined(separator: " | ")
+        }
+    }
+
+    private static var analysisCache: [String: AudioAnalysis] = [:]
+    private static var analysisMisses: Set<String> = []
+    /// Spotify hat den Endpunkt für viele Apps abgeschaltet (403) – dann in dieser Sitzung nicht mehr fragen.
+    private static var analysisBlocked = false
+
+    /// Abschnitte eines Songs aus Spotifys Audio-Analyse, je Song nur einmal abgefragt. `nil`, wenn nicht verfügbar.
+    static func audioAnalysis(uri: String) async -> AudioAnalysis? {
+        let p = uri.split(separator: ":")
+        guard p.count == 3, p[1] == "track", !analysisBlocked, !analysisMisses.contains(uri) else { return nil }
+        if let hit = analysisCache[uri] { return hit }
+        guard SpotifyAuth.shared.isLoggedIn, let token = try? await SpotifyAuth.shared.token(),
+              let res = try? await request(URL(string: "https://api.spotify.com/v1/audio-analysis/\(p[2])")!, token: token)
+        else { return nil }
+        // Die Antwort ist groß (bis ~1,5 MB: Segmente, Takte, Schläge) – nur Abschnitte und Tempo lesen, abseits des
+        // Hauptthreads (dort zeichnet auch der Schwarm, sonst ruckelt er bei jedem Songwechsel)
+        let data = res.data
+        let decoded: AudioAnalysis? = res.status == 200 ? await Task.detached(priority: .utility) { Self.decodeAnalysis(data) }.value : nil
+        guard let a = decoded else {
+            if res.status == 403 {
+                analysisBlocked = true
+                log("Audio-Analyse für diese App gesperrt (403) – Stimmungsverlauf nur nach Titel")
+            } else {
+                analysisMisses.insert(uri)
+                log("Audio-Analyse → \(res.status)")
+            }
+            return nil
+        }
+        if analysisCache.count > 50 { analysisCache.removeAll() }
+        analysisCache[uri] = a
+        log("Audio-Analyse: \(a.sections.count) Abschnitte, \(a.tempo.map { "\(Int($0)) BPM" } ?? "Tempo unsicher")")
+        return a
+    }
+
+    /// Liest nur `track` und `sections` – Segmente, Takte und Schläge überspringt der Decoder, ohne sie aufzubauen.
+    nonisolated private static func decodeAnalysis(_ data: Data) -> AudioAnalysis? {
+        struct Raw: Decodable {
+            struct T: Decodable { let tempo: Double?; let tempo_confidence: Double?; let duration: Double? }
+            struct S: Decodable {
+                let start: Double; let duration: Double?; let loudness: Double?; let tempo: Double?
+                let key: Int?; let mode: Int?; let confidence: Double?
+            }
+            let track: T?
+            let sections: [S]?
+        }
+        guard let raw = try? JSONDecoder().decode(Raw.self, from: data) else { return nil }
+        let sections = (raw.sections ?? []).map {
+            AudioAnalysis.Section(start: $0.start, duration: $0.duration ?? 0, loudness: $0.loudness ?? 0, tempo: $0.tempo ?? 0,
+                                  key: $0.key ?? -1, mode: $0.mode ?? -1, confidence: $0.confidence ?? 0)
+        }
+        let t = raw.track
+        let tempo = (t?.tempo_confidence ?? 0) >= 0.2 ? t?.tempo.map { Float($0) } : nil
+        return AudioAnalysis(duration: t?.duration, tempo: tempo.flatMap { $0 > 0 ? $0 : nil }, sections: sections)
     }
 
     /// Spielt Spotify gerade irgendetwas? `nil`, wenn das nicht feststellbar ist.

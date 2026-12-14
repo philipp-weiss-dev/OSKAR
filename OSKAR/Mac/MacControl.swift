@@ -65,20 +65,20 @@ enum MacControl {
         let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
         let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = right ? .right : .left
-        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: button)?.post(tap: .cghidEventTap)
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: button)?.postFromOSKAR()
         for n in 1...(double ? 2 : 1) {
             let d = CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: p, mouseButton: button)
             let u = CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: p, mouseButton: button)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             u?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-            d?.post(tap: .cghidEventTap); u?.post(tap: .cghidEventTap)
+            d?.postFromOSKAR(); u?.postFromOSKAR()
         }
     }
 
     static func scroll(dy: Int) throws {
         try requireAX()
         CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(-dy), wheel2: 0, wheel3: 0)?
-            .post(tap: .cghidEventTap)
+            .postFromOSKAR()
     }
 
     static func type(_ text: String) throws {
@@ -88,7 +88,9 @@ enum MacControl {
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
                 e?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                e?.post(tap: .cghidEventTap)
+                // Ohne ausdrückliche Flags erbt das Ereignis z. B. ⌘ vom vorigen Tastenkürzel – aus Text würden Befehle
+                e?.flags = []
+                e?.postFromOSKAR()
             }
         }
     }
@@ -102,7 +104,9 @@ enum MacControl {
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
                 e?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                e?.post(tap: .cghidEventTap)
+                // Ohne ausdrückliche Flags erbt das Ereignis z. B. ⌘ vom vorigen Tastenkürzel – aus Text würden Befehle
+                e?.flags = []
+                e?.postFromOSKAR()
             }
             try await Task.sleep(for: .milliseconds(12))
         }
@@ -127,7 +131,7 @@ enum MacControl {
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags
-            e?.post(tap: .cghidEventTap)
+            e?.postFromOSKAR()
         }
     }
 

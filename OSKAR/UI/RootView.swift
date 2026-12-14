@@ -4,12 +4,19 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var input = ""
     @State private var showSettings = false
+    #if os(macOS)
+    @State private var haru = HaruConversation.shared
+    #endif
     @State private var showSafeWake = false
+    @State private var showSimulation = false
     /// Textfeld ist standardmäßig versteckt – nach oben wischen zeigt es, nach unten wischen versteckt es.
     @State private var showInput = false
     @FocusState private var inputFocused: Bool
     @State private var browser = OskarBrowser.shared
     @State private var gate = ConfirmGate.shared
+    #if os(macOS)
+    @State private var demo = Demonstrator.shared
+    #endif
     @State private var inputHeight: CGFloat = 0
     @AppStorage("chatHeight") private var chatHeight: Double = 460
     @AppStorage("chatFontSize") private var chatFontSize: Double = 15
@@ -45,6 +52,10 @@ struct RootView: View {
 
             VStack(spacing: 0) {
                 topBar
+                if model.voiceMode || model.simulation != nil { modeBanner.padding(.top, 6).transition(.opacity) }
+                #if os(macOS)
+                if demo.isRecording || demo.playing != nil { demoBanner.padding(.top, 6).transition(.opacity) }
+                #endif
                 Spacer()
                 transcript
                 if showInput {
@@ -59,6 +70,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showSafeWake) { SafeWakeView() }
+        .sheet(isPresented: $showSimulation) { SimulationView() }
         // Browser legt sich bildschirmfüllend über alles (kein Sheet)
         .overlay {
             if browser.showSheet {
@@ -121,6 +133,9 @@ struct RootView: View {
             }
             HStack {
                 iconButton("sun.horizon", label: "Morning Briefing") { showSafeWake = true }
+                iconButton(model.voiceMode ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
+                           label: model.voiceMode ? "Gespräch beenden" : "Gesprächsmodus") { model.toggleVoiceMode() }
+                iconButton("theatermasks", label: "Simulation") { showSimulation = true }
                 Spacer()
                 if browser.used {
                     iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
@@ -130,6 +145,65 @@ struct RootView: View {
         }
         .padding(.top, 8)
     }
+
+    private var bannerText: String {
+        #if os(macOS)
+        if haru.isActive {
+            if case .running = haru.state { return "Gespräch mit Haru – „Oskar, …“ für Aufträge, „Danke, das war's“ zum Beenden" }
+            return haru.statusText
+        }
+        #endif
+        return "Gespräch läuft – sag „Danke, das war's“"
+    }
+
+    /// Zeigt an, dass ein Gespräch oder eine Simulation läuft – mit Knopf zum Beenden.
+    private var modeBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: model.simulation != nil ? "theatermasks.fill" : "waveform")
+                .foregroundStyle(accent)
+            Text(model.simulation.map { "Simulation: \($0.title)" } ?? bannerText)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1)
+            if model.simulation != nil {
+                Button("Feedback") { Task { await model.endSimulation(feedback: true) } }
+                    .font(.footnote.weight(.semibold)).buttonStyle(.plain).foregroundStyle(accent)
+                Button {
+                    Task { await model.endSimulation(feedback: false); model.stopConversation() }
+                } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.5)).accessibilityLabel("Simulation abbrechen")
+            } else {
+                Button { model.stopConversation() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.5)).accessibilityLabel("Gespräch beenden")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.white.opacity(0.08), in: Capsule())
+        .animation(.easeOut(duration: 0.25), value: model.voiceMode)
+    }
+
+    #if os(macOS)
+    /// Zuschauen bzw. Nachmachen läuft
+    private var demoBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: demo.isRecording ? "record.circle" : "play.circle.fill")
+                .foregroundStyle(demo.isRecording ? .red : accent)
+            Text(demo.isRecording ? "Ich schaue zu · \(demo.steps.count) Schritte" : "Mache „\(demo.playing ?? "")“ nach")
+                .font(.footnote.weight(.medium)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            if demo.isRecording {
+                Button("Fertig") { Task { await model.finishDemo(speak: true) } }
+                    .font(.footnote.weight(.semibold)).buttonStyle(.plain).foregroundStyle(accent)
+                Button { model.cancelDemo() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.5)).accessibilityLabel("Vorführung verwerfen")
+            } else {
+                Button("Stopp") { demo.stopPlayback = true }
+                    .font(.footnote.weight(.semibold)).buttonStyle(.plain).foregroundStyle(accent)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.white.opacity(0.08), in: Capsule())
+    }
+    #endif
 
     private var transcript: some View {
         VStack(spacing: 8) {
@@ -206,8 +280,14 @@ struct RootView: View {
         return HStack(alignment: .bottom) {
             if line.role == .user { Spacer(minLength: 40) }
             Group {
-                if line.role == .oskar { oskarText(line.text) }
-                else { Text(line.text) }
+                if line.photos.isEmpty {
+                    if line.role == .oskar { oskarText(line.text) } else { Text(line.text) }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if line.role == .oskar { oskarText(line.text) } else { Text(line.text) }
+                        photoStrip(line.photos)
+                    }
+                }
             }
             .font(line.role == .system ? chatStyle.font(0.82) : chatStyle.font())
             .foregroundStyle(line.role == .system ? .white.opacity(0.5) : .white.opacity(0.92))
@@ -226,6 +306,31 @@ struct RootView: View {
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .textSelection(.enabled)
             if line.role != .user { Spacer(minLength: 40) }
+        }
+    }
+
+    /// Mitgeschickte Fotos als kleine Vorschaubilder; Antippen öffnet das Foto.
+    private func photoStrip(_ urls: [URL]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(urls, id: \.self) { url in
+                    Button {
+                        #if os(macOS)
+                        NSWorkspace.shared.open(url)
+                        #endif
+                    } label: {
+                        AsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.white.opacity(0.06)
+                        }
+                        .frame(width: 120, height: 90)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Foto öffnen")
+                }
+            }
         }
     }
 

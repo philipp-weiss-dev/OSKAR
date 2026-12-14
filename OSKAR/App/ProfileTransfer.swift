@@ -41,7 +41,7 @@ enum ProfileTransfer {
 
     /// Gerätebezogenes oder Zwischengespeichertes wird nicht übertragen.
     private static let skipKeys: Set<String> = [
-        "songMoods3", "songMoods4", "safeWakeLog", "lastSafeWake", "pendingSafeWakeSong", "pendingSafeWakeSongKind",
+        "songMoods3", "songMoods4", "songMoods5", "songMoods6", "safeWakeLog", "lastSafeWake", "pendingSafeWakeSong", "pendingSafeWakeSongKind",
         "pendingSafeWake", "safeWakeFallbackID", "personaVersion", "lastLocation", "safeWakeAlarmID",
     ]
     private static let skipPrefixes = ["Apple", "NS", "com.apple", "AK", "WebKit", "PK", "INNext", "CK", "MSV", "_", "oskarTest"]

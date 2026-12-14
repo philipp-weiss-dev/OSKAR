@@ -17,6 +17,14 @@ final class SpeechInput {
     private var analyzerFinish: (() async -> String)?
     private var analyzerCancel: (() -> Void)?
     var onPartial: ((String) -> Void)?
+    /// Zuhören, während OSKAR spricht (Gesprächsmodus): Schwarm bleibt im Sprechmodus, kein Aufgeben nach 8 s.
+    private var bargeIn = false
+    /// Wann der Nutzer angefangen hat zu sprechen (für „OSKAR übernimmt nach langem Monolog“).
+    private var utteranceStart: Date?
+    /// Nach so vielen Sekunden Redezeit darf OSKAR an der nächsten Satzgrenze übernehmen (nil = nie).
+    private var takeoverAfter: Double?
+    /// Hat OSKAR das Zuhören beendet, um selbst das Wort zu ergreifen?
+    private(set) var endedByTakeover = false
 
     // Selbstregelnde Pegel-Anzeige: Grundrauschen und Spitzen werden mitgeführt, damit der Schwarm
     // auf jedem Gerät gleich stark reagiert (iPhone/iPad liefern im Messmodus ohne Verstärkung viel leiser).
@@ -37,11 +45,15 @@ final class SpeechInput {
     }
 
     /// Hört zu, bis der Nutzer ~1,4 s schweigt, und liefert den erkannten Text.
-    func listen(language: String = Prefs.language, silence: Double = 1.4) async throws -> String {
+    func listen(language: String = Prefs.language, silence: Double = 1.4, bargeIn: Bool = false, takeoverAfter: Double? = nil) async throws -> String {
         guard await Self.requestPermissions() else {
             throw NSError(domain: "OSKAR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Mikrofon- oder Spracherkennungszugriff fehlt."])
         }
         cancel()
+        self.bargeIn = bargeIn
+        self.takeoverAfter = takeoverAfter
+        utteranceStart = nil
+        endedByTakeover = false
         let analyzer: AnyObject?
         if #available(macOS 26.0, iOS 26.0, *) {
             analyzer = await AnalyzerSession.make(language: language)
@@ -59,10 +71,17 @@ final class SpeechInput {
         }
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        // duckOthers: laufende Musik wird beim Zuhören nur leiser (bessere Erkennung), nie pausiert.
-        // allowBluetoothA2DP: sonst schaltet iOS die Ausgabe von Bluetooth-Kopfhörern weg – Spotify pausiert dann.
-        try session.setCategory(.playAndRecord, mode: .measurement,
-                                options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        if bargeIn || SpeechOutput.shared.conversationAudio {
+            // Gesprächsmodus: Sprechen und Zuhören gleichzeitig, mit Echounterdrückung (voiceChat)
+            if session.category != .playAndRecord || session.mode != .voiceChat {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+            }
+        } else {
+            // duckOthers: laufende Musik wird beim Zuhören nur leiser (bessere Erkennung), nie pausiert.
+            // allowBluetoothA2DP: sonst schaltet iOS die Ausgabe von Bluetooth-Kopfhörern weg – Spotify pausiert dann.
+            try session.setCategory(.playAndRecord, mode: .measurement,
+                                    options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        }
         try session.setActive(true, options: .notifyOthersOnDeactivation)
         #endif
 
@@ -92,15 +111,15 @@ final class SpeechInput {
                     if let result {
                         self.transcript = result.bestTranscription.formattedString
                         self.onPartial?(self.transcript)
-                        self.armSilenceTimer(silence)
+                        self.armSilenceTimer(self.endpointDelay(self.transcript, base: silence))
                         if result.isFinal { self.complete(nil) }
                     } else if error != nil {
                         self.complete(self.transcript.isEmpty ? error : nil)
                     }
                 }
             }
-            // Wenn gar nichts gesagt wird, nach 8 s aufgeben
-            armSilenceTimer(8)
+            // Wenn gar nichts gesagt wird, nach 8 s aufgeben (beim Dazwischenreden beendet der Aufrufer)
+            armSilenceTimer(bargeIn ? 600 : 8)
         }
     }
 
@@ -110,7 +129,7 @@ final class SpeechInput {
             guard let self, self.continuation != nil else { return }
             self.transcript = text
             self.onPartial?(text)
-            self.armSilenceTimer(silence)
+            self.armSilenceTimer(self.endpointDelay(text, base: silence))
         }
         session.onError = { [weak self] error in
             #if DEBUG
@@ -137,7 +156,7 @@ final class SpeechInput {
         #endif
         return try await withCheckedThrowingContinuation { cont in
             continuation = cont
-            armSilenceTimer(8)
+            armSilenceTimer(bargeIn ? 600 : 8)
             session.start()
         }
     }
@@ -160,7 +179,7 @@ final class SpeechInput {
         }
         engine.prepare()
         try engine.start()
-        SwarmSignal.shared.mode = .listening
+        if !bargeIn { SwarmSignal.shared.mode = .listening }
     }
 
     func stop() { complete(nil) }
@@ -174,6 +193,55 @@ final class SpeechInput {
         teardown()
         continuation?.resume(throwing: CancellationError())
         continuation = nil
+    }
+
+    /// Wie lange nach der letzten Silbe gewartet wird, bevor das Zuhören endet – sofort bewertet am bisher Gesagten:
+    /// mitten im Satz („… und“, „weil“, „ähm“) deutlich länger, nach einem fertigen Satz kürzer.
+    private func endpointDelay(_ text: String, base: Double) -> Double {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty, utteranceStart == nil { utteranceStart = Date() }
+        let shape = Self.utteranceShape(t)
+        // Langer Monolog und Satz fertig → OSKAR darf übernehmen (wie ein Gesprächspartner, der einhakt)
+        if let limit = takeoverAfter, let start = utteranceStart, Date().timeIntervalSince(start) > limit, shape == .complete {
+            endedByTakeover = true
+            return 0.45
+        }
+        endedByTakeover = false
+        switch shape {
+        case .complete: return max(0.55, base * 0.5)
+        case .open: return base * 0.85
+        case .incomplete: return max(2.2, base * 1.8)
+        }
+    }
+
+    enum UtteranceShape: Equatable { case complete, open, incomplete }
+
+    /// Grobe, schnelle Einschätzung, ob ein Satz fertig ist – ohne Modell.
+    static func utteranceShape(_ text: String) -> UtteranceShape {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return .open }
+        if t.hasSuffix(",") || t.hasSuffix("-") || t.hasSuffix("–") || t.hasSuffix("…") || t.hasSuffix("...") { return .incomplete }
+        let words = t.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+        guard let last = words.last else { return .open }
+        // Zögern und Füllwörter am Ende: Der Satz geht weiter
+        let hesitation: Set<String> = ["äh", "ähm", "öhm", "öh", "hm", "hmm", "em", "ehm", "uh", "um", "uhm", "erm"]
+        // Wörter, nach denen im Deutschen/Englischen fast immer noch etwas kommt
+        let continuing: Set<String> = [
+            "und", "oder", "aber", "weil", "dass", "denn", "wenn", "ob", "sondern", "sowie", "bzw", "also", "damit", "obwohl", "falls", "bevor", "nachdem", "sodass",
+            "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines", "kein", "keine", "mein", "meine", "meinen", "dein", "deine", "sein", "seine", "ihr", "ihre", "unser", "unsere",
+            "zu", "zum", "zur", "mit", "von", "vom", "für", "auf", "in", "im", "an", "am", "bei", "beim", "nach", "über", "unter", "vor", "aus", "gegen", "ohne", "um", "bis", "durch", "zwischen", "wegen", "seit",
+            "ich", "du", "er", "wir", "man", "mir", "mich", "dir", "dich", "uns",
+            "ist", "sind", "bin", "bist", "war", "hat", "habe", "haben", "hast", "wird", "werde", "kann", "könnte", "soll", "sollte", "will", "möchte", "würde", "muss", "müsste", "darf",
+            "sehr", "ganz", "so", "noch", "mal", "eher", "etwas", "irgendwie", "quasi", "sozusagen", "zum beispiel",
+            "and", "or", "but", "because", "that", "which", "if", "so", "the", "a", "an", "to", "of", "with", "for", "in", "on", "at", "from", "my", "your", "our", "i", "we", "is", "are", "was", "would", "could", "should", "will", "can", "really", "very", "like",
+        ]
+        if hesitation.contains(last) || continuing.contains(last) { return .incomplete }
+        if t.hasSuffix(".") || t.hasSuffix("?") || t.hasSuffix("!") { return .complete }
+        // Kurze Antworten und typische Satzenden sind fertig
+        let closers: Set<String> = ["ja", "nein", "nee", "okay", "ok", "genau", "danke", "bitte", "stimmt", "richtig", "klar", "gut", "super", "stopp", "stop", "tschüss",
+                                    "yes", "no", "yeah", "thanks", "please", "right", "sure", "fine"]
+        if closers.contains(last) || words.count <= 2 { return .complete }
+        return .open
     }
 
     private func armSilenceTimer(_ seconds: Double) {

@@ -44,8 +44,17 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
     public struct Capture: Sendable {
         public let utterance: Utterance
         public let video: LipVideo
-        /// Ausgerichtete Mundausschnitte für das englische Modell (nur mit `recordsMouth`).
+        /// Ausgerichtete Mundausschnitte für freies Lesen (`MouthAlignment.standard`, nur mit `recordsMouth`).
         public let mouth: MouthClip?
+        /// Mundausschnitte wie bisher (live ausgerichtet) – passen zu den Netz-Merkmalen angelernter Sätze.
+        public let legacyMouth: MouthClip?
+        /// Gesichtsbilder der Äußerung, um andere Ausrichtungen zu vergleichen.
+        public let faces: FaceTrack?
+
+        /// Mundausschnitte mit einer bestimmten Ausrichtung.
+        public func mouth(_ alignment: MouthAlignment) -> MouthClip? {
+            alignment == .legacy ? legacyMouth : faces?.clip(alignment)
+        }
     }
 
     private var continuation: CheckedContinuation<Capture, Error>?
@@ -59,6 +68,8 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
     private let aligner = MouthAligner()
     private var recentMouths: [Data] = []
     private var mouths: [Data] = []
+    private var recentFaces: [FaceFrame?] = []
+    private var faces: [FaceFrame?] = []
     private var recentCrops: [Data] = []
     private var crops: [Data] = []
     private var frameTimes: [Date] = []
@@ -168,7 +179,9 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
         #endif
         guard let device, let input = try? AVCaptureDeviceInput(device: device) else { throw SilentSpeechError.noCamera }
         session.beginConfiguration()
-        session.sessionPreset = session.canSetSessionPreset(.vga640x480) ? .vga640x480 : .medium
+        // 720p: mehr Bildpunkte am Mund – die Ausrichtung mittelt sie auf die Größe der Trainingsvideos herunter
+        session.sessionPreset = session.canSetSessionPreset(.hd1280x720) ? .hd1280x720
+            : session.canSetSessionPreset(.vga640x480) ? .vga640x480 : .medium
         if session.canAddInput(input) { session.addInput(input) }
         let out = AVCaptureVideoDataOutput()
         out.alwaysDiscardsLateVideoFrames = true
@@ -188,6 +201,7 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
         calibration = []; rest = nil; recent = []; recorded = []
         recentCrops = []; crops = []; frameTimes = []; cropper.reset()
         recentMouths = []; mouths = []; aligner.reset()
+        recentFaces = []; faces = []
         loud = 0; quiet = 0
         motion = 0; motionThreshold = 0.02; calibrationMotion = []; lastWeighted = []
         lastFace = Date(); started = Date()
@@ -213,10 +227,12 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
         }
         let crop = (recordsVideo && frame != nil) ? face.flatMap { cropper.crop(pixels, faceBox: $0.boundingBox) } : nil
         let mouth = (recordsMouth && frame != nil) ? face.flatMap { aligner.patch(pixels, face: $0) } : nil
-        process(frame, crop: crop, mouth: mouth)
+        // Für die Ausrichtung nach der Aufnahme (beidseitige Glättung) – erst ab der Ruhelage nötig
+        let faceFrame = (recordsMouth && frame != nil && rest != nil) ? face.flatMap { FaceFrame(pixels, face: $0) } : nil
+        process(frame, crop: crop, mouth: mouth, face: faceFrame)
     }
 
-    private func process(_ frame: MouthFrame?, crop: Data?, mouth: Data?) {
+    private func process(_ frame: MouthFrame?, crop: Data?, mouth: Data?, face: FaceFrame? = nil) {
         let now = Date()
         guard let frame else {
             if now.timeIntervalSince(lastFace) > 2 { finish(.failure(SilentSpeechError.noFace)) }
@@ -259,12 +275,15 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
             if let mouth {
                 recentMouths.append(mouth)
                 if recentMouths.count > 8 { recentMouths.removeFirst() }
+                recentFaces.append(face)
+                if recentFaces.count > 8 { recentFaces.removeFirst() }
             }
             loud = motion > motionThreshold * 1.5 ? loud + 1 : 0
             if loud >= 3 {
                 recorded = recent // etwas Vorlauf mitnehmen
                 crops = recentCrops
                 mouths = recentMouths
+                faces = recentFaces
                 frameTimes = [now]
                 quiet = 0
                 setState(.speaking)
@@ -274,7 +293,7 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
         case .speaking:
             recorded.append(rel)
             if let crop { crops.append(crop) }
-            if let mouth { mouths.append(mouth) }
+            if let mouth { mouths.append(mouth); faces.append(face) }
             frameTimes.append(now)
             quiet = motion < motionThreshold ? quiet + 1 : 0
             // Freie Sätze haben Pausen zwischen Wörtern → mit freiem Lippenlesen länger warten
@@ -283,7 +302,7 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
                 let trimmed = Array(recorded.dropLast(tail))
                 if trimmed.count < 10 {
                     // zu kurz (Zucken) → weiter warten
-                    recorded = []; recent = []; loud = 0; crops = []; mouths = []
+                    recorded = []; recent = []; loud = 0; crops = []; mouths = []; faces = []
                     setState(.waiting)
                 } else {
                     // Gesichtsausschnitte samt etwas Nachlauf; Bildrate aus den echten Zeitstempeln
@@ -296,8 +315,17 @@ public final class SilentSpeechListener: NSObject, AVCaptureVideoDataOutputSampl
                     let keep = mouths.dropLast(min(tail, max(0, mouths.count - 10)))
                     var gray = Data()
                     keep.forEach { gray.append($0) }
-                    let mouth = keep.isEmpty ? nil : MouthClip(gray: gray, count: keep.count, fps: fps)
-                    finish(.success(Capture(utterance: Utterance(frames: trimmed), video: video, mouth: mouth)))
+                    let legacy = keep.isEmpty ? nil : MouthClip(gray: gray, count: keep.count, fps: fps)
+                    // Gleiche Bilder für die neue Ausrichtung (Lücken ohne Gesicht mit dem Nachbarn füllen)
+                    var kept = Array(faces.prefix(keep.count))
+                    if let firstFace = kept.first(where: { $0 != nil }) {
+                        var last = firstFace
+                        for i in kept.indices { if let f = kept[i] { last = f } else { kept[i] = last } }
+                    }
+                    let track = kept.contains(where: { $0 != nil }) ? FaceTrack(frames: kept.compactMap { $0 }, fps: fps) : nil
+                    let mouth = track?.clip(MouthAlignment.standard) ?? legacy
+                    finish(.success(Capture(utterance: Utterance(frames: trimmed), video: video, mouth: mouth,
+                                            legacyMouth: legacy, faces: track)))
                 }
             }
         default:

@@ -93,6 +93,12 @@ enum ToolBox {
                            "to": str("Optional: Ende, ISO 8601 lokal"),
                            "time": str("Bei at: Zeitpunkt, ISO 8601 lokal"),
                            "seconds": num("Bei audio: wie viele der letzten Sekunden (höchstens 60)")], required: []))
+        tools.append(tool("learned_routine", "Abläufe, die der Nutzer OSKAR am Mac vorgeführt hat (Lernen durch Vorführen). 'run' macht einen davon nach – zuverlässiger, als die Schritte selbst per mac_ui nachzubauen; 'list' zeigt alle. Neue lernt OSKAR, wenn der Nutzer sagt „Ich zeig dir, wie …“."
+                          + (Routines.catalog.isEmpty ? " Bisher keine gelernt." : "\nGelernt:\n" + Routines.catalog),
+                          ["action": str("run (Standard) oder list"),
+                           "name": str("Bei run: Name des Ablaufs"),
+                           "values": str("Optional bei run: veränderliche Werte als „Name=Wert; Name2=Wert2“, z. B. „Empfänger=Anna“ – nicht genannte bleiben wie vorgeführt")],
+                          required: []))
         tools.append(tool("whatsapp_react", "Reagiert in WhatsApp mit einem Emoji auf eine bestimmte Nachricht in einem Chat oder einer Gruppe. Für „reagiere mit 👍 auf …“, „gib … ein Herz“.",
                           ["chat": str("Name des Chats oder der Gruppe, z. B. „Bibrunde“ (ein Teil des Namens reicht)"),
                            "match": str("Woran die Nachricht zu erkennen ist: Wörter aus dem Text, der Absender und/oder die Uhrzeit, z. B. „Nils 16:30“"),
@@ -196,6 +202,7 @@ enum ToolBox {
         case "rewind": return "Spule zurück …"
         case "send_message": return "Schreibe die Nachricht …"
         case "whatsapp_react": return "Reagiere auf die Nachricht …"
+        case "learned_routine": return "Mache den gelernten Ablauf nach …"
         case "create_reminder": return "Lege Erinnerung an …"
         case "edit_reminder": return "Ändere Erinnerung …"
         case "get_weather": return "Checke das Wetter …"
@@ -579,6 +586,21 @@ enum ToolBox {
             #if os(macOS)
             case "rewind":
                 return await RewindTool.run(input)
+            case "learned_routine":
+                if input["action"]?.string == "list" {
+                    let c = Routines.catalog
+                    return .text(c.isEmpty ? "Noch keine vorgeführten Abläufe." : c)
+                }
+                guard let r = Routines.named(input["name"]?.string ?? "") else {
+                    return .error("Keinen Ablauf mit diesem Namen gelernt." + (Routines.catalog.isEmpty ? "" : " Gelernt:\n" + Routines.catalog))
+                }
+                var values: [Int: String] = [:]
+                for pair in (input["values"]?.string ?? "").split(separator: ";") {
+                    let kv = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                    if kv.count == 2, let p = r.params.first(where: { Routines.norm($0.name) == Routines.norm(kv[0]) }) { values[p.step] = kv[1] }
+                }
+                let out = await RoutinePlayer.run(r, values: values)
+                return out.hasPrefix("Fehler") || out.hasPrefix("Abgebrochen") || out.hasPrefix("Angehalten") ? .error(out) : .text(out)
             case "whatsapp_react":
                 return await MacMessages.react(chat: input["chat"]?.string ?? "", match: input["match"]?.string ?? "", emoji: input["emoji"]?.string ?? "👍")
             case "send_message":

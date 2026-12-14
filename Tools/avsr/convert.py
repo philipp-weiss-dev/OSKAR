@@ -2,11 +2,12 @@
 nach Core ML für OSKAR.
 
 Aufruf (aus dem Projektordner):
-  Vendor/MultiVSR/.venv/bin/python Tools/avsr/convert.py
+  Vendor/MultiVSR/.venv/bin/python Tools/avsr/convert.py [--precision fp16|fp32] [--quantize] [--beam 40] [--out DIR]
+Standard: FP16 ohne 8-Bit-Stauchung, Strahlbreite 40 (wie das Original) – Genauigkeit vor Größe.
 Erwartet Vendor/AutoAVSR (git clone mpc001/auto_avsr) mit weights/pytorch_model.pt.
 Schreibt OSKAR/Resources/LipReading/{AVSREncoder,AVSRDecoder}.mlpackage und avsr_vocab.txt.
 """
-import math, os, sys
+import argparse, math, os, sys
 import numpy as np, torch
 import coremltools as ct
 from coremltools.converters.mil.frontend.torch import ops as _ops
@@ -30,21 +31,20 @@ os.chdir(ROOT)
 from espnet.nets.pytorch_backend.e2e_asr_conformer import E2E
 from espnet.nets.pytorch_backend.transformer import attention as att
 
-T = 200   # max. 8 s bei 25 Bildern/s (kürzere Videos werden aufgefüllt und maskiert)
-B = 10    # Strahlbreite der Suche
+ap = argparse.ArgumentParser()
+ap.add_argument("--precision", choices=["fp16", "fp32"], default="fp16")
+ap.add_argument("--quantize", action="store_true", help="Gewichte auf 8 Bit stauchen (kleiner, ungenauer)")
+ap.add_argument("--beam", type=int, default=40)
+ap.add_argument("--out", default=None)
+ap.add_argument("--only", choices=["encoder", "decoder"], default=None)
+ap.add_argument("--weights", default=None, help="eigene Gewichte (z. B. aus finetune.py) statt weights/pytorch_model.pt")
+ARGS = ap.parse_args()
+if ARGS.out: OUT = os.path.abspath(ARGS.out)
+
+T = 200   # max. 8 s bei 25 Bildern/s (Speicher des Decoders wird aufgefüllt und maskiert)
+B = ARGS.beam  # Strahlbreite der Suche (Original: 40)
 L = 48    # max. Tokens pro Satz
 
-# Maskierung FP16-sicher (finfo.min würde in FP16 zu -inf/NaN)
-def forward_attention(self, value, scores, mask, rtn_attn=False):
-    n_batch = value.size(0)
-    if mask is not None:
-        m = mask.unsqueeze(1).eq(0)
-        scores = scores.masked_fill(m, -1e4)
-    attn = torch.softmax(scores, dim=-1)
-    x = torch.matmul(attn, value)
-    x = x.transpose(1, 2).contiguous().view(n_batch, -1, self.h * self.d_k)
-    return self.linear_out(x)
-att.MultiHeadedAttention.forward_attention = forward_attention
 
 def rel_shift(self, x):  # gleichwertig zum Original (geprüft), aber mit Gather → variable Länge in Core ML
     t = x.size(2)
@@ -53,11 +53,31 @@ def rel_shift(self, x):  # gleichwertig zum Original (geprüft), aber mit Gather
     return torch.gather(x, -1, idx.expand(x.size(0), x.size(1), t, t))
 att.RelPositionMultiHeadedAttention.rel_shift = rel_shift
 
+def forward_qkv(self, query, key, value):
+    # Schlüssel/Werte mit eigener Stapelgröße: der Encoder-Speicher (1,T,D) wird einmal projiziert und für alle
+    # Strahlen gemeinsam genutzt (matmul verteilt ihn) – statt 40 identische Kopien zu rechnen.
+    q = self.linear_q(query).view(query.size(0), -1, self.h, self.d_k).transpose(1, 2)
+    k = self.linear_k(key).view(key.size(0), -1, self.h, self.d_k).transpose(1, 2)
+    v = self.linear_v(value).view(value.size(0), -1, self.h, self.d_k).transpose(1, 2)
+    return q, k, v
+att.MultiHeadedAttention.forward_qkv = forward_qkv
+
+def forward_attention_b(self, value, scores, mask, rtn_attn=False):
+    # Maskierung FP16-sicher (finfo.min würde in FP16 zu -inf/NaN)
+    if mask is not None:
+        scores = scores.masked_fill(mask.unsqueeze(1).eq(0), -1e4)
+    attn = torch.softmax(scores, dim=-1)
+    x = torch.matmul(attn, value)              # (B,h,L,d) – Stapelgröße aus den Anfragen
+    x = x.transpose(1, 2).contiguous().view(scores.size(0), -1, self.h * self.d_k)
+    return self.linear_out(x)
+att.MultiHeadedAttention.forward_attention = forward_attention_b
+
 units = [l.split()[0] for l in open("spm/unigram/unigram5000_units.txt", encoding="utf8")]
 tokens = ["<blank>"] + units + ["<eos>"]
 V = len(tokens)
 model = E2E(V, "video").eval()
-sd = torch.load("weights/pytorch_model.pt", map_location="cpu")
+sd = torch.load(os.path.abspath(os.path.join(PROJECT, ARGS.weights)) if ARGS.weights else "weights/pytorch_model.pt",
+               map_location="cpu")
 sd = sd.get("state_dict", sd)
 sd = {k[6:] if k.startswith("model.") else k: v for k, v in sd.items()}
 model.load_state_dict(sd)
@@ -77,7 +97,7 @@ class Decoder(torch.nn.Module):
     def __init__(self, m):
         super().__init__(); self.d = m.decoder
         self.register_buffer("causal", torch.tril(torch.ones(L, L, dtype=torch.bool)).unsqueeze(0))
-    def forward(self, tokens, memory, mask):    # tokens (B,L) int32, memory (B,T,768), mask (B,T)
+    def forward(self, tokens, memory, mask):    # tokens (B,L) int32, memory (1,T,768), mask (1,T) – für alle Strahlen gleich
         x = self.d.embed(tokens.long())
         tm, mm = self.causal, (mask > 0.5).unsqueeze(1)
         for layer in self.d.decoders:
@@ -86,11 +106,11 @@ class Decoder(torch.nn.Module):
         return torch.log_softmax(self.d.output_layer(x), dim=-1)
 
 
-def convert(module, inputs, ct_inputs, outputs, name, quantize=True):
+def convert(module, inputs, ct_inputs, outputs, name, quantize=ARGS.quantize):
     with torch.no_grad():
         traced = torch.jit.trace(module, inputs)
     ml = ct.convert(traced, inputs=ct_inputs, outputs=outputs, convert_to="mlprogram",
-                    minimum_deployment_target=ct.target.iOS17, compute_precision=ct.precision.FLOAT16)
+                    minimum_deployment_target=ct.target.iOS17, compute_precision=ct.precision.FLOAT16 if ARGS.precision == "fp16" else ct.precision.FLOAT32)
     from coremltools.optimize.coreml import OpLinearQuantizerConfig, OptimizationConfig, linear_quantize_weights
     if quantize: ml = linear_quantize_weights(ml, OptimizationConfig(global_config=OpLinearQuantizerConfig(mode="linear_symmetric")))
     ml.short_description = "Auto-AVSR (Ma et al. 2023), englisches Lippenlesen – nur privat/Forschung (LRS3)."
@@ -103,12 +123,14 @@ if __name__ == "__main__":
     with open(os.path.join(OUT, "avsr_vocab.txt"), "w", encoding="utf8") as f:
         f.write("\n".join(tokens) + "\n")
     enc = Encoder(model).eval()
-    # Auffüllen + Maske verfälscht die Ausgabe (Faltungen sehen die Nullbilder) → variable Länge
-    convert(enc, (torch.randn(1, 100, 1, 88, 88),),
-            [ct.TensorType("frames", shape=(1, ct.RangeDim(lower_bound=8, upper_bound=T, default=100), 1, 88, 88))],
-            [ct.TensorType("encoded"), ct.TensorType("ctc")], "AVSREncoder")
-    dec = Decoder(model).eval()
-    convert(dec, (torch.zeros(B, L, dtype=torch.int32), torch.randn(B, T, 768), torch.ones(B, T)),
-            [ct.TensorType("tokens", shape=(B, L), dtype=np.int32), ct.TensorType("memory", shape=(B, T, 768)),
-             ct.TensorType("mask", shape=(B, T))],
-            [ct.TensorType("logp")], "AVSRDecoder")
+    if ARGS.only != "decoder":
+      # Auffüllen + Maske verfälscht die Ausgabe (Faltungen sehen die Nullbilder) → variable Länge
+      convert(enc, (torch.randn(1, 100, 1, 88, 88),),
+              [ct.TensorType("frames", shape=(1, ct.RangeDim(lower_bound=8, upper_bound=T, default=100), 1, 88, 88))],
+              [ct.TensorType("encoded"), ct.TensorType("ctc")], "AVSREncoder")
+    if ARGS.only != "encoder":
+      dec = Decoder(model).eval()
+      convert(dec, (torch.zeros(B, L, dtype=torch.int32), torch.randn(1, T, 768), torch.ones(1, T)),
+              [ct.TensorType("tokens", shape=(B, L), dtype=np.int32), ct.TensorType("memory", shape=(1, T, 768)),
+               ct.TensorType("mask", shape=(1, T))],
+              [ct.TensorType("logp")], "AVSRDecoder")

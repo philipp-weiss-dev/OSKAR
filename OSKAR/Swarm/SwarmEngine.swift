@@ -16,15 +16,65 @@ final class SwarmSignal: @unchecked Sendable {
     /// Kurzer Impuls, z. B. pro gesprochenem Wort.
     func pulse(_ amount: Float = 0.6) { level = max(level, amount) }
 
-    /// Stimmung des gerade laufenden Songs (nil = keine Musik). Der Schwarm bewegt sich im Ruhemodus passend dazu.
-    var musicMood: MoodMix?
-    /// Position im laufenden Song (Sekunden) und wann sie gemessen wurde – daraus ergibt sich der Takt.
+    /// Stimmungsverlauf des gerade laufenden Songs (nil = keine Musik). Der Schwarm bewegt sich im Ruhemodus
+    /// passend zum Abschnitt, der gerade läuft.
+    var musicTimeline: MoodTimeline? { didSet { timelineID &+= 1 } }
+    private var timelineID = 0
+    /// Position im laufenden Song (Sekunden) und wann sie gemessen wurde – daraus ergeben sich Abschnitt und Takt.
     var songPosition: (seconds: Double, at: Date)?
 
-    /// Aktueller Takt: Schläge pro Sekunde und Songposition jetzt. `nil`, wenn Tempo oder Position fehlen.
-    var beatClock: (hz: Float, position: Double)? {
-        guard let bpm = musicMood?.bpm, let p = songPosition else { return nil }
-        return (bpm / 60, p.seconds + Date().timeIntervalSince(p.at))
+    /// Stimmung an der aktuellen Songstelle (ohne bekannte Position die des ganzen Songs).
+    /// Setzen ersetzt den Verlauf durch eine einzige Stimmung.
+    var musicMood: MoodMix? {
+        get { musicNow()?.mix }
+        set { musicTimeline = newValue.map { MoodTimeline(single: $0) } }
+    }
+
+    /// Anzeige der aktuellen Song-Stimmung (Abschnitt, falls der Song einen Verlauf hat).
+    var musicLabel: String? { musicTimeline?.label(at: songPosition.map { $0.seconds + Date().timeIntervalSince($0.at) }) }
+
+    /// Aktueller Takt: Schläge pro Sekunde und Position im Taktraster. `nil`, wenn Tempo oder Position fehlen.
+    var beatClock: (hz: Float, position: Double)? { musicNow()?.beat }
+
+    /// Was der Schwarm an der aktuellen Songstelle tanzt.
+    struct MusicNow {
+        let mix: MoodMix
+        /// Abschnitt im Verlauf (−1 = Position unbekannt).
+        let index: Int
+        /// Gerade über eine harte Grenze (Drop, Break) gesprungen → schnell statt weich überblenden.
+        let cut: Bool
+        let beat: (hz: Float, position: Double)?
+    }
+
+    /// So lange nach einer harten Grenze wird schnell überblendet.
+    static let cutWindow: Double = 0.45
+
+    /// Abschnitt, Mischung und Takt jetzt – ohne Nebenwirkungen, billig genug für jedes Frame.
+    /// Die Position wird zwischen zwei Abfragen hochgerechnet; hinter dem Songende gilt der letzte Abschnitt.
+    func musicNow(at now: Date = Date()) -> MusicNow? {
+        guard let tl = musicTimeline else { return nil }
+        guard let p = songPosition else { return MusicNow(mix: tl.overall, index: -1, cut: false, beat: nil) }
+        let pos = p.seconds + now.timeIntervalSince(p.at)
+        let i = tl.index(at: pos)
+        let s = tl.sections[i]
+        let cut = s.sharp && pos >= s.start && pos - s.start < Self.cutWindow
+        return MusicNow(mix: s.mix, index: i, cut: cut, beat: tl.bpm(at: i).map { ($0 / 60, pos - tl.beatOrigin(i)) })
+    }
+
+    private var accentKey = -1
+    private var accentAt = Date.distantPast
+    /// Wie `musicNow`, setzt aber an einer harten Grenze einmal einen kurzen, zur neuen Stimmung passenden
+    /// Gefühls-Akzent – nur im Ruhemodus und wenn OSKAR nicht gerade selbst ein Gefühl zeigt. Vom Renderer pro Frame.
+    func musicFrame() -> MusicNow? {
+        let now = Date()
+        guard let m = musicNow(at: now) else { return nil }
+        let key = timelineID &* 64 &+ m.index
+        if m.cut, mode == .idle, currentEmotion == .neutral,
+           key != accentKey || now.timeIntervalSince(accentAt) > 20, let mood = m.mix.parts.first?.mood {
+            accentKey = key; accentAt = now
+            feel(mood.accent, hold: 1.5)  // kurz: ein Aufatmen bzw. Aufleuchten, kein Stimmungswechsel
+        }
+        return m
     }
 
     private var emotion: Emotion = .neutral
@@ -144,7 +194,9 @@ final class SwarmEngine {
         return options.min { abs(log2(beatHz * $0 / wanted)) < abs(log2(beatHz * $1 / wanted)) } ?? 1
     }
 
-    func step(dt rawDt: Double, mode: SwarmMode, level: Float, emotion: Emotion = .neutral, music: MoodMix? = nil, beat: (hz: Float, position: Double)? = nil) {
+    /// `musicCut`: gerade über eine harte Song-Grenze (Drop, Break) gesprungen → Stimmung kurz schnell überblenden.
+    func step(dt rawDt: Double, mode: SwarmMode, level: Float, emotion: Emotion = .neutral, music: MoodMix? = nil,
+              musicCut: Bool = false, beat: (hz: Float, position: Double)? = nil) {
         let dt = Float(min(rawDt, 1.0 / 20.0))
         time += Double(dt)
 
@@ -171,8 +223,9 @@ final class SwarmEngine {
         cameraTime += Double(dt * (0.6 + 0.4 * feel.speed))
         let t = Float(fieldTime.truncatingRemainder(dividingBy: 10_000))
         let pulse = emotionPulse()
-        // Song-Stimmung langsam überblenden (ca. 2 s), damit Songwechsel weich wirken
-        motion.approach(music?.motion ?? MusicMood.Motion(), 1 - exp(-dt * 0.8))
+        // Song-Stimmung langsam überblenden (ca. 2 s), damit Song- und Abschnittswechsel weich wirken;
+        // an einer harten Grenze (Drop, Break) in ca. 0,4 s, damit der Umschwung sichtbar sitzt
+        motion.approach(music?.motion ?? MusicMood.Motion(), 1 - exp(-dt * (musicCut ? 7 : 0.8)))
 
         // Pegel glätten (schnell rauf, langsam runter)
         let k: Float = level > smoothedLevel ? 18 : 4

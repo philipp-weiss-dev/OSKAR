@@ -137,7 +137,7 @@ public final class SilentSpeech {
     /// Ergänzt die Aufnahme um die Netz-Merkmale (wenn das Modell geladen ist).
     private func withVisual(_ cap: SilentSpeechListener.Capture) async -> Utterance {
         var u = cap.utterance
-        if let encoder, let clip = cap.mouth, clip.count >= 10 {
+        if let encoder, let clip = cap.legacyMouth, clip.count >= 10 { // gleiche Ausrichtung wie die gespeicherten Beispiele
             let t = Date()
             u.visual = try? await encoder.embed(clip)
             #if DEBUG

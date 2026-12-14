@@ -1,5 +1,6 @@
 #if os(macOS)
 import SwiftUI
+import ImageIO
 
 /// Einstellungen → Anwesenheit: weg/zurück erkennen, Willkommen, vertraute Personen anlernen.
 struct PresenceView: View {
@@ -14,6 +15,10 @@ struct PresenceView: View {
     @State private var recheckSeconds = Prefs.presenceRecheckSeconds
     @State private var verify = Prefs.presenceVerify
     @State private var lock = Prefs.presenceLockStranger
+    @State private var sendPhoto = Prefs.presenceSendPhoto
+    @State private var recipient = Prefs.presencePhotoRecipient
+    @State private var photos = StrangerPhotos.shared
+    @State private var confirmDelete = false
     @State private var newName = ""
     @State private var busy = false
     @State private var message = ""
@@ -88,6 +93,37 @@ struct PresenceView: View {
                 Toggle("Sperren, wenn niemand Vertrautes erkannt wird", isOn: $lock)
                     .onChange(of: lock) { _, v in Prefs.presenceLockStranger = v }
                     .disabled(!verify || !faces.isTrained)
+                Toggle("Foto einer unbekannten Person sofort per iMessage schicken", isOn: $sendPhoto)
+                    .onChange(of: sendPhoto) { _, v in Prefs.presenceSendPhoto = v }
+                    .disabled(!verify || !faces.isTrained)
+                if sendPhoto {
+                    LabeledContent("An") {
+                        TextField("eigene Nummer oder Apple-ID-E-Mail", text: $recipient)
+                            .multilineTextAlignment(.trailing)
+                            .onChange(of: recipient) { _, v in Prefs.presencePhotoRecipient = v }
+                    }
+                    .disabled(!verify || !faces.isTrained)
+                }
+                if !photos.photos.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Unbekannte Personen (\(photos.photos.count))").font(.caption).foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(photos.photos, id: \.self) { url in StrangerThumb(url: url) }
+                            }
+                        }
+                        HStack {
+                            Button("Im Finder zeigen") { photos.revealInFinder() }
+                            Button("Alle löschen", role: .destructive) { confirmDelete = true }
+                        }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    }
+                    .confirmationDialog("Alle Fotos unbekannter Personen löschen?", isPresented: $confirmDelete) {
+                        Button("Löschen", role: .destructive) { photos.deleteAll() }
+                    } message: {
+                        Text("Auch die Kopien unter Bilder/OSKAR werden gelöscht.")
+                    }
+                }
                 ForEach(faces.people) { p in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -115,7 +151,7 @@ struct PresenceView: View {
                     .disabled(busy || !faces.isTrained)
                 if !message.isEmpty { Text(message).font(.callout) }
             } header: { Text("Vertraute Personen") } footer: {
-                Text("Anlernen wie bei Face ID: gerade schauen, Kopf im Kreis bewegen, bis der Ring voll ist, dann lächeln und sprechen – der Pfeil zeigt, wohin der Kopf noch muss. Kommt jemand nach einer Pause zurück, schaut OSKAR 1–2 Sekunden durch die Kamera und entscheidet über mehrere Bilder: Nur wenn die klare Mehrheit passt, gilt die Person als erkannt. Uneindeutig zählt nie als erkannt – dann verrät er nichts und schaut gleich nochmal. Bei Unbekannten liest er nichts vor, setzt keine Musik fort, nennt dir den Besuch später und sperrt auf Wunsch den Bildschirm. Gesperrt wird dann auch, wenn jemand tippt oder die Maus bewegt, aber kein Gesicht vor der Kamera ist – oder nach drei Versuchen niemand sicher erkannt wird. Entsperrst du selbst mit Passwort oder Touch ID, ist keine Prüfung nötig. Gesichtsdaten bleiben verschlüsselt auf diesem Mac. Ohne Tiefensensor ist das ein Privatsphäre-Schutz, kein Sicherheitsschloss: Ein gutes Foto oder Video kann ihn täuschen. Mit „Nachlernen“ ergänzt du Brille, anderes Licht oder Abendstimmung.")
+                Text("Anlernen wie bei Face ID: gerade schauen, Kopf im Kreis bewegen, bis der Ring voll ist, dann lächeln und sprechen – der Pfeil zeigt, wohin der Kopf noch muss. Kommt jemand nach einer Pause zurück, schaut OSKAR 1–2 Sekunden durch die Kamera und entscheidet über mehrere Bilder: Nur wenn die klare Mehrheit passt, gilt die Person als erkannt. Uneindeutig zählt nie als erkannt – dann verrät er nichts und schaut gleich nochmal. Bei Unbekannten liest er nichts vor, setzt keine Musik fort, nennt dir den Besuch später und sperrt auf Wunsch den Bildschirm. Gesperrt wird dann auch, wenn jemand tippt oder die Maus bewegt, aber kein Gesicht vor der Kamera ist – oder nach drei Versuchen niemand sicher erkannt wird. Entsperrst du selbst mit Passwort oder Touch ID, ist keine Prüfung nötig. Gesichtsdaten bleiben verschlüsselt auf diesem Mac. Ohne Tiefensensor ist das ein Privatsphäre-Schutz, kein Sicherheitsschloss: Ein gutes Foto oder Video kann ihn täuschen. Mit „Nachlernen“ ergänzt du Brille, anderes Licht oder Abendstimmung. Wer nur mit OSKAR spricht, statt zu tippen, muss sich genauso vor der Kamera zeigen – sonst antwortet er nicht.\n\nSitzt jemand Unbekanntes am Mac (oder tippt bzw. spricht jemand ohne erkennbares Gesicht), macht OSKAR ein Foto und zeigt es dir beim Willkommen. Die Fotos bleiben auf diesem Mac (höchstens 20), außer du lässt sie per iMessage an dein eigenes iPhone schicken – dafür liegt eine Kopie unter Bilder/OSKAR, weil Nachrichten nur von dort Dateien verschicken kann. Andere Menschen ohne ihr Wissen zu fotografieren, kann rechtlich heikel sein – sag Mitbewohnern oder Kollegen am besten Bescheid.")
             }
         }
         .formStyle(.grouped)
@@ -125,6 +161,35 @@ struct PresenceView: View {
                 enrolling = nil
                 if let text { message = text }
             }
+        }
+    }
+
+    /// Kleines Vorschaubild, Klick öffnet das Foto.
+    private struct StrangerThumb: View {
+        let url: URL
+        @State private var image: NSImage?
+
+        var body: some View {
+            Button { NSWorkspace.shared.open(url) } label: {
+                Group {
+                    if let image { Image(nsImage: image).resizable().scaledToFill() }
+                    else { Color.secondary.opacity(0.15) }
+                }
+                .frame(width: 72, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help(url.lastPathComponent)
+            .task(id: url) {
+                image = await Task.detached { Self.thumbnail(url) }.value
+            }
+        }
+
+        private static func thumbnail(_ url: URL) -> NSImage? {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                       kCGImageSourceThumbnailMaxPixelSize: 160] as CFDictionary) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
     }
 

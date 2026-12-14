@@ -368,11 +368,20 @@ final class FaceGate {
     // MARK: Prüfen
 
     /// Schaut bis zu 4 s in die Kamera (bis 6 brauchbare Bilder) und entscheidet über die Mehrheit.
-    func check() async -> Verdict {
-        guard isTrained else { return .noFace }
-        let shots = (try? await FaceFeed.collect(count: 6, timeout: 4) { s in
+    func check() async -> Verdict { await check(withPhoto: false).verdict }
+
+    /// Wie `check()`, auf Wunsch mit einem Farbfoto aus derselben Aufnahme (größtes Gesicht, sonst das letzte Bild –
+    /// auch ohne Gesicht, es zeigt vielleicht trotzdem, wer tippt). Die Kamera geht dafür nur einmal an.
+    func check(withPhoto: Bool) async -> (verdict: Verdict, photo: CGImage?) {
+        guard isTrained else { return (.noFace, nil) }
+        let r = try? await FaceFeed.collectWithSnapshot(count: 6, timeout: 4, snapshot: withPhoto) { s in
             s.faceCount >= 1 && s.width > 0.1 && s.quality >= 0.2 && abs(s.yaw) < 45 && abs(s.pitch) < 35
-        }) ?? []
+        }
+        let shots = r?.shots ?? [], photo = r?.snapshot
+        return (await decide(shots), photo)
+    }
+
+    private func decide(_ shots: [FaceShot]) async -> Verdict {
         guard shots.count >= 3 else { return .noFace }
         let e = embedder
         let known = usable.map { ($0.id, $0.name, $0.faceSamples.map(\.vector)) }
@@ -489,16 +498,54 @@ final class FaceFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
         frame += 1
         // Die ersten Bilder sind oft unterbelichtet (Kamera regelt noch)
         guard frame > 6, frame % every == 0 else { return }
-        cb(FaceAnalyzer.analyze(pixels, context: context))
+        let shot = FaceAnalyzer.analyze(pixels, context: context)
+        if snapshotting { keepSnapshot(pixels, faceWidth: shot?.width) }
+        cb(shot)
     }
+
+    // MARK: Farbfoto (Abwesenheit: wer saß da?)
+
+    /// Beim Sammeln zusätzlich ein Farbfoto des ganzen Kamerabilds behalten.
+    var snapshotting = false
+    private var snapshot: CGImage?
+    private var snapshotFace: Double = -1
+    private var snapshotAt = Date.distantPast
+
+    /// Behält das Bild mit dem größten Gesicht; ohne Gesicht höchstens einmal pro Sekunde das neueste
+    /// (in Farbe, höchstens 1280 px breit). Läuft auf der Kamera-Warteschlange.
+    private func keepSnapshot(_ pixels: CVPixelBuffer, faceWidth: Double?) {
+        let score = faceWidth ?? 0
+        if faceWidth != nil {
+            guard score > snapshotFace else { return }
+        } else {
+            guard snapshotFace <= 0, Date().timeIntervalSince(snapshotAt) >= 1 else { return }
+        }
+        var img = CIImage(cvPixelBuffer: pixels)
+        let w = img.extent.width
+        if w > 1280 { img = img.transformed(by: CGAffineTransform(scaleX: 1280 / w, y: 1280 / w)) }
+        guard let cg = context.createCGImage(img, from: img.extent.integral) else { return }
+        snapshotLock.lock(); snapshot = cg; snapshotLock.unlock()
+        snapshotFace = score; snapshotAt = Date()
+    }
+
+    private let snapshotLock = NSLock()
+    /// Das behaltene Foto.
+    func takeSnapshot() -> CGImage? { snapshotLock.lock(); defer { snapshotLock.unlock() }; return snapshot }
 
     /// Sammelt bis zu `count` Bilder, die `accept` erfüllen, höchstens `timeout` Sekunden lang.
     static func collect(count: Int, timeout: Double, accept: @escaping @Sendable (FaceShot) -> Bool = { _ in true }) async throws -> [FaceShot] {
+        try await collectWithSnapshot(count: count, timeout: timeout, snapshot: false, accept: accept).shots
+    }
+
+    /// Wie `collect`, mit `snapshot` zusätzlich ein Farbfoto aus derselben Aufnahme (Kamera geht nur einmal an).
+    static func collectWithSnapshot(count: Int, timeout: Double, snapshot: Bool,
+                                    accept: @escaping @Sendable (FaceShot) -> Bool = { _ in true }) async throws -> (shots: [FaceShot], snapshot: CGImage?) {
         try await authorize()
         let feed = FaceFeed()
         feed.every = 3
+        feed.snapshotting = snapshot
         try feed.start()
-        return await withCheckedContinuation { cont in
+        let shots: [FaceShot] = await withCheckedContinuation { cont in
             let lock = NSLock()
             var shots: [FaceShot] = [], done = false
             func finish() {
@@ -515,6 +562,7 @@ final class FaceFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @u
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish() }
         }
+        return (shots, snapshot ? feed.takeSnapshot() : nil)
     }
 }
 

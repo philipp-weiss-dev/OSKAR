@@ -624,7 +624,7 @@ enum MacMessages {
         var size = CGSize.zero; AXValueGetValue(v, .cgSize, &size)
         let pt = CGPoint(x: p.x + min(size.width / 2, 60), y: p.y + size.height / 2)
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?.postFromOSKAR()
         }
     }
 

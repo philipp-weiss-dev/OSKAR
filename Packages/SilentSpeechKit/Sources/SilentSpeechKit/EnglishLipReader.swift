@@ -4,10 +4,11 @@ import CoreML
 /// Freies englisches Lippenlesen auf dem Gerät mit Auto-AVSR (Ma et al., 2023; Conformer + Transformer, LRS3-trainiert).
 ///
 /// Erwartet die mit `Tools/avsr/convert.py` erzeugten Modelle: `AVSREncoder`, `AVSRDecoder` (kompiliert, .mlmodelc)
-/// und `avsr_vocab.txt`. Dekodiert wird wie im Original: Strahlsuche mit Attention-Decoder (0,9) und CTC-Präfix (0,1).
+/// und `avsr_vocab.txt`. Dekodiert wird wie im Original: Strahlsuche (Breite 40) mit Attention-Decoder (0,9) und
+/// CTC-Präfix (0,1). Der Encoder-Speicher geht nur einmal in den Decoder – alle Strahlen teilen ihn.
 public final class EnglishLipReader: @unchecked Sendable {
     // Feste Größen aus der Konvertierung
-    static let maxFrames = 200, beam = 10, maxTokens = 48, dim = 768
+    static let maxFrames = 200, maxTokens = 48, dim = 768
     static let fps = 25.0, mean: Float = 0.421, std: Float = 0.165
 
     private let encoder: MLModel
@@ -15,6 +16,10 @@ public final class EnglishLipReader: @unchecked Sendable {
     private let vocab: [String]
     private let eos: Int
     private let lock = NSLock()
+    /// Strahlbreite – steht in der Form des Decoders (Konvertierung mit `--beam`).
+    public let beam: Int
+    /// So viele Bilder fasst der Speicher des Decoders.
+    private let memoryFrames: Int
 
     /// - Parameters: URLs der kompilierten Modelle und der Vokabeldatei.
     public init(encoder: URL, decoder: URL, vocabulary: URL) throws {
@@ -25,21 +30,35 @@ public final class EnglishLipReader: @unchecked Sendable {
         self.vocab = try String(contentsOf: vocabulary, encoding: .utf8)
             .split(separator: "\n", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty }
         self.eos = vocab.count - 1
+        let inputs = self.decoder.modelDescription.inputDescriptionsByName
+        self.beam = inputs["tokens"]?.multiArrayConstraint?.shape.first?.intValue ?? 10
+        self.memoryFrames = inputs["memory"]?.multiArrayConstraint?.shape.dropFirst().first?.intValue ?? Self.maxFrames
     }
 
-    /// Sucht die Modelle in einem Bundle (oben oder im Unterordner „LipReading“).
+    /// Sucht die Modelle in einem Bundle (oben oder in „LipReadingMac“ – volle Genauigkeit – bzw. „LipReading“).
     public convenience init?(bundle: Bundle) {
-        func find(_ name: String, _ ext: String) -> URL? {
-            bundle.url(forResource: name, withExtension: ext) ?? bundle.url(forResource: name, withExtension: ext, subdirectory: "LipReading")
-        }
+        func find(_ name: String, _ ext: String) -> URL? { Self.find(name, ext, in: bundle) }
         guard let e = find("AVSREncoder", "mlmodelc"), let d = find("AVSRDecoder", "mlmodelc"),
               let v = find("avsr_vocab", "txt") else { return nil }
         try? self.init(encoder: e, decoder: d, vocabulary: v)
     }
 
+    /// Lädt ein Modell aus einem Ordner (z. B. das persönlich angepasste): kompilierte Modelle und Vokabeldatei.
+    public convenience init?(directory: URL) {
+        let e = directory.appendingPathComponent("AVSREncoder.mlmodelc"), d = directory.appendingPathComponent("AVSRDecoder.mlmodelc")
+        let v = directory.appendingPathComponent("avsr_vocab.txt")
+        guard [e, d, v].allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
+        try? self.init(encoder: e, decoder: d, vocabulary: v)
+    }
+
     public static func isAvailable(in bundle: Bundle) -> Bool {
-        (bundle.url(forResource: "AVSREncoder", withExtension: "mlmodelc")
-            ?? bundle.url(forResource: "AVSREncoder", withExtension: "mlmodelc", subdirectory: "LipReading")) != nil
+        find("AVSREncoder", "mlmodelc", in: bundle) != nil
+    }
+
+    static func find(_ name: String, _ ext: String, in bundle: Bundle) -> URL? {
+        bundle.url(forResource: name, withExtension: ext)
+            ?? bundle.url(forResource: name, withExtension: ext, subdirectory: "LipReadingMac")
+            ?? bundle.url(forResource: name, withExtension: ext, subdirectory: "LipReading")
     }
 
     /// Liest englischen Text von den Lippen (läuft im Hintergrund).
@@ -102,19 +121,15 @@ public final class EnglishLipReader: @unchecked Sendable {
         let ctc = Self.floats(ctcArr) // n × V
         let mem = Self.floats(encoded) // n × 768
 
-        // Decoder-Eingaben: Speicher für alle Strahlen kopiert, Rest maskiert
-        let B = Self.beam, T = Self.maxFrames, L = Self.maxTokens, D = Self.dim
-        let memory = try MLMultiArray(shape: [NSNumber(value: B), NSNumber(value: T), NSNumber(value: D)], dataType: .float32)
-        let mask = try MLMultiArray(shape: [NSNumber(value: B), NSNumber(value: T)], dataType: .float32)
+        // Decoder-Eingaben: Speicher einmal (alle Strahlen teilen ihn), Rest maskiert
+        let B = beam, T = memoryFrames, L = Self.maxTokens, D = Self.dim
+        let memory = try MLMultiArray(shape: [1, NSNumber(value: T), NSNumber(value: D)], dataType: .float32)
+        let mask = try MLMultiArray(shape: [1, NSNumber(value: T)], dataType: .float32)
         let mp = memory.dataPointer.assumingMemoryBound(to: Float.self)
         let kp = mask.dataPointer.assumingMemoryBound(to: Float.self)
-        memset(mp, 0, B * T * D * 4); memset(kp, 0, B * T * 4)
-        for b in 0..<B {
-            mem.withUnsafeBufferPointer { m in
-                (mp + b * T * D).update(from: m.baseAddress!, count: n * D)
-            }
-            for t in 0..<n { kp[b * T + t] = 1 }
-        }
+        memset(mp, 0, T * D * 4); memset(kp, 0, T * 4)
+        mem.withUnsafeBufferPointer { m in mp.update(from: m.baseAddress!, count: min(n, T) * D) }
+        for t in 0..<min(n, T) { kp[t] = 1 }
         let tokens = try MLMultiArray(shape: [NSNumber(value: B), NSNumber(value: L)], dataType: .int32)
         let tp = tokens.dataPointer.assumingMemoryBound(to: Int32.self)
 

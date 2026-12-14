@@ -6,6 +6,7 @@ xcuserdata/
 Vendor/
 # Lippenlese-Modelle (groß, erzeugt mit Tools/avsr/convert.py)
 OSKAR/Resources/LipReading/
+OSKAR/Resources/LipReadingMac/
 # Gesichtserkennung SFace (erzeugt mit Tools/faceid/convert.py)
 OSKAR/Resources/FaceID/
 

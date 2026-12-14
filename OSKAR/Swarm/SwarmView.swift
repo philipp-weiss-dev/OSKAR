@@ -16,7 +16,10 @@ struct SwarmView: View {
 
                 // Pegel klingt von selbst ab (Wort-Impulse beim Sprechen)
                 signal.level *= Float(exp(-dt * 3))
-                engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion, music: signal.musicMood, beat: signal.beatClock)
+                // Abschnitt des laufenden Songs (kann an einem Drop kurz einen Gefühls-Akzent setzen → vor der Emotion lesen)
+                let music = signal.musicFrame()
+                engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
+                            music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat)
                 draw(&ctx, size: size)
             } symbols: {
                 GlowSprite().tag(0)
