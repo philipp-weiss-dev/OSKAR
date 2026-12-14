@@ -13,6 +13,8 @@ struct CopilotView: View {
     @State private var windows: [(id: UInt32, title: String)] = []
     @State private var handsFree = true
     @State private var level = CopilotChattiness.saved(for: .homework)
+    @State private var interval: Double = CopilotProfile.homework.manualInterval ?? CopilotProfile.homework.defaultInterval(CopilotChattiness.saved(for: .homework))
+    @State private var intervalManual = CopilotProfile.homework.manualInterval != nil
     @State private var error: String?
     @State private var starting = false
     private let glow = Color(red: 0.42, green: 0.72, blue: 1)
@@ -37,7 +39,9 @@ struct CopilotView: View {
         .onChange(of: profileID) { _, id in
             if let saved = CopilotSourceChoice.saved(for: id) { source = saved }
             level = CopilotChattiness.saved(for: CopilotProfile.byID(id))
+            loadInterval()
         }
+        .onChange(of: level) { _, _ in if !intervalManual { loadInterval() } }
     }
 
     // MARK: Einrichten
@@ -72,6 +76,8 @@ struct CopilotView: View {
 
         Section {
             chattinessPicker($level)
+            intervalRow(value: $interval, manual: $intervalManual,
+                        standard: CopilotProfile.byID(profileID).defaultInterval(level))
         } header: { Text("Wie viel soll ich von mir aus sagen?") } footer: { Text(level.detail + " Ändern geht auch per Sprache: „kommentier mehr“, „sei ruhiger“, „nur wenn ich frage“.") }
 
         Section {
@@ -123,6 +129,7 @@ struct CopilotView: View {
         starting = true; error = nil
         defer { starting = false }
         level.save(for: CopilotProfile.byID(profileID))
+        CopilotProfile.byID(profileID).manualInterval = intervalManual ? max(1, interval) : nil
         do {
             try await model.startCopilot(profile: CopilotProfile.byID(profileID), goal: goal, source: source, handsFree: handsFree)
             dismiss()
@@ -136,6 +143,43 @@ struct CopilotView: View {
             ForEach(CopilotChattiness.allCases) { c in Text(c.title).tag(c) }
         }
         .pickerStyle(.segmented)
+    }
+
+    private func loadInterval() {
+        let p = CopilotProfile.byID(profileID)
+        intervalManual = p.manualInterval != nil
+        interval = p.manualInterval ?? p.defaultInterval(level)
+    }
+
+    /// Sekunden zwischen den Blicken: Standard je Modus oder eigener Wert (mind. 1 s).
+    private func intervalRow(value: Binding<Double>, manual: Binding<Bool>, standard: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Eigener Abstand zwischen den Blicken", isOn: Binding(get: { manual.wrappedValue }, set: { on in
+                manual.wrappedValue = on
+                if !on { value.wrappedValue = standard }
+            }))
+            HStack {
+                Text("Alle")
+                TextField("Sekunden", value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = max(1, $0) }),
+                          format: .number.precision(.fractionLength(0...1)))
+                    .frame(width: 60)
+                    .multilineTextAlignment(.trailing)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                Stepper("", value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = max(1, $0) }),
+                        in: 1...900, step: value.wrappedValue < 10 ? 1 : 5)
+                    .labelsHidden()
+                Text("Sekunden")
+                Spacer()
+                if !manual.wrappedValue { Text("Standard").font(.caption).foregroundStyle(.secondary) }
+            }
+            .disabled(!manual.wrappedValue)
+            Text(manual.wrappedValue
+                 ? "Fest alle \(Int(value.wrappedValue)) s (unverändertes Bild wird übersprungen). Kurze Abstände kosten mehr Anfragen; ein Blick dauert etwa 3–6 s."
+                 : "Standard für diesen Modus: \(Int(standard)) s – in Wartephasen (Teig geht) schaue ich seltener, bei Aktivität sofort.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     // MARK: Läuft
@@ -157,7 +201,14 @@ struct CopilotView: View {
             LabeledContent("Quelle", value: session.source.label)
             LabeledContent("Status", value: session.status)
             if !session.watchText.isEmpty { LabeledContent("Messwert", value: session.watchText) }
+            if !session.nextStep.isEmpty {
+                Label(EmotionText(session.nextStep).plain, systemImage: "arrow.right.circle.fill")
+                    .font(.title3.weight(.semibold)).foregroundStyle(glow)
+            }
             chattinessPicker(Binding(get: { session.chattiness }, set: { session.chattiness = $0 }))
+            intervalRow(value: Binding(get: { session.checkInterval }, set: { session.checkInterval = $0 }),
+                        manual: Binding(get: { session.intervalManual }, set: { session.intervalManual = $0 }),
+                        standard: session.profile.defaultInterval(session.chattiness))
             LabeledContent("Modell", value: CopilotBrain.backendLabel)
             LabeledContent("Verbrauch", value: session.usageText)
         }

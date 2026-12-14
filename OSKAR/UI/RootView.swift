@@ -189,6 +189,7 @@ struct RootView: View {
 
     /// Mitschauen läuft – mit Blick-Anzeige und Knopf zum Beenden.
     private var copilotBanner: some View {
+        VStack(spacing: 6) {
         HStack(spacing: 10) {
             Image(systemName: copilot.looking ? "eye.fill" : "eye")
                 .foregroundStyle(accent)
@@ -202,6 +203,22 @@ struct RootView: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(.white.opacity(0.08), in: Capsule())
+            // Nächster Mikroschritt – groß, damit man ihn aus der Entfernung lesen kann (Küche, Schreibtisch)
+            if !copilot.nextStep.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.right.circle.fill").foregroundStyle(accent)
+                    Text(EmotionText(copilot.nextStep).plain)
+                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(accent.opacity(0.18), in: RoundedRectangle(cornerRadius: 14))
+                .transition(.opacity)
+                .animation(.easeOut(duration: 0.3), value: copilot.nextStep)
+                .accessibilityLabel("Als Nächstes: \(copilot.nextStep)")
+            }
+        }
     }
 
     #if os(macOS)

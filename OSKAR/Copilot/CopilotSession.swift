@@ -16,7 +16,11 @@ final class CopilotSession {
     private(set) var profile = CopilotProfile.free
     /// Wie stark OSKAR von sich aus spricht – live änderbar, je Profil gemerkt.
     var chattiness = CopilotChattiness.reserved {
-        didSet { if active { chattiness.save(for: profile) } }
+        didSet {
+            guard active else { return }
+            chattiness.save(for: profile)
+            if !intervalManual { checkInterval = profile.defaultInterval(chattiness) }
+        }
     }
     private(set) var goal = ""
     private(set) var source: CopilotSourceChoice = .screen
@@ -34,6 +38,25 @@ final class CopilotSession {
     private(set) var preview: CGImage?
     /// Laufende Messwert-Wache („Mehl: 180 / 250 g“) für die Anzeige.
     private(set) var watchText = ""
+    /// Der nächste Mikroschritt – immer sichtbar.
+    private(set) var nextStep = ""
+    /// Sekunden zwischen zwei Blicken (mind. 1). Standard je Modus, manuell änderbar (wird je Aufgabe gemerkt).
+    var checkInterval: TimeInterval = 30 {
+        didSet {
+            if checkInterval < 1 { checkInterval = 1; return }
+            guard active, checkInterval != oldValue else { return }
+            if intervalManual { profile.manualInterval = checkInterval }
+            nextRoutine = lastCheck.addingTimeInterval(checkInterval)
+        }
+    }
+    /// Abstand von Hand gesetzt (sonst Standard je Modus; das Modell darf ihn dann in Wartephasen verlängern).
+    var intervalManual = false {
+        didSet {
+            guard active, intervalManual != oldValue else { return }
+            if intervalManual { profile.manualInterval = checkInterval }
+            else { profile.manualInterval = nil; checkInterval = profile.defaultInterval(chattiness) }
+        }
+    }
 
     /// Sprechen über die App (wartet auf eine freie Gelegenheit). `urgent` = Sicherheit, sofort.
     @ObservationIgnored var speak: ((String, _ urgent: Bool) async -> Void)?
@@ -90,6 +113,9 @@ final class CopilotSession {
         self.eye = eye
         self.profile = profile
         self.chattiness = CopilotChattiness.saved(for: profile)
+        if let manual = profile.manualInterval { intervalManual = true; checkInterval = manual }
+        else { intervalManual = false; checkInterval = profile.defaultInterval(chattiness) }
+        nextStep = ""
         self.goal = goal
         self.source = source
         source.save(for: profile.id)
@@ -98,7 +124,7 @@ final class CopilotSession {
         lastObservation = ""; lastSaid = ""
         startedAt = Date(); lastCheck = Date(); lastSpoke = .distantPast
         // Erster Blick nach kurzer Eingewöhnung (Schrittliste, Überblick)
-        nextRoutine = Date().addingTimeInterval(4)
+        nextRoutine = Date().addingTimeInterval(min(4, checkInterval))
         status = "Schaut zu"
         active = true
         loop = Task { [weak self] in await self?.run() }
@@ -170,7 +196,8 @@ final class CopilotSession {
         if let w = watch, since >= 5, now.timeIntervalSince(s.readingAt) > 6, now.timeIntervalSince(w.since) > 4 {
             return "Messwert-Wache: Ziel \(Self.number(w.target)) \(w.unit) \(w.label) – lies die Anzeige ab; ist das Ziel erreicht oder fast erreicht, sag es sofort"
         }
-        guard since >= chattiness.minInterval(profile) || now >= nextRoutine && since >= 3 else { return nil }
+        let minGap = max(1, min(chattiness.minInterval(profile), checkInterval))
+        guard since >= minGap || now >= nextRoutine && since >= min(3, checkInterval) else { return nil }
         if s.activitySinceCheck, calm >= chattiness.settle(profile), s.change > 0.03 {
             return source.isScreen ? "Eingabepause nach Aktivität – etwas ist vermutlich fertig" : "Aktivität hat aufgehört – Schritt vermutlich fertig"
         }
@@ -183,8 +210,8 @@ final class CopilotSession {
         }
         if now >= nextRoutine {
             // Routineblick nur, wenn sich überhaupt etwas getan hat – sonst nur Zeit verschieben
-            if s.change < 0.008, !s.activitySinceCheck, looks > 0, chattiness != .commentator || source.isScreen {
-                nextRoutine = now.addingTimeInterval(profile.maxInterval)
+            if s.change < (intervalManual ? 0.004 : 0.008), !s.activitySinceCheck, looks > 0, chattiness != .commentator || source.isScreen {
+                nextRoutine = now.addingTimeInterval(checkInterval)
                 return nil
             }
             return looks == 0 ? "Erster Blick – verschaff dir einen Überblick" : "Routineblick"
@@ -214,7 +241,7 @@ final class CopilotSession {
         }).value else { return nil }
         eye.markChecked()
         lastCheck = Date()
-        nextRoutine = lastCheck.addingTimeInterval(profile.maxInterval)
+        nextRoutine = lastCheck.addingTimeInterval(checkInterval)
 
         var context = CopilotBrain.Context(
             profile: profile, goal: goal, isScreen: source.isScreen, steps: steps, stepIndex: stepIndex,
@@ -306,9 +333,15 @@ final class CopilotSession {
             observations.append(v.observation)
             if observations.count > 6 { observations.removeFirst() }
         }
-        // Das Modell sagt, wann es wieder schauen will (beim Gehenlassen lange, beim Unterheben kurz)
-        let wish = TimeInterval(max(10, min(900, v.next_check_s)))
-        nextRoutine = lastCheck.addingTimeInterval(max(chattiness.minInterval(profile), wish))
+        if !v.next_step.isEmpty { nextStep = v.next_step }
+        else if stepIndex < steps.count { nextStep = steps[stepIndex] }
+        // Takt der Blicke: eigener Abstand gilt fest; beim Standard darf das Modell in Wartephasen verlängern (Teig geht)
+        if intervalManual {
+            nextRoutine = lastCheck.addingTimeInterval(checkInterval)
+        } else {
+            let wish = TimeInterval(max(1, min(900, v.next_check_s)))
+            nextRoutine = lastCheck.addingTimeInterval(wish > checkInterval * 2 ? wish : checkInterval)
+        }
     }
 
     /// Takt: Soll OSKAR das jetzt sagen? Liefert Text und ob es dringend ist.

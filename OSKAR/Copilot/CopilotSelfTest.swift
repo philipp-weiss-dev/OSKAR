@@ -29,8 +29,8 @@ enum CopilotSelfTest {
                     let t0 = Date()
                     do {
                         let (v, _, _) = try await CopilotBrain.look(c, imageBase64: b64, strong: false)
-                        print(String(format: "[OSKAR.Copilot] Hingehalten %.1f s: say=%@ | Wache=%@ %.0f %@ | %@", Date().timeIntervalSince(t0),
-                                     v.say, v.watch_label, v.watch_target, v.watch_unit, v.observation))
+                        print(String(format: "[OSKAR.Copilot] Hingehalten %.1f s: say=%@ | nächster=%@ | Wache=%@ %.0f %@ | %@", Date().timeIntervalSince(t0),
+                                     v.say, v.next_step, v.watch_label, v.watch_target, v.watch_unit, v.observation))
                     } catch { print("[OSKAR.Copilot] Fehler: \(error.localizedDescription)") }
                 }
                 print("[OSKAR.Copilot] fertig"); return

@@ -18,10 +18,12 @@ struct CopilotVerdict: Decodable {
     var watch_label: String
     var watch_target: Double
     var watch_unit: String
+    /// Der nächste konkrete Mikroschritt (wird immer angezeigt).
+    var next_step: String
 
     private enum K: String, CodingKey {
         case observation, steps, step_index, step_done, issue_kind, issue_confidence, issue_where, say, hint_level, next_check_s
-        case watch_label, watch_target, watch_unit
+        case watch_label, watch_target, watch_unit, next_step
     }
 
     /// Tolerant: Modelle ohne strenges JSON-Schema lassen gern Felder weg oder schreiben Zahlen als Text.
@@ -46,6 +48,7 @@ struct CopilotVerdict: Decodable {
         watch_label = str(.watch_label)
         watch_target = num(.watch_target) ?? 0
         watch_unit = str(.watch_unit)
+        next_step = str(.next_step)
     }
 }
 
@@ -85,12 +88,13 @@ enum CopilotBrain {
             "say": ["type": "string", "description": "Was du jetzt sagen würdest – kurz, gesprochen, natürlich. Leer, wenn Schweigen besser ist"],
             "hint_level": ["type": "integer", "description": "Stufe des Denkanstoßes in `say` (0 = keiner, 1–4)"],
             "next_check_s": ["type": "integer", "description": "In wie vielen Sekunden du spätestens wieder schauen möchtest (10–900)"],
+            "next_step": ["type": "string", "description": "Der nächste konkrete Mikroschritt in höchstens ~8 Wörtern, z. B. „Zweites Ei aufschlagen und unterrühren“ – immer ausfüllen"],
             "watch_label": ["type": "string", "description": "Messwert-Wache: was abgemessen wird (z. B. „Mehl“, „Milch“) – leer, wenn nichts zu überwachen ist"],
             "watch_target": ["type": "number", "description": "Zielwert, wie er auf der Anzeige erscheinen soll (z. B. 250) – 0 = keine Wache"],
             "watch_unit": ["type": "string", "enum": ["", "g", "kg", "ml", "l", "°C"]],
         ],
         "required": ["observation", "steps", "step_index", "step_done", "issue_kind", "issue_confidence", "issue_where",
-                     "say", "hint_level", "next_check_s", "watch_label", "watch_target", "watch_unit"],
+                     "say", "hint_level", "next_check_s", "watch_label", "watch_target", "watch_unit", "next_step"],
         "additionalProperties": false,
     ]
 
@@ -114,6 +118,9 @@ enum CopilotBrain {
         (Küchenwaage, Thermometer, digitale Anzeige), setze watch_label/watch_target/watch_unit auf den Zielwert, \
         so wie er auf der Anzeige erscheinen wird (bei Waage mit Schüssel: Tara beachten – Zielwert ist die Gesamtanzeige, \
         falls nicht genullt). Die App liest die Anzeige dann selbst ab und sagt rechtzeitig „Stopp“. Sonst 0 bzw. leer.
+        - `next_step` füllst du IMMER: der nächste kleine, konkrete Handgriff (Mikroschritt), nicht der ganze Arbeitsschritt – \
+        z. B. „Butter in Würfel schneiden“, dann „Butter zum Mehl geben“. Er wird groß angezeigt. Bei Hausaufgaben nur das \
+        Vorgehen, nie das Ergebnis (z. B. „Auf beiden Seiten dasselbe abziehen“ statt „x = 4“).
         - Sei aufmerksam und interaktiv, wo es hilft: Mengen, Zeiten, Temperaturen, Reihenfolge – aber ohne zu nerven.
         \(english ? "- Antworte in `say` auf Englisch." : "- Antworte in `say` auf Deutsch.")
         - \(c.chattiness.prompt)

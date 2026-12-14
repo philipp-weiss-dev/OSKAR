@@ -74,6 +74,25 @@ struct CopilotProfile: Identifiable, Hashable {
 
     static let all: [CopilotProfile] = [.homework, .baking, .free]
 
+    /// Standard-Abstand zwischen zwei Blicken (Sekunden) je Aufgabe und Gesprächigkeit.
+    func defaultInterval(_ c: CopilotChattiness) -> TimeInterval {
+        let base: TimeInterval = id == "homework" ? 30 : (id == "baking" ? 20 : 60)
+        switch c {
+        case .commentator: return max(5, base / 2)
+        case .onAsk: return base * 2
+        default: return base
+        }
+    }
+
+    /// Eigener Abstand (nil = Standard je Modus).
+    var manualInterval: TimeInterval? {
+        get { UserDefaults.standard.object(forKey: "copilotInterval.\(id)") as? Double }
+        nonmutating set {
+            if let v = newValue { UserDefaults.standard.set(max(1, v), forKey: "copilotInterval.\(id)") }
+            else { UserDefaults.standard.removeObject(forKey: "copilotInterval.\(id)") }
+        }
+    }
+
     static func byID(_ id: String) -> CopilotProfile { all.first { $0.id == id } ?? .free }
 }
 
