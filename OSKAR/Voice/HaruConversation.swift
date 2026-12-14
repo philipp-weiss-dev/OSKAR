@@ -82,6 +82,9 @@ final class HaruConversation {
     var onOskar: ((String) -> Void)?
     /// Auftrag an den normalen Assistenten – die Haru-Sitzung endet direkt danach.
     var onCommand: ((String) -> Void)?
+    /// Hybrid (Prefs.haruHybrid + OSKAR-Patch am Server): Auftrag im Hintergrund erledigen, das Gespräch läuft weiter.
+    /// Liefert den Text, den Haru danach sagen soll (nil = nichts sagen).
+    var onBackgroundTask: ((String) async -> String?)?
     /// Nutzer spricht (höchstens einmal pro Sekunde) – z. B. für die Anwesenheit. Nur echte Nutzerstimme:
     /// Teilergebnisse, die Harus eigenes Restecho sein können, zählen erst nach dem Echo-Abgleich am Abschnittsende.
     var onUserSpeech: (() -> Void)?
@@ -121,6 +124,12 @@ final class HaruConversation {
     @ObservationIgnored private var noiseFloor: Float = -60
     @ObservationIgnored private var peak: Float = -35
     @ObservationIgnored private static var loggedAssets = false
+    /// Server kann Text einspeisen (OSKAR-Patch) → Hybrid möglich.
+    @ObservationIgnored private var supportsInject = false
+    /// Zuletzt eingespeister Text – Harus Wiedergabe davon steht schon als OSKARs Antwort im Chat.
+    @ObservationIgnored private var injected = ""
+    /// Aufträge, die gerade im Hintergrund laufen.
+    @ObservationIgnored private(set) var backgroundTasks = 0
 
     private init() {}
 
@@ -242,6 +251,7 @@ final class HaruConversation {
                 let langs = (assets["languages"] as? [[String: Any]] ?? []).compactMap { $0["code"] as? String }
                 SpotifyService.log("Haru-ASSETS: Schlüssel \(assets.keys.sorted().joined(separator: ", ")) · Sprachen \(langs.joined(separator: ", ")) · Stimmen \((assets["voices"] as? [String: Any])?.keys.sorted().joined(separator: ", ") ?? "–") · \(assets["precision"] ?? "?")")
             }
+            supportsInject = (assets["features"] as? [String] ?? []).contains("inject")
             let lang = HaruPersona.language(in: assets, preferred: language)
             var request = HaruPersona.request(assets: assets, language: lang)
             request["guidance_scale"] = Prefs.haruGuidance
@@ -359,6 +369,8 @@ final class HaruConversation {
         recentHaru = String((recentHaru + " " + text).suffix(600))
         // Bloße Rückmeldungen („mhm“, „ja“) nicht in den Chat
         if Self.isBackchannel(text) { return }
+        // Haru hat ein eingespeistes Ergebnis gesagt – das steht schon als OSKARs Antwort im Chat
+        if !injected.isEmpty, Self.overlap(text, injected) > 0.6 { injected = ""; return }
         onOskar?(text)
     }
 
@@ -409,9 +421,14 @@ final class HaruConversation {
         // Nach dem Echo-Abgleich bleibt echte Nutzerstimme übrig – jetzt auch für die Anwesenheit
         userSpoke(genuine: true)
         // Auftrag an OSKAR: kein onUser – der normale Assistent schreibt den Auftrag selbst in den Chat
-        if let task = Self.command(in: text) {
-            SpotifyService.log("Haru: Auftrag an OSKAR – \(task)")
+        let hybrid = Prefs.haruHybrid && supportsInject && onBackgroundTask != nil
+        if let task = Self.command(in: text) ?? (hybrid ? Self.implicitCommand(in: text) : nil) {
+            SpotifyService.log("Haru: Auftrag an OSKAR – \(task)\(hybrid ? " (im Hintergrund)" : "")")
             publishTurn()
+            if hybrid, let run = onBackgroundTask {
+                runInBackground(task, run)
+                return
+            }
             let gen = generation
             onCommand?(task)
             if gen == generation { end(.command(task)) }
@@ -419,6 +436,45 @@ final class HaruConversation {
         }
         onUser?(text)
         if AppModel.endsConversation(text) { end(.userEnded(text)) }
+    }
+
+    // MARK: Hybrid
+
+    /// Auftrag im Hintergrund erledigen; das Ergebnis sagt Haru, sobald der Nutzer gerade nicht spricht.
+    private func runInBackground(_ task: String, _ run: @escaping (String) async -> String?) {
+        let gen = generation
+        backgroundTasks += 1
+        Task { @MainActor [weak self] in
+            let answer = await run(task)
+            guard let self else { return }
+            self.backgroundTasks -= 1
+            guard gen == self.generation, self.stage == .running,
+                  let answer = answer?.trimmingCharacters(in: .whitespacesAndNewlines), !answer.isEmpty else { return }
+            await self.inject(answer, gen: gen)
+        }
+    }
+
+    /// Wartet kurz, bis der Nutzer eine Pause macht (höchstens 6 s), und gibt Haru den Text.
+    private func inject(_ text: String, gen: Int) async {
+        let deadline = Date().addingTimeInterval(6)
+        while Date() < deadline {
+            guard gen == generation, stage == .running else { return }
+            if segment.isEmpty, Date().timeIntervalSince(lastUserSpeech) > 0.5 { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard gen == generation, stage == .running, let client else { return }
+        injected = text
+        lastUserSpeech = Date()   // Antwort läuft – Stille-Zeitlimit neu beginnen
+        client.sendJSON(.inject, ["text": text])
+        SpotifyService.log("Haru: Ergebnis eingespeist (\(text.count) Zeichen)")
+    }
+
+    /// Anteil der Wörter von `a`, die auch in `b` vorkommen.
+    static func overlap(_ a: String, _ b: String) -> Double {
+        func words(_ s: String) -> [String] { s.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { $0.count > 1 } }
+        let wa = words(a), wb = Set(words(b))
+        guard !wa.isEmpty else { return 0 }
+        return Double(wa.filter(wb.contains).count) / Double(wa.count)
     }
 
     // MARK: Ende
@@ -484,6 +540,24 @@ final class HaruConversation {
         guard isAsk || looksLikeTask(rest.lowercased()) else { return nil }
         rest = rest.prefix(1).uppercased() + rest.dropFirst()
         return rest
+    }
+
+    /// Hybrid: Auftrag auch ohne „Oskar, …“ – aber nur bei klarer Aufforderung am Satzanfang
+    /// („Stell einen Timer auf zehn Minuten“, „Wie wird das Wetter morgen?“), nicht bei bloßer Erwähnung („ich hab Musik gehört“).
+    static func implicitCommand(in text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lower = t.lowercased()
+        for lead in ["ähm ", "äh ", "also ", "okay ", "ok ", "und ", "dann "] where lower.hasPrefix(lead) { lower.removeFirst(lead.count) }
+        guard lower.split(whereSeparator: { $0.isWhitespace }).count >= 3 else { return nil }
+        let imperative = ["spiel ", "spiele ", "öffne ", "schreib ", "schreibe ", "schick ", "schicke ", "sende ", "erinner ", "erinnere ",
+                          "stell ", "stelle ", "setz ", "setze ", "such ", "suche ", "zeig ", "zeige ", "starte ", "stopp ", "stoppe ", "pausier",
+                          "lies ", "trag ", "schalte ", "dreh ", "weck ", "wecke ", "notier", "merk dir", "ruf ", "mach die musik", "mach musik",
+                          "wie wird das wetter", "wie ist das wetter", "wie spät", "was steht", "wann ist mein", "hab ich heute", "habe ich heute",
+                          "hab ich morgen", "habe ich morgen", "kannst du mir", "könntest du mir", "schau mal nach", "schau nach",
+                          "play ", "open ", "set a", "set an", "remind ", "send ", "search ", "show me", "start ", "stop ", "pause ", "read ",
+                          "turn ", "call ", "what's the weather", "what time", "do i have", "can you check", "look up"]
+        guard imperative.contains(where: { lower.hasPrefix($0) }) else { return nil }
+        return t.prefix(1).uppercased() + t.dropFirst()
     }
 
     /// Klingt das nach einem Auftrag (Werkzeug, Nachschlagen) statt nach Plaudern?

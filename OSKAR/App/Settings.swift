@@ -55,6 +55,51 @@ enum Prefs {
         get { d.string(forKey: "model") ?? "claude-opus-5-5" }
         set { d.set(newValue, forKey: "model") }
     }
+    /// Schnelles Claude-Modell für gesprochene Plauder-Runden (kurze Fragen ohne Mac-Steuerung).
+    static var fastModel: String {
+        get { d.string(forKey: "fastModel") ?? "claude-haiku-5-5" }
+        set { d.set(newValue, forKey: "fastModel") }
+    }
+    /// Gesprochene Plauder-Runden mit dem schnellen Modell beantworten.
+    static var fastVoice: Bool {
+        get { d.object(forKey: "fastVoice") as? Bool ?? true }
+        set { d.set(newValue, forKey: "fastVoice") }
+    }
+    /// Antworten vorlesen, während sie noch entstehen (Streaming), statt erst am Ende.
+    static var streamSpeech: Bool {
+        get { d.object(forKey: "streamSpeech") as? Bool ?? true }
+        set { d.set(newValue, forKey: "streamSpeech") }
+    }
+    /// Kurzer Laut („Hm, …“), wenn das Nachdenken länger dauert.
+    static var fillers: Bool {
+        get { d.object(forKey: "fillers") as? Bool ?? true }
+        set { d.set(newValue, forKey: "fillers") }
+    }
+    /// Gelegentliches „mhm“, wenn der Nutzer länger erzählt (Gesprächsmodus).
+    static var backchannels: Bool {
+        get { d.object(forKey: "backchannels") as? Bool ?? true }
+        set { d.set(newValue, forKey: "backchannels") }
+    }
+    /// Sprechtempo leicht ans Tempo des Nutzers angleichen.
+    static var mirrorTempo: Bool {
+        get { d.object(forKey: "mirrorTempo") as? Bool ?? true }
+        set { d.set(newValue, forKey: "mirrorTempo") }
+    }
+    /// Gesprächsmodus am Mac: Echounterdrückung, damit OSKAR sich über die Lautsprecher nicht selbst hört.
+    static var echoCancel: Bool {
+        get { d.object(forKey: "echoCancel") as? Bool ?? true }
+        set { d.set(newValue, forKey: "echoCancel") }
+    }
+    /// Kamera als Gesprächssignal: Bewegt sich der Mund noch, ist der Nutzer nicht fertig (nur Gesprächsmodus, Mac).
+    static var lipTurnCue: Bool {
+        get { d.bool(forKey: "lipTurnCue") }
+        set { d.set(newValue, forKey: "lipTurnCue") }
+    }
+    /// Schon während der Nutzer spricht nachschlagen, was er vermutlich wissen will (Wetter, Termine).
+    static var speculate: Bool {
+        get { d.object(forKey: "speculate") as? Bool ?? true }
+        set { d.set(newValue, forKey: "speculate") }
+    }
     /// "de-DE" oder "en-US" – Sprache für Spracherkennung und Standardstimme.
     static var language: String {
         get { d.string(forKey: "language") ?? (Locale.current.language.languageCode?.identifier == "en" ? "en-US" : "de-DE") }

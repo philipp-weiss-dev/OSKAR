@@ -72,10 +72,20 @@ struct WeatherReport: Codable, Sendable {
 /// Wetter über Open-Meteo (kostenlos, kein API-Key). WeatherKit wäre die Apple-Alternative,
 /// erfordert aber einen kostenpflichtigen Developer-Account + Entitlement.
 enum WeatherService {
+    /// Kurzer Zwischenspeicher: Fragt der Nutzer gerade nach dem Wetter, holt OSKAR es schon während des Satzes (Vorausdenken).
+    @MainActor private static var cache: (lat: Double, lon: Double, at: Date, report: WeatherReport)?
+
     static func report(for location: CLLocation) async throws -> WeatherReport {
         // Auf ~1 km gerundet – genauer muss der Wetterdienst es nicht wissen.
         let lat = (location.coordinate.latitude * 100).rounded() / 100
         let lon = (location.coordinate.longitude * 100).rounded() / 100
+        if let c = await cache, c.lat == lat, c.lon == lon, Date().timeIntervalSince(c.at) < 300 { return c.report }
+        let report = try await fetch(lat: lat, lon: lon)
+        await MainActor.run { cache = (lat, lon, Date(), report) }
+        return report
+    }
+
+    private static func fetch(lat: Double, lon: Double) async throws -> WeatherReport {
         var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         c.queryItems = [
             .init(name: "latitude", value: "\(lat)"),

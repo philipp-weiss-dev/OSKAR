@@ -26,6 +26,120 @@ struct ClaudeClient: Sendable {
     /// Sendet eine Anfrage und gibt die rohe JSON-Antwort zurück.
     func send(system: String, messages: [JSON], tools: [JSON] = [], outputSchema: JSON? = nil,
               maxTokens: Int = 16000, toolChoiceNone: Bool = false) async throws -> JSON {
+        let request = try makeRequest(system: system, messages: messages, tools: tools, outputSchema: outputSchema,
+                                      maxTokens: maxTokens, toolChoiceNone: toolChoiceNone, stream: false)
+        var attempt = 0
+        while true {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 200 { return try JSON.parse(data) }
+
+            let message = (try? JSON.parse(data))?["error"]?["message"]?.string
+                ?? String(data: data, encoding: .utf8) ?? "Unbekannter Fehler"
+            let retryable = status == 429 || status == 529 || status >= 500
+            if retryable && attempt < 2 {
+                attempt += 1
+                try await Task.sleep(for: .seconds(Double(attempt) * 2))
+                continue
+            }
+            throw ClientError.http(status, message)
+        }
+    }
+
+    /// Wie `send`, aber gestreamt: Text kommt Stück für Stück über `onText`, sobald Claude ihn schreibt –
+    /// so kann OSKAR anfangen zu sprechen, bevor die Antwort fertig ist. Liefert am Ende dieselbe Antwort wie `send`
+    /// (alle Inhaltsblöcke inkl. thinking mit Signatur und tool_use mit Eingabe), damit der Verlauf gültig bleibt.
+    func stream(system: String, messages: [JSON], tools: [JSON] = [], maxTokens: Int = 16000, toolChoiceNone: Bool = false,
+                onText: @escaping @Sendable (String) -> Void) async throws -> JSON {
+        let request = try makeRequest(system: system, messages: messages, tools: tools, outputSchema: nil,
+                                      maxTokens: maxTokens, toolChoiceNone: toolChoiceNone, stream: true)
+        var attempt = 0
+        while true {
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status != 200 {
+                var raw = Data()
+                for try await b in bytes { raw.append(b); if raw.count > 64_000 { break } }
+                let message = (try? JSON.parse(raw))?["error"]?["message"]?.string
+                    ?? String(data: raw, encoding: .utf8) ?? "Unbekannter Fehler"
+                let retryable = status == 429 || status == 529 || status >= 500
+                if retryable && attempt < 2 {
+                    attempt += 1
+                    try await Task.sleep(for: .seconds(Double(attempt) * 2))
+                    continue
+                }
+                throw ClientError.http(status, message)
+            }
+            return try await Self.assemble(bytes.lines, onText: onText)
+        }
+    }
+
+    /// Setzt die Server-Sent-Events einer gestreamten Antwort wieder zur vollständigen Nachricht zusammen.
+    static func assemble<S: AsyncSequence>(_ lines: S, onText: (String) -> Void) async throws -> JSON where S.Element == String {
+        var message: [String: JSON] = [:]
+        var blocks: [[String: JSON]] = []
+        var partialInput: [Int: String] = [:]
+        for try await line in lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            guard !payload.isEmpty, let event = try? JSON.parse(Data(payload.utf8)) else { continue }
+            switch event["type"]?.string {
+            case "message_start":
+                if case .object(let m) = event["message"] ?? .null { message = m }
+            case "content_block_start":
+                let i = event["index"]?.int ?? blocks.count
+                guard case .object(let block) = event["content_block"] ?? .null else { continue }
+                while blocks.count <= i { blocks.append([:]) }
+                blocks[i] = block
+            case "content_block_delta":
+                guard let i = event["index"]?.int, i < blocks.count, let delta = event["delta"] else { continue }
+                switch delta["type"]?.string {
+                case "text_delta":
+                    let t = delta["text"]?.string ?? ""
+                    blocks[i]["text"] = .string((blocks[i]["text"]?.string ?? "") + t)
+                    if !t.isEmpty { onText(t) }
+                case "thinking_delta":
+                    blocks[i]["thinking"] = .string((blocks[i]["thinking"]?.string ?? "") + (delta["thinking"]?.string ?? ""))
+                case "signature_delta":
+                    blocks[i]["signature"] = .string((blocks[i]["signature"]?.string ?? "") + (delta["signature"]?.string ?? ""))
+                case "input_json_delta":
+                    partialInput[i, default: ""] += delta["partial_json"]?.string ?? ""
+                case "citations_delta":
+                    if let c = delta["citation"] {
+                        blocks[i]["citations"] = .array((blocks[i]["citations"]?.array ?? []) + [c])
+                    }
+                default:
+                    break
+                }
+            case "content_block_stop":
+                guard let i = event["index"]?.int, i < blocks.count else { continue }
+                if let raw = partialInput.removeValue(forKey: i) {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    blocks[i]["input"] = trimmed.isEmpty ? .object([:]) : ((try? JSON.parse(Data(trimmed.utf8))) ?? .object([:]))
+                }
+            case "message_delta":
+                if case .object(let d) = event["delta"] ?? .null { for (k, v) in d { message[k] = v } }
+                if let u = event["usage"] { message["usage"] = u }
+            case "error":
+                let msg = event["error"]?["message"]?.string ?? "Streaming-Fehler"
+                throw ClientError.http(event["error"]?["type"]?.string == "overloaded_error" ? 529 : 500, msg)
+            default:
+                break
+            }
+        }
+        // Blöcke ohne Inhalt (nie gestartet) weglassen, Text-/Thinking-Blöcke ohne Feld vervollständigen
+        message["content"] = .array(blocks.filter { !$0.isEmpty }.map { b in
+            var b = b
+            if b["type"]?.string == "text", b["text"] == nil { b["text"] = "" }
+            if b["type"]?.string == "tool_use", b["input"] == nil { b["input"] = .object([:]) }
+            return .object(b)
+        })
+        if message["role"] == nil { message["role"] = "assistant" }
+        return .object(message)
+    }
+
+    private func makeRequest(system: String, messages: [JSON], tools: [JSON], outputSchema: JSON?,
+                             maxTokens: Int, toolChoiceNone: Bool, stream: Bool) throws -> URLRequest {
         guard !apiKey.isEmpty else { throw ClientError.missingKey }
 
         var outputConfig: [String: JSON] = ["effort": .string(effort)]
@@ -45,6 +159,7 @@ struct ClaudeClient: Sendable {
         ]
         if !tools.isEmpty { body["tools"] = .array(tools) }
         if toolChoiceNone, !tools.isEmpty { body["tool_choice"] = ["type": "none"] }
+        if stream { body["stream"] = true }
 
         var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
@@ -54,23 +169,16 @@ struct ClaudeClient: Sendable {
         request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
         request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
         request.httpBody = try JSON.object(body).data()
+        return request
+    }
 
-        var attempt = 0
-        while true {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 200 { return try JSON.parse(data) }
-
-            let message = (try? JSON.parse(data))?["error"]?["message"]?.string
-                ?? String(data: data, encoding: .utf8) ?? "Unbekannter Fehler"
-            let retryable = status == 429 || status == 529 || status >= 500
-            if retryable && attempt < 2 {
-                attempt += 1
-                try await Task.sleep(for: .seconds(Double(attempt) * 2))
-                continue
-            }
-            throw ClientError.http(status, message)
-        }
+    /// Baut die Verbindung zu api.anthropic.com schon auf (TLS), solange der Nutzer noch spricht –
+    /// spart bei der eigentlichen Anfrage ein paar hundert Millisekunden.
+    static func preconnect() {
+        var r = URLRequest(url: URL(string: "https://api.anthropic.com/")!)
+        r.httpMethod = "HEAD"
+        r.timeoutInterval = 5
+        URLSession.shared.dataTask(with: r).resume()
     }
 
     /// Fügt alle Text-Blöcke einer Antwort zusammen.

@@ -14,6 +14,7 @@ struct HaruSettingsView: View {
     @State private var silence = Prefs.haruSilenceTimeout
     @State private var idle = Prefs.haruIdleMinutes
     @State private var speakFirst = Prefs.haruSpeakFirst
+    @State private var hybrid = Prefs.haruHybrid
     @State private var install = HaruServer.install()
     @State private var testing = false
     @State private var testResult = ""
@@ -120,6 +121,10 @@ struct HaruSettingsView: View {
                 .onChange(of: idle) { _, v in Prefs.haruIdleMinutes = v }
                 Toggle("Haru eröffnet das Gespräch", isOn: $speakFirst)
                     .onChange(of: speakFirst) { _, v in Prefs.haruSpeakFirst = v }
+                Toggle("Aufträge im Gespräch erledigen (Haru sagt das Ergebnis)", isOn: $hybrid)
+                    .onChange(of: hybrid) { _, v in Prefs.haruHybrid = v }
+                Text("Sagst du im Gespräch etwas wie „stell einen Timer“ oder „wie wird das Wetter?“, erledigt OSKAR das im Hintergrund und Haru sagt das Ergebnis – ohne dass das Gespräch endet. Braucht den OSKAR-Patch aus Tools/haru/setup.sh.")
+                    .font(.caption).foregroundStyle(.secondary)
             } header: { Text("Gespräch") }
 
             Section {

@@ -17,6 +17,17 @@ final class SpeechInput {
     private var analyzerFinish: (() async -> String)?
     private var analyzerCancel: (() -> Void)?
     var onPartial: ((String) -> Void)?
+    /// Kurze Denkpause mitten in einem längeren Redezug – Gelegenheit für ein leises „mhm“ (Gesprächsmodus).
+    var onBackchannelMoment: (() -> Void)?
+    /// Satz klingt fertig und ist kurz stabil – Gelegenheit, schon nachzuschlagen (Vorausdenken).
+    var onLikelyComplete: ((String) -> Void)?
+    /// Mikrofon hängt an der gemeinsamen Engine (Echounterdrückung im Gesprächsmodus).
+    private var onHub = false
+    private var lastHeardAt = Date()
+    private var acousticCheck: Task<Void, Never>?
+    private var pauseCheck: Task<Void, Never>?
+    private var lastBackchannel = Date.distantPast
+    private var silenceBase = 1.4
     /// Zuhören, während OSKAR spricht (Gesprächsmodus): Schwarm bleibt im Sprechmodus, kein Aufgeben nach 8 s.
     private var bargeIn = false
     /// Wann der Nutzer angefangen hat zu sprechen (für „OSKAR übernimmt nach langem Monolog“).
@@ -86,7 +97,13 @@ final class SpeechInput {
         #endif
 
         transcript = ""
+        silenceBase = silence
         noiseFloor = -60; peak = -35; levelLog = 0
+        TurnAudio.shared.reset()
+        if SmartTurn.shared.available == false { SmartTurn.shared.load() }
+        #if os(macOS)
+        if Prefs.lipTurnCue, SpeechOutput.shared.conversationAudio { MouthWatch.shared.start() }
+        #endif
 
         if #available(macOS 26.0, iOS 26.0, *), let session = analyzer as? AnalyzerSession {
             return try await listen(with: session, silence: silence)
@@ -109,9 +126,7 @@ final class SpeechInput {
                 Task { @MainActor in
                     guard let self else { return }
                     if let result {
-                        self.transcript = result.bestTranscription.formattedString
-                        self.onPartial?(self.transcript)
-                        self.armSilenceTimer(self.endpointDelay(self.transcript, base: silence))
+                        self.heard(result.bestTranscription.formattedString)
                         if result.isFinal { self.complete(nil) }
                     } else if error != nil {
                         self.complete(self.transcript.isEmpty ? error : nil)
@@ -127,9 +142,7 @@ final class SpeechInput {
     private func listen(with session: AnalyzerSession, silence: Double) async throws -> String {
         session.onText = { [weak self] text in
             guard let self, self.continuation != nil else { return }
-            self.transcript = text
-            self.onPartial?(text)
-            self.armSilenceTimer(self.endpointDelay(text, base: silence))
+            self.heard(text)
         }
         session.onError = { [weak self] error in
             #if DEBUG
@@ -162,6 +175,23 @@ final class SpeechInput {
     }
 
     private func startEngine(_ sink: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        // Gesprächsmodus mit Echounterdrückung: an der gemeinsamen Engine hören, damit OSKARs Stimme herausgerechnet wird
+        if AudioHub.shared.voiceProcessing {
+            let hub = AudioHub.shared
+            let input = hub.engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                sink(buffer)
+                TurnAudio.shared.append(buffer)
+                let db = Self.decibels(buffer)
+                Task { @MainActor in self.feedLevel(db) }
+            }
+            try hub.use("mic")
+            onHub = true
+            if !bargeIn { SwarmSignal.shared.mode = .listening }
+            return
+        }
         let input = engine.inputNode
         #if os(macOS)
         // Bei Bluetooth-Kopfhörern über das Mac-Mikrofon zuhören – sonst rutschen sie in den dumpfen Headset-Modus.
@@ -174,6 +204,7 @@ final class SpeechInput {
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             sink(buffer)
+            TurnAudio.shared.append(buffer)
             let db = Self.decibels(buffer)
             Task { @MainActor in self.feedLevel(db) }
         }
@@ -186,6 +217,8 @@ final class SpeechInput {
 
     func cancel() {
         silenceTimer?.cancel()
+        acousticCheck?.cancel()
+        pauseCheck?.cancel()
         task?.cancel()
         analyzerCancel?()
         analyzerCancel = nil
@@ -207,10 +240,63 @@ final class SpeechInput {
             return 0.45
         }
         endedByTakeover = false
+        // Wer mitten im Satz länger nachdenkt, bekommt mehr Zeit (gelernt aus den eigenen Pausen)
+        let thinker = TurnTiming.typicalPause.map { min(1.8, $0 + 0.2) } ?? 0
         switch shape {
-        case .complete: return max(0.55, base * 0.5)
-        case .open: return base * 0.85
+        case .complete: return max(0.55, base * 0.5, min(0.9, thinker * 0.6))
+        case .open: return max(base * 0.85, thinker)
         case .incomplete: return max(2.2, base * 1.8)
+        }
+    }
+
+    /// Neuer Text der Erkennung: merken, Takt messen, Turn-Ende neu bewerten.
+    private func heard(_ text: String) {
+        let changed = text != transcript
+        transcript = text
+        onPartial?(text)
+        guard changed else { return }
+        if utteranceStart == nil, !text.isEmpty { ClaudeClient.preconnect() }   // TLS steht, bevor die Frage fertig ist
+        TurnTiming.userSpoke(text)
+        lastHeardAt = Date()
+        let delay = endpointDelay(text, base: silenceBase)
+        armSilenceTimer(delay)
+        scheduleChecks(text, delay: delay)
+    }
+
+    /// Nach kurzer Stille genauer hinhören: Satzmelodie (Smart Turn), Mund (Kamera), Gelegenheit für „mhm“ oder Vorausdenken.
+    private func scheduleChecks(_ text: String, delay: Double) {
+        acousticCheck?.cancel()
+        pauseCheck?.cancel()
+        let shape = Self.utteranceShape(text)
+        let heardAt = lastHeardAt
+        acousticCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard let self, !Task.isCancelled, self.lastHeardAt == heardAt, self.continuation != nil else { return }
+            if shape == .complete { self.onLikelyComplete?(text) }
+            #if os(macOS)
+            // Mund bewegt sich noch → nicht fertig, egal was die Stille sagt
+            if Prefs.lipTurnCue, MouthWatch.shared.mouthMoving == true {
+                self.armSilenceTimer(max(delay, 0.9))
+                return
+            }
+            #endif
+            guard shape != .incomplete, !self.bargeIn, let p = await SmartTurn.shared.probability() else { return }
+            guard !Task.isCancelled, self.lastHeardAt == heardAt, self.continuation != nil else { return }
+            if p > 0.75 {
+                self.armSilenceTimer(0.05)            // klingt eindeutig fertig → sofort
+            } else if p < 0.3 {
+                self.armSilenceTimer(max(delay, 1.5)) // klingt nach „geht noch weiter“ → Zeit lassen
+            }
+        }
+        // Längerer Redezug, Denkpause mitten im Satz → ab und zu ein leises „mhm“
+        guard shape != .complete, onBackchannelMoment != nil, !bargeIn,
+              let start = utteranceStart, Date().timeIntervalSince(start) > 7,
+              Date().timeIntervalSince(lastBackchannel) > 9 else { return }
+        pauseCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, !Task.isCancelled, self.lastHeardAt == heardAt, self.continuation != nil else { return }
+            self.lastBackchannel = Date()
+            self.onBackchannelMoment?()
         }
     }
 
@@ -257,6 +343,9 @@ final class SpeechInput {
         guard let cont = continuation else { return }
         continuation = nil
         silenceTimer?.cancel()
+        acousticCheck?.cancel()
+        pauseCheck?.cancel()
+        if error == nil, !transcript.isEmpty, !bargeIn { TurnTiming.turnEnded() }
         request?.endAudio()
         task?.finish()
         let finish = analyzerFinish
@@ -274,6 +363,11 @@ final class SpeechInput {
     }
 
     private func teardown() {
+        if onHub {
+            onHub = false
+            AudioHub.shared.engine.inputNode.removeTap(onBus: 0)
+            AudioHub.shared.release("mic")
+        }
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
         request = nil

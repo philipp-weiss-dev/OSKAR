@@ -5,10 +5,25 @@ import Foundation
 final class OskarAgent {
     private(set) var history: [JSON] = []
     var onStatus: ((String) -> Void)?
+    /// Gesprochene Runde: Text geht Stück für Stück hierhin, sobald Claude ihn schreibt (nil = nicht streamen).
+    var onSpeech: ((String) -> Void)?
+    /// Die Antwort wird vorgelesen → Gesprächsstil (kurze Redezüge, fürs Ohr geschrieben).
+    var voiceTurn = false
+    /// Schnelles Modell für diese Runde (Plaudern, kurze Fragen) statt des großen.
+    var fast = false
 
     private var client: ClaudeClient {
-        ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.model)
+        fast ? ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.fastModel, effort: "low")
+             : ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.model)
     }
+
+    /// Stil für vorgelesene Antworten – zusätzlich zur Persönlichkeit.
+    static let voiceStyle = """
+    Gesprochene Runde: Du redest gerade mit dem Nutzer, deine Worte werden sofort vorgelesen. Schreib fürs Ohr: kurze Redezüge \
+    (meist ein bis drei Sätze), gesprochene Satzmelodie („Also, morgen wird's sonnig …“), keine Aufzählungen, Zahlen gerundet. \
+    Fang direkt mit dem Wichtigsten an, ohne Vorrede. Bei Längerem lieber das Wichtigste sagen und anbieten, mehr zu erzählen. \
+    Brauchst du ein Werkzeug, darfst du vorher in wenigen Worten sagen, was du tust („Ich schau mal in deinen Kalender.“).
+    """
 
     static var systemPrompt: String {
         #if os(macOS)
@@ -130,6 +145,8 @@ final class OskarAgent {
         let context = "[Jetzt: \(f.string(from: Date())), Zeitzone \(TimeZone.current.identifier); \(DayContext.line(Date()))]"
         let checkpoint = history.count
         history.append(["role": "user", "content": [["type": "text", "text": .string("\(context)\n\(text)")]]])
+        let system = voiceTurn ? Self.systemPrompt + "\n\n" + Self.voiceStyle : Self.systemPrompt
+        let speech = onSpeech
 
         let budget = Self.stepBudget
         var nudges = 0
@@ -142,8 +159,18 @@ final class OskarAgent {
             if wrapUp { Self.appendNote(Self.wrapUpNote, to: &history) }
             let response: JSON
             do {
-                response = try await client.send(system: Self.systemPrompt, messages: history, tools: ToolBox.definitions,
-                                                  toolChoiceNone: wrapUp)
+                // Vorlesen während des Schreibens – aber nicht mehr, sobald am Mac gehandelt wurde: dann prüft OSKAR erst
+                // das Ergebnis, und die Schlussantwort wird noch ehrlich gemacht, bevor sie gesprochen wird.
+                if let speech, !Self.actedOnMac {
+                    let sink = SpeechSink(speech)
+                    response = try await client.stream(system: system, messages: history, tools: ToolBox.definitions,
+                                                       toolChoiceNone: wrapUp) { sink.send($0) }
+                    // Zwischentext vor einem Werkzeug („Ich schau mal nach.“) vom nächsten Text trennen
+                    if response["stop_reason"]?.string == "tool_use", !ClaudeClient.text(of: response).isEmpty { speech(" ") }
+                } else {
+                    response = try await client.send(system: system, messages: history, tools: ToolBox.definitions,
+                                                      toolChoiceNone: wrapUp)
+                }
             } catch {
                 // Unvollständige Runde verwerfen, damit der Verlauf gültig bleibt.
                 history.removeSubrange(checkpoint...)
@@ -200,6 +227,27 @@ final class OskarAgent {
             }
         }
         return "Ich bin noch nicht ganz fertig geworden. Sag „mach weiter“, dann setze ich genau dort fort."
+    }
+
+    /// Hängt an die letzte Antwort im Verlauf an, dass der Nutzer sie unterbrochen hat – mit dem, was wirklich gesprochen wurde.
+    /// Sonst glaubt das Modell, der Nutzer habe alles gehört.
+    /// Liefert false, wenn die letzte Runde nicht im Verlauf steht (z. B. abgebrochen) – dann bleibt alles, wie es ist.
+    @discardableResult
+    func noteInterrupted(spoken: String, answering question: String) -> Bool {
+        // Die letzte Runde muss die Antwort auf genau diese Frage sein
+        guard let u = history.lastIndex(where: { msg in
+                  msg["role"]?.string == "user" && (msg["content"]?.array ?? []).contains { $0["type"]?.string == "text" }
+              }),
+              (history[u]["content"]?.array ?? []).contains(where: { ($0["text"]?.string ?? "").contains(question.prefix(40)) }),
+              let i = history.indices.last, i > u, history[i]["role"]?.string == "assistant",
+              case .object(var msg) = history[i], var blocks = msg["content"]?.array,
+              let t = blocks.lastIndex(where: { $0["type"]?.string == "text" }), case .object(var block) = blocks[t] else { return false }
+        let said = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        block["text"] = .string(said.isEmpty ? "[vom Nutzer unterbrochen, bevor ich etwas sagen konnte]" : "\(said) … [vom Nutzer unterbrochen – der Rest wurde nicht gesagt]")
+        blocks[t] = .object(block)
+        msg["content"] = .array(blocks)
+        history[i] = .object(msg)
+        return true
     }
 
     /// Werkzeuge, die etwas am Mac tun – vor dem ersten davon wird der Plan geprüft.
@@ -373,5 +421,15 @@ final class OskarAgent {
         blocks.append(["type": "text", "text": .string(note)])
         msg["content"] = .array(blocks)
         history[last] = .object(msg)
+    }
+}
+
+/// Reicht gestreamten Text vom Netzwerk-Task an den Hauptthread weiter (in Reihenfolge).
+final class SpeechSink: @unchecked Sendable {
+    private let target: (String) -> Void
+    init(_ target: @escaping (String) -> Void) { self.target = target }
+    func send(_ text: String) {
+        let target = target
+        DispatchQueue.main.async { target(text) }
     }
 }

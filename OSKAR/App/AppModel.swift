@@ -65,6 +65,9 @@ final class AppModel {
     private var voiceTask: Task<Void, Never>?
 
     init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["OSKAR_SPEECH_TEST"] != nil { SpeechOutput.selfTest() }
+        #endif
         agent.onStatus = { [weak self] s in self?.status = s }
         ToolBox.onEvent = { [weak self] event in self?.record(event) }
         SafeWakeRunner.onBriefing = { [weak self] b, result in
@@ -1006,7 +1009,22 @@ final class AppModel {
         SwarmSignal.shared.mode = .thinking
         let firstLine = lines.count
         var finalAnswer = ""
+        // Vorlesen, während die Antwort entsteht – und ein kurzes „Hm, …“, falls das Nachdenken dauert
+        let streaming = speak && Prefs.streamSpeech
+        let spokenRequest = voiceTurn
+        if streaming { SpeechOutput.shared.beginStream() }
+        let stream = SpeechOutput.shared.currentStream
+        let filler = Task { @MainActor in
+            guard streaming, spokenRequest, Prefs.fillers else { return }
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled, SpeechOutput.shared.isActive, !SpeechOutput.shared.hasText,
+                  let clip = Fillers.clip(for: text) else { return }
+            SpeechOutput.shared.playClip(clip)
+        }
         defer {
+            filler.cancel()
+            // Direktbefehl ohne Vorlesen o. Ä.: angefangene Ausgabe nicht offen lassen
+            if streaming { SpeechOutput.shared.endStream(stream) }
             isBusy = false; status = ""
             // Aus längeren oder holprigen Abläufen lernen (im Hintergrund, blockiert nichts).
             let steps = lines[min(firstLine, lines.count)...].compactMap(\.step)
@@ -1039,7 +1057,11 @@ final class AppModel {
             }
             AlarmControl.setThisTurn = []
             AgentJournal.task(text)
-            let run = Task { try await agent.ask(task) }
+            let assistant = agent
+            let run = Task { @MainActor in
+                try await assistant.ask(task, voice: spokenRequest,
+                                        onSpeech: streaming ? { SpeechOutput.shared.appendStream($0) } : nil)
+            }
             askTask = run
             defer { askTask = nil }
             var answer = try await run.value
@@ -1089,7 +1111,16 @@ final class AppModel {
             }
             lines.append(.init(role: .oskar, text: answer))
             if speak {
-                await SpeechOutput.shared.speak(answer)
+                filler.cancel()
+                if streaming {
+                    // Schon (teilweise) vorgelesen? Nur ergänzen, was die Nachbearbeitung geändert oder angehängt hat.
+                    if !Self.covers(SpeechOutput.shared.streamedText, answer) {
+                        SpeechOutput.shared.appendStream((SpeechOutput.shared.hasText ? " " : "") + answer)
+                    }
+                    await SpeechOutput.shared.finishStream()
+                } else {
+                    await SpeechOutput.shared.speak(answer)
+                }
                 // Wurde für das Vorlesen im Hintergrund wach gehalten → jetzt freigeben
                 BackgroundSpeech.release()
             } else {
@@ -1098,7 +1129,11 @@ final class AppModel {
             }
             return answer
         } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+            // Angefangene Ausgabe beenden (beim Unterbrechen ist sie schon verklungen)
+            if streaming, !interrupting { SpeechOutput.shared.stop() }
+            if interrupting {
+                // Vom Nutzer unterbrochen – kein „Abgebrochen.“, das Gespräch geht einfach weiter
+            } else if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 lines.append(.init(role: .system, text: "Abgebrochen."))
                 AgentJournal.answer("(vom Nutzer abgebrochen)")
             } else {
@@ -1111,6 +1146,21 @@ final class AppModel {
 
     /// Laufende Anfrage des Modells. Doppelklick auf OSKAR bricht sie ab.
     private var askTask: Task<String, Error>?
+    /// Die laufende Anfrage kam per Stimme (Füllwörter, Gesprächsstil).
+    private var voiceTurn = false
+    /// Der Nutzer redet gerade dazwischen – laufende Antwort wird verworfen, ohne „Abgebrochen.“
+    private var interrupting = false
+
+    /// Deckt das schon Vorgelesene die endgültige Antwort ab (bis auf Kleinigkeiten)?
+    static func covers(_ streamed: String, _ answer: String) -> Bool {
+        func words(_ s: String) -> [String] {
+            EmotionText(s).plain.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        }
+        let a = words(answer)
+        guard !a.isEmpty else { return true }
+        let said = Set(words(streamed))
+        return Double(a.filter(said.contains).count) / Double(a.count) >= 0.85
+    }
 
     /// Denkprozess (und laufende Werkzeug-Schleife) abbrechen; spricht OSKAR gerade, verstummt er.
     func cancelThinking() {
@@ -1336,6 +1386,9 @@ final class AppModel {
         Task {
             do {
                 SpeechInput.shared.onPartial = { [weak self] in if self?.hearing == true { self?.partial = $0 } }
+                SpeechInput.shared.onLikelyComplete = { Speculation.prefetch($0) }
+                SpeechInput.shared.onBackchannelMoment = nil
+                Fillers.prepare()
                 isListening = true
                 hearing = true
                 defer { isListening = false; hearing = false }
@@ -1355,7 +1408,9 @@ final class AppModel {
                 isListening = false
                 // Erkannten Satz während der Bearbeitung zeigen, danach ausblenden
                 partial = heard
+                voiceTurn = true
                 await send(heard)
+                voiceTurn = false
                 fadeOutHeard(heard)
             } catch {
                 partial = ""
@@ -1388,6 +1443,9 @@ final class AppModel {
         #endif
         voiceMode = true
         SpeechOutput.shared.conversationAudio = true
+        // Engine mit Echounterdrückung bleibt fürs ganze Gespräch an – sonst kostet jeder Neustart Zeit
+        if AudioHub.shared.voiceProcessing { try? AudioHub.shared.use("conversation") }
+        Fillers.prepare()
         voiceTask?.cancel()
         voiceTask = Task { await conversationLoop() }
     }
@@ -1405,6 +1463,11 @@ final class AppModel {
         #endif
         voiceMode = false
         SpeechOutput.shared.conversationAudio = false
+        AudioHub.shared.release("conversation")
+        #if os(macOS)
+        MouthWatch.shared.stop()
+        #endif
+        SpeechInput.shared.onBackchannelMoment = nil
         voiceTask?.cancel()
         voiceTask = nil
         SpeechInput.shared.cancel()
@@ -1447,6 +1510,18 @@ final class AppModel {
                 await self.send(task, speak: true)
             }
         }
+        // Hybrid: Auftrag im Hintergrund erledigen, Haru sagt das Ergebnis – das Gespräch läuft weiter
+        haru.onBackgroundTask = { [weak self] task in
+            guard let self else { return nil }
+            guard await PresenceWatch.shared.admitVoice() else {
+                self.lines.append(.init(role: .system, text: "Nicht ausgeführt – niemand Vertrautes vor der Kamera."))
+                return nil
+            }
+            guard let answer = await self.send(task, speak: false) else { return nil }
+            let plain = EmotionText(answer).plain.replacingOccurrences(of: Emotion.silentMarker, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return plain.isEmpty ? nil : plain
+        }
         haru.onEnded = { [weak self] reason in
             guard let self else { return }
             self.voiceMode = false
@@ -1479,6 +1554,14 @@ final class AppModel {
             } else {
                 do {
                     SpeechInput.shared.onPartial = { [weak self] in if self?.hearing == true { self?.partial = $0 } }
+                    SpeechInput.shared.onLikelyComplete = { Speculation.prefetch($0) }
+                    // Erzählt der Nutzer länger, ab und zu ein leises „mhm“ – nur mit Echounterdrückung, sonst hört die
+                    // Erkennung OSKARs eigenes „mhm“ mit
+                    SpeechInput.shared.onBackchannelMoment = { [weak self] in
+                        guard let self, self.voiceMode, self.simulation == nil, Prefs.backchannels,
+                              AudioHub.shared.voiceProcessing, let clip = Fillers.clip(.backchannel) else { return }
+                        SpeechOutput.shared.playBackchannel(clip)
+                    }
                     hearing = true; isListening = true
                     heard = try await SpeechInput.shared.listen(language: simulation?.language ?? Prefs.language, silence: 1.2,
                                                                 takeoverAfter: simulation != nil ? 30 : 45)
@@ -1528,19 +1611,31 @@ final class AppModel {
             }
             // Antworten – und währenddessen auf Dazwischenreden achten
             replyFinished = false
+            interruptedAt = nil
             let watcher = Task { await self.watchBargeIn() }
-            // Denkt OSKAR länger, kurz signalisieren, dass er dran ist – wie im echten Gespräch
+            // Ohne Streaming: denkt OSKAR länger, kurz signalisieren, dass er dran ist (mit Streaming macht das send())
             let filler = Task { @MainActor in
+                guard !Prefs.streamSpeech else { return }
                 try? await Task.sleep(for: .milliseconds(1700))
                 guard !Task.isCancelled, !self.replyFinished, !SpeechOutput.shared.isSpeaking, self.voiceMode else { return }
                 await SpeechOutput.shared.speak(self.fillerWord())
             }
+            voiceTurn = true
             await send(heard)
+            voiceTurn = false
+            interrupting = false
             filler.cancel()
             replyFinished = true
             let interruption = await watcher.value
             fadeOutHeard(heard)
-            if let interruption, !interruption.isEmpty { carried = interruption }
+            if let interruption, !interruption.isEmpty {
+                carried = interruption
+                // Ehrliches Gedächtnis: Im Verlauf steht nur, was OSKAR wirklich gesagt hat
+                if let said = interruptedAt {
+                    agent.noteInterrupted(question: heard, spoken: said)
+                    if !said.isEmpty, lines.last?.role != .oskar { lines.append(.init(role: .oskar, text: said + " …")) }
+                }
+            }
         }
     }
 
@@ -1568,11 +1663,31 @@ final class AppModel {
 
     private func listenDuringSpeech() async -> String? {
         var triggered = false
+        var ducked = false
+        var undoDuck: Task<Void, Never>?
+        SpeechInput.shared.onBackchannelMoment = nil
         SpeechInput.shared.onPartial = { [weak self] p in
             guard let self else { return }
+            // Erste eigene Worte des Nutzers: sofort leiser werden – wie jemand, der merkt, dass der andere ansetzt
+            if !triggered, !ducked, Self.novelWords(p, spoken: SpeechOutput.shared.spokenText) > 0 {
+                ducked = true
+                SpeechOutput.shared.duck(true)
+                undoDuck = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1300))
+                    guard !Task.isCancelled, !triggered else { return }
+                    ducked = false
+                    SpeechOutput.shared.duck(false)   // war nur „mhm“ oder Geräusch → normal weiter
+                }
+            }
             if !triggered, Self.isBargeIn(p, spoken: SpeechOutput.shared.spokenText) {
                 triggered = true
-                SpeechOutput.shared.stop()
+                undoDuck?.cancel()
+                // Merken, was wirklich zu hören war, dann kurz ausklingen statt mitten in der Silbe abzubrechen
+                self.interruptedAt = SpeechOutput.shared.spokenPrefix
+                self.interrupting = true
+                SpeechOutput.shared.fadeOut()
+                // Schreibt das Modell noch? Dann verwerfen – der Nutzer will etwas anderes
+                if let t = self.askTask, !t.isCancelled { t.cancel() }
                 SwarmSignal.shared.mode = .listening
                 self.hearing = true
             }
@@ -1599,6 +1714,17 @@ final class AppModel {
 
     private static func words(_ s: String) -> [String] {
         s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+
+    /// Was OSKAR bis zur Unterbrechung wirklich gesagt hat (nil = nicht unterbrochen).
+    private var interruptedAt: String?
+
+    /// Wie viele Wörter des Gehörten weder OSKARs Echo noch bloße Zustimmung sind.
+    static func novelWords(_ partial: String, spoken: String) -> Int {
+        let own = Set(words(spoken))
+        let backchannel: Set<String> = ["ja", "jaja", "mhm", "hm", "hmm", "aha", "okay", "ok", "genau", "achso", "ah", "oh", "äh", "ähm",
+                                        "yes", "yeah", "yep", "uh", "huh", "mm", "um"]
+        return words(partial).filter { !own.contains($0) && !backchannel.contains($0) }.count
     }
 
     /// Ist das Gehörte der Nutzer – und nicht OSKARs eigene Stimme aus dem Lautsprecher?

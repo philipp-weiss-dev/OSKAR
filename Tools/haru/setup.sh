@@ -38,12 +38,24 @@ if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; t
   exit 1
 fi
 
-# Repo holen oder aktualisieren
+PATCH="$(cd "$(dirname "$0")" && pwd)/inject.patch"
+
+# Repo holen oder aktualisieren (OSKARs Patch vorher zurücknehmen, damit pull sauber geht)
 if [ -d "$TARGET/.git" ]; then
   echo "Repo existiert schon – aktualisiere …"
+  if git -C "$TARGET" apply -R --check "$PATCH" 2>/dev/null; then git -C "$TARGET" apply -R "$PATCH"; fi
   git -C "$TARGET" pull --ff-only
 else
   git clone --depth 1 "$REPO_URL" "$TARGET"
+fi
+
+# OSKAR-Erweiterung: Text einspeisen (INJECT) – Haru sagt Ergebnisse von OSKARs Werkzeugen in eigener Stimme
+if git -C "$TARGET" apply --check "$PATCH" 2>/dev/null; then
+  git -C "$TARGET" apply "$PATCH" && echo "OSKAR-Patch (INJECT) angewendet."
+elif git -C "$TARGET" apply -R --check "$PATCH" 2>/dev/null; then
+  echo "OSKAR-Patch (INJECT) ist schon drin."
+else
+  echo "Hinweis: OSKAR-Patch passt nicht zu dieser Haru-Version – Aufträge laufen dann über OSKARs eigene Stimme." >&2
 fi
 
 # Python-Umgebung in haru_mlx/.venv (dort sucht OSKAR)

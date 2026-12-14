@@ -1,43 +1,97 @@
 import AVFoundation
 import NaturalLanguage
 
-/// Sprachausgabe mit den besten installierten Apple-Stimmen (Premium > Erweitert > Standard).
+/// OSKARs Stimme – Thorsten (Piper) oder die beste installierte Apple-Stimme (Premium > Erweitert > Standard).
 /// Premium-Stimmen müssen einmalig geladen werden:
 /// iOS: Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen
 /// macOS: Systemeinstellungen → Bedienungshilfen → Gesprochene Inhalte → Systemstimme → Stimmen verwalten
+///
+/// Alles läuft über einen lückenlosen Wiedergabeweg: Text kommt auf einmal (`speak`) oder Stück für Stück, während das
+/// Modell noch schreibt (`beginStream` / `appendStream` / `finishStream`). Die Ausgabe holt sich jeweils alle fertigen
+/// Sätze, die gerade da sind – beim Streaming beginnt sie nach dem ersten Satz, und ist das Modell schneller als die Stimme,
+/// werden die Stücke von selbst länger (zusammenhängende Satzmelodie). Jedes Stück wird vorab berechnet, Stille an den
+/// Rändern abgeschnitten und eine zur Satzgrenze passende Pause gesetzt.
 @MainActor
 final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     static let shared = SpeechOutput()
-    private let synth = AVSpeechSynthesizer()
-    private var continuation: CheckedContinuation<Void, Never>?
-    /// Emotions-Markierungen des gerade gesprochenen Texts.
-    private var current = EmotionText("")
 
-    // Thorsten (Piper) – eigene Wiedergabe über AVAudioEngine
-    private let engine = AVAudioEngine()
+    /// Rückfall, falls eine Apple-Stimme sich nicht in Puffer rendern lässt.
+    private let synth = AVSpeechSynthesizer()
+    /// Rendert Apple-Stimmen in Puffer (eigene Instanz, damit Rendern und Rückfall sich nicht stören).
+    private let writer = AVSpeechSynthesizer()
+    private var directContinuation: CheckedContinuation<Void, Never>?
+
+    private var engine: AVAudioEngine { AudioHub.shared.engine }
     private let player = AVAudioPlayerNode()
-    /// Verändert Tonhöhe/Tempo je nach Emotion des Satzes.
-    private let pitch = AVAudioUnitTimePitch()
-    /// Apple-Stimme: Startposition jedes Abschnitts im Gesamttext (für Schwarm-Emotionen) und letzter Abschnitt.
-    private var utteranceOffsets: [ObjectIdentifier: Int] = [:]
-    private var lastUtterance: ObjectIdentifier?
-    private var engineFormat: AVAudioFormat?
-    private var thorstenToken = UUID()
-    private var thorstenActive = false
+    private var connected = false
+    /// Einheitliches Wiedergabeformat – alle Stimmen werden darauf umgerechnet, damit nie neu verkabelt werden muss.
+    static let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+
+    // MARK: Zustand der laufenden Ausgabe
+
+    /// Gesamter bisher übergebener Text (mit Emotions-Tags).
+    private var raw = ""
+    /// Bis hierhin (Zeichen in `raw`) ist der Text in Stücke aufgeteilt.
+    private var rawCursor: String.Index?
+    private var streamFinished = true
+    private var muted = false
+    private var textWaiter: CheckedContinuation<Void, Never>?
+    private var loop: Task<Void, Never>?
+    private var token = UUID()
+    /// Gefühl am Ende des zuletzt aufgeteilten Stücks (gilt fürs nächste, wenn dort kein Tag steht).
+    private var carryEmotion: Emotion?
+    /// Sprache der laufenden Ausgabe (am ersten Stück erkannt).
+    private var language: String?
+    /// Alles, was schon an die Stimme ging (ohne Tags) – fürs Herausfiltern des eigenen Echos.
+    private var handedPlain = ""
+    /// Was zuletzt gesprochen wurde (bleibt nach dem Ende stehen – für Echo-Abgleich direkt danach).
+    private var lastPlain = ""
+
+    private var scheduled = 0
+    private var played = 0
+    private var playbackWaiter: CheckedContinuation<Void, Never>?
+    private var streamDone: CheckedContinuation<Void, Never>?
+    private var soundAnnounced = false
+    /// Wie viele Stücke dieser Ausgabe schon aufgeteilt wurden (das erste ist kurz).
+    private var partsHanded = 0
+
+    /// Gespielte Stücke für „was wurde wirklich gesagt“: Text, Länge, Beginn der Wiedergabe.
+    private var timeline: [(plain: String, seconds: Double, started: Date?)] = []
+    private var queued: [(part: Part, buf: AVAudioPCMBuffer)] = []
+    private var pulseTask: Task<Void, Never>?
+    private var fadeTask: Task<Void, Never>?
+
+    /// Ein zu sprechendes Stück.
+    struct Part {
+        var plain: String
+        var emotion: Emotion?
+        /// Gefühlswechsel innerhalb des Stücks (UTF-16-Position im Stück).
+        var marks: [(offset: Int, emotion: Emotion)]
+        /// Kurzer Laut (Füllwort, Rückmeldung) statt Antworttext – zählt nicht als „gesagt“.
+        var isClip = false
+    }
 
     override init() {
         super.init()
         synth.delegate = self
         engine.attach(player)
-        engine.attach(pitch)
         if Self.useThorsten(for: "de-DE") { ThorstenVoice.shared.prewarm() }
     }
 
-    var isSpeaking: Bool { synth.isSpeaking || thorstenActive }
-    /// Was OSKAR gerade sagt (ohne Emotions-Tags) – zum Ausfiltern des eigenen Echos beim Dazwischenreden.
-    var spokenText: String { current.plain }
-    /// Gesprächsmodus: Audio so einrichten, dass während des Sprechens zugehört werden kann (iOS: voiceChat mit Echounterdrückung).
-    var conversationAudio = false
+    /// Ist gerade etwas zu hören (oder als Rückfall-Apple-Stimme aktiv)?
+    var isSpeaking: Bool { scheduled > played || synth.isSpeaking }
+    /// Läuft eine Ausgabe (auch wenn gerade auf weiteren Text gewartet wird)?
+    var isActive: Bool { loop != nil }
+    /// Ist in der laufenden Ausgabe schon Text angekommen?
+    var hasText: Bool { !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// Bisher übergebener Text der laufenden Ausgabe (mit Tags).
+    var streamedText: String { raw }
+    /// Was OSKAR gerade sagt bzw. zuletzt gesagt hat (ohne Emotions-Tags) – zum Ausfiltern des eigenen Echos.
+    var spokenText: String { handedPlain.isEmpty ? lastPlain : handedPlain }
+    /// Gesprächsmodus: Audio so einrichten, dass während des Sprechens zugehört werden kann (Echounterdrückung).
+    var conversationAudio = false {
+        didSet { if conversationAudio != oldValue { AudioHub.shared.setConversation(conversationAudio) } }
+    }
 
     /// Kennung der Thorsten-Stimme in den Einstellungen.
     static let thorstenID = "thorsten"
@@ -48,180 +102,430 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             && (Prefs.voiceID.isEmpty || Prefs.voiceID == thorstenID)
     }
 
+    // MARK: Öffentliche Schnittstelle
+
     /// Spricht den Text und kehrt zurück, wenn er fertig gesprochen ist.
     /// Emotions-Tags wie „[freude]“ werden nicht vorgelesen, sondern steuern den Schwarm,
     /// sobald die Stimme die markierte Stelle erreicht.
     func speak(_ raw: String) async {
+        beginStream()
+        appendStream(raw)
+        await finishStream()
+    }
+
+    /// Kennung der laufenden Ausgabe (für `endStream`).
+    var currentStream: UUID { token }
+
+    /// Kein weiterer Text mehr, ohne zu warten – nur wenn `stream` noch die laufende Ausgabe ist.
+    func endStream(_ stream: UUID) {
+        guard token == stream, loop != nil else { return }
+        streamFinished = true
+        wakeText()
+    }
+
+    /// Neue Ausgabe beginnen; Text folgt über `appendStream`. Bricht eine laufende Ausgabe ab.
+    func beginStream() {
         stop()
-        // Wurde gerade eine andere App geöffnet: kurz warten, bis der Wechsel durch ist
-        await BackgroundSpeech.waitAfterSwitch()
-        current = EmotionText(MarkdownText.speakable(raw)) // keine Rauten/Sternchen/Trennlinien vorlesen
-        let text = current.plain
-        guard !text.isEmpty else { return }
-        #if os(macOS)
-        // Musik leiser, solange OSKAR spricht (iOS macht das über duckOthers selbst)
-        MusicDucker.shared.duck()
-        defer { MusicDucker.shared.release() }
-        #endif
-        if let first = current.emotion(at: 0) { SwarmSignal.shared.feel(first, hold: 600) }
-        #if os(iOS)
-        // duckOthers: Musik wird beim Sprechen nur leiser, nicht pausiert. Kein .spokenAudio – das
-        // lässt manche Apps pausieren statt leiser werden.
-        if conversationAudio {
-            let s = AVAudioSession.sharedInstance()
-            if s.category != .playAndRecord || s.mode != .voiceChat {
-                try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        token = UUID()
+        raw = ""
+        rawCursor = nil
+        streamFinished = false
+        muted = false
+        carryEmotion = nil
+        language = nil
+        handedPlain = ""
+        timeline = []
+        soundAnnounced = false
+        partsHanded = 0
+        player.volume = 1
+        let t = token
+        loop = Task { [weak self] in await self?.run(t) }
+    }
+
+    /// Weiterer Text (z. B. ein gestreamtes Stück der Antwort).
+    func appendStream(_ delta: String) {
+        guard loop != nil, !streamFinished, !delta.isEmpty else { return }
+        if raw.isEmpty { TurnTiming.firstTokenArrived() }
+        raw += delta
+        wakeText()
+    }
+
+    /// Kein weiterer Text mehr – wartet, bis alles gesprochen ist.
+    func finishStream() async {
+        guard loop != nil else { return }
+        streamFinished = true
+        wakeText()
+        let t = token
+        await withCheckedContinuation { c in
+            if loop == nil || token != t { c.resume() } else { streamDone?.resume(); streamDone = c }
+        }
+    }
+
+    /// Kurzer, vorab berechneter Laut (Füllwort) – nur solange in dieser Ausgabe noch nichts zu hören war.
+    func playClip(_ buf: AVAudioPCMBuffer) {
+        guard loop != nil, scheduled == 0 else { return }
+        enqueue(Part(plain: "", emotion: nil, marks: [], isClip: true), buf, token: token)
+    }
+
+    /// Kurzer Laut außerhalb einer Ausgabe (z. B. „mhm“, während der Nutzer erzählt) – leise, ohne den Schwarm umzustellen.
+    func playBackchannel(_ buf: AVAudioPCMBuffer, volume: Float = 0.55) {
+        guard loop == nil, !isSpeaking else { return }
+        connectIfNeeded()
+        do { try AudioHub.shared.use("speech") } catch { return }
+        player.volume = volume
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { _ in
+            Task { @MainActor in
+                guard self.loop == nil else { return }
+                self.player.volume = 1
+                AudioHub.shared.release("speech")
             }
-        } else {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
         }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        #endif
-        let lang = Self.detectLanguage(text)
-        if Self.useThorsten(for: lang) {
-            await speakThorsten(text)
-            return
+        if !player.isPlaying { player.play() }
+    }
+
+    /// Nutzer setzt an: sofort leiser (wie jemand, der merkt, dass der andere etwas sagen will) – oder wieder normal.
+    func duck(_ on: Bool) {
+        fadeTask?.cancel()
+        player.volume = on ? 0.3 : 1
+    }
+
+    /// Nutzer unterbricht: kurz ausklingen lassen statt mitten in der Silbe abzuschneiden, dann stoppen.
+    func fadeOut() {
+        guard isActive || isSpeaking else { return }
+        let t = token
+        fadeTask?.cancel()
+        fadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let start = self.player.volume
+            for i in 1...6 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, self.token == t else { return }
+                self.player.volume = start * Float(6 - i) / 6
+            }
+            if self.token == t { self.stop() }
         }
-        // Ein Abschnitt pro Emotion – jeder mit eigener Stimmlage.
-        let voice = Self.bestVoice(for: lang)
-        let chunks = Self.emotionChunks(current)
-        utteranceOffsets = [:]
-        var utterances: [AVSpeechUtterance] = []
-        for c in chunks {
-            let spoken = lang.hasPrefix("de") ? Anglicisms.apply(c.text) : c.text   // englische Begriffe englisch aussprechen
-            let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
-            u.voice = voice
-            let v = (c.emotion ?? .neutral).voice
-            // Dezente Stimmlage je Emotion, Tempo vom eingestellten Grundtempo aus – ohne Pause zwischen den Abschnitten.
-            u.pitchMultiplier = Float(pow(2, Double(v.pitchCents) / 1200))
-            u.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate))
-            u.postUtteranceDelay = 0
-            utteranceOffsets[ObjectIdentifier(u)] = c.offset
-            utterances.append(u)
+    }
+
+    /// Was bis jetzt wirklich zu hören war (ganze gespielte Stücke plus der Anteil des laufenden, auf Wortgrenze gekürzt).
+    var spokenPrefix: String {
+        var out = ""
+        let now = Date()
+        for item in timeline {
+            guard let started = item.started else { break }
+            let elapsed = now.timeIntervalSince(started)
+            if elapsed >= item.seconds {
+                out += (out.isEmpty ? "" : " ") + item.plain
+            } else {
+                let fraction = max(0, elapsed / max(0.1, item.seconds))
+                let cut = Int(Double(item.plain.count) * fraction)
+                var piece = String(item.plain.prefix(cut))
+                if let space = piece.lastIndex(of: " ") { piece = String(piece[..<space]) } else { piece = "" }
+                if !piece.isEmpty { out += (out.isEmpty ? "" : " ") + piece }
+                break
+            }
         }
-        lastUtterance = utterances.last.map(ObjectIdentifier.init)
-        SwarmSignal.shared.mode = .speaking
-        await withCheckedContinuation { cont in
-            continuation = cont
-            for u in utterances { synth.speak(u) }
-        }
+        return out
     }
 
     func stop() {
+        token = UUID()
+        fadeTask?.cancel()
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
-        if thorstenActive {
-            thorstenToken = UUID()
-            player.stop()
-        }
-        queuedBuffers = []
+        directContinuation?.resume(); directContinuation = nil
+        player.stop()
+        player.volume = 1
+        queued = []
         pulseTask?.cancel()
-        finish()
+        let hadOutput = loop != nil || scheduled > 0
+        loop?.cancel()
+        loop = nil
+        scheduled = 0
+        played = 0
+        textWaiter?.resume(); textWaiter = nil
+        playbackWaiter?.resume(); playbackWaiter = nil
+        streamDone?.resume(); streamDone = nil
+        if hadOutput { finish() }
     }
 
-    // MARK: Thorsten
+    // MARK: Ablauf
 
-    /// Tempo der Apple-Stimme: Grundtempo aus den Einstellungen, Emotion nur leicht darauf.
-    static func appleRate(_ emotionRate: Float) -> Float {
-        let base = Float(Prefs.speechRate)
-        // Apple-Rate wirkt nicht linear – Abweichungen etwas dämpfen
-        return 1 + (base * (1 + (emotionRate - 1) * 0.6) - 1) * 0.55
+    private func wakeText() {
+        textWaiter?.resume()
+        textWaiter = nil
     }
 
-    /// Tempo für Thorsten: Grundtempo × leichte Emotions-Variation (direkt im Modell – klingt natürlich,
-    /// im Gegensatz zu nachträglichem Zeitstrecken).
-    static func thorstenSpeed(_ e: Emotion?) -> Float {
-        // Stimmung nur als leichte Tempo-Abweichung direkt im Modell – keine Nachbearbeitung, die das Audio verfärbt.
-        1.03 * Float(Prefs.speechRate) * (e ?? .neutral).thorstenStyle.speed
-    }
-
-    /// Lückenlos: Abschnitte werden im Voraus erzeugt und direkt hintereinander in den Player gelegt,
-    /// statt jeden erst nach dem Ende des vorigen zu starten.
-    private func speakThorsten(_ text: String) async {
-        let token = UUID()
-        thorstenToken = token
-        thorstenActive = true
-        SwarmSignal.shared.mode = .speaking
-        let parts = Self.speechChunks(current)
-        func render(_ i: Int) -> Task<AVAudioPCMBuffer?, Never> {
-            let p = parts[i]
-            let spoken = Anglicisms.apply(p.text)   // englische Begriffe englisch aussprechen
-            let style = (p.emotion ?? .neutral).thorstenStyle.style
-            return Task { await ThorstenVoice.shared.synthesize(spoken, speed: Self.thorstenSpeed(p.emotion), style: style) }
-        }
-        var pending: Task<AVAudioPCMBuffer?, Never>? = parts.isEmpty ? nil : render(0)
-        var index = 0
-        var scheduled = 0
-        var played = 0
-        var spokeAnything = false
-        var waiter: CheckedContinuation<Void, Never>?
-        var finishedSynth = false
-
-        while let task = pending, thorstenToken == token {
-            let t0 = Date()
-            let buf = await task.value
-            guard thorstenToken == token else { break }
-            let next = index + 1
-            pending = next < parts.count ? render(next) : nil   // nächsten schon berechnen, während dieser läuft
-            #if DEBUG
-            SpotifyService.log("Thorsten Teil \(index + 1)/\(parts.count): \(buf.map { String(format: "%.1f s", Double($0.frameLength) / $0.format.sampleRate) } ?? "nichts"), gewartet \(String(format: "%.2f", Date().timeIntervalSince(t0))) s, Puffer in Warteschlange: \(scheduled - played)")
+    private func run(_ t: UUID) async {
+        // Wurde gerade eine andere App geöffnet: kurz warten, bis der Wechsel durch ist
+        await BackgroundSpeech.waitAfterSwitch()
+        guard token == t else { return }
+        var ducked = false
+        defer {
+            #if os(macOS)
+            if ducked { MusicDucker.shared.release() }
             #endif
+        }
+        var pending: Task<AVAudioPCMBuffer?, Never>?
+        var pendingPart: Part?
+
+        while token == t {
+            if pending == nil {
+                guard let part = nextPart() else {
+                    if streamFinished && rawCursorAtEnd { break }
+                    await withCheckedContinuation { c in textWaiter = c }
+                    continue
+                }
+                if !ducked {
+                    ducked = true
+                    prepareAudio()
+                }
+                pendingPart = part
+                pending = render(part)
+            }
+            guard let task = pending, let part = pendingPart else { break }
+            let buf = await task.value
+            guard token == t else { return }
+            pending = nil; pendingPart = nil
+            // Nächstes Stück schon berechnen, während dieses läuft
+            if let next = nextPart() { pendingPart = next; pending = render(next) }
             if let buf {
-                let part = parts[index]
-                // Player gerade leer → Abschnitt beginnt sofort, sonst wartet er hinter dem laufenden
-                if scheduled == played { begin(part, buf) } else { queuedBuffers.append((part, buf)) }
-                scheduled += 1
-                spokeAnything = true
-                schedule(buf) { [weak self] in
-                    guard let self, self.thorstenToken == token else { return }
-                    played += 1
-                    // Der nächste Abschnitt klingt jetzt → Stimmlage/Schwarm umstellen
-                    if !self.queuedBuffers.isEmpty {
-                        let q = self.queuedBuffers.removeFirst()
-                        self.begin(q.part, q.buf)
-                    }
-                    if played == scheduled, finishedSynth { waiter?.resume(); waiter = nil }
+                enqueue(part, buf, token: t)
+            } else if !part.isClip {
+                // Rendern ging nicht → Apple-Stimme direkt (ohne Lückenlosigkeit, aber hörbar)
+                await waitForPlayback(t)
+                guard token == t else { return }
+                await speakDirect(part)
+            }
+        }
+        guard token == t else { return }
+        await waitForPlayback(t)
+        guard token == t else { return }
+        loop = nil
+        finish()
+        streamDone?.resume(); streamDone = nil
+    }
+
+    private var rawCursorAtEnd: Bool { (rawCursor ?? raw.startIndex) >= raw.endIndex || muted }
+
+    private func waitForPlayback(_ t: UUID) async {
+        guard token == t, played < scheduled else { return }
+        await withCheckedContinuation { c in playbackWaiter = c }
+    }
+
+    /// Audio vorbereiten, sobald es wirklich etwas zu sagen gibt.
+    private func prepareAudio() {
+        #if os(macOS)
+        // Musik leiser, solange OSKAR spricht (iOS macht das über duckOthers selbst)
+        MusicDucker.shared.duck()
+        #endif
+        #if os(iOS)
+        // duckOthers: Musik wird beim Sprechen nur leiser, nicht pausiert. Kein .spokenAudio – das
+        // lässt manche Apps pausieren statt leiser werden.
+        let s = AVAudioSession.sharedInstance()
+        if conversationAudio {
+            if s.category != .playAndRecord || s.mode != .voiceChat {
+                try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+            }
+        } else if s.category != .playAndRecord {
+            try? s.setCategory(.playback, mode: .default, options: [.duckOthers])
+        }
+        try? s.setActive(true)
+        #endif
+    }
+
+    // MARK: Text in Stücke teilen
+
+    /// Text bis vor eine noch offene Markierung („… [freu“) – der Rest kommt mit dem nächsten Stück.
+    private var stableRaw: Substring {
+        if streamFinished { return raw[...] }
+        if let open = raw.lastIndex(of: "["), !raw[open...].contains("]") { return raw[..<open] }
+        return raw[...]
+    }
+
+    /// Nächstes sprechbares Stück: alle fertigen Sätze, die gerade da sind (das erste kurz, damit OSKAR sofort anfängt).
+    private func nextPart() -> Part? {
+        guard !muted else { return nil }
+        let stable = stableRaw
+        let start = rawCursor ?? raw.startIndex
+        guard start < stable.endIndex else { return nil }
+        // „[still]“ am Anfang: Antwort nicht vorlesen
+        if rawCursor == nil {
+            let head = stable.trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.hasPrefix(Emotion.silentMarker) { muted = true; return nil }
+            if !streamFinished, Emotion.silentMarker.hasPrefix(head) { return nil }
+        }
+        let available = stable[start...]
+        let first = partsHanded == 0
+        guard let end = Self.cut(available, first: first, finished: streamFinished) else { return nil }
+        rawCursor = end
+        let piece = String(available[..<end])
+        if piece.contains(Emotion.silentMarker) { muted = true }
+        let parsed = EmotionText(MarkdownText.speakable(piece.replacingOccurrences(of: Emotion.silentMarker, with: "")))
+        let plain = parsed.plain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lead = parsed.plain.prefix { $0.isWhitespace }.utf16.count
+        let emotion = parsed.emotion(at: lead) ?? carryEmotion
+        carryEmotion = parsed.last ?? carryEmotion
+        guard !plain.isEmpty else { return nextPart() }
+        if language == nil { language = Self.detectLanguage(plain) }
+        partsHanded += 1
+        handedPlain += (handedPlain.isEmpty ? "" : " ") + plain
+        lastPlain = handedPlain
+        let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
+        return Part(plain: plain, emotion: emotion, marks: marks)
+    }
+
+    /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
+    static func cut(_ text: Substring, first: Bool, finished: Bool) -> String.Index? {
+        let limit = first ? 160 : 320
+        var lastEnd: String.Index?
+        var clause: String.Index?
+        var count = 0
+        var i = text.startIndex
+        while i < text.endIndex {
+            let c = text[i]
+            let next = text.index(after: i)
+            count += 1
+            let atBreak = next == text.endIndex ? finished : text[next].isWhitespace
+            if c == "\n" {
+                lastEnd = next
+            } else if ".!?…".contains(c), atBreak {
+                // Mindestlänge: „Okay.“ allein klingt abgehackt – an den nächsten Satz hängen, wenn der schon da ist
+                if count >= 12 || next == text.endIndex { lastEnd = next }
+            } else if ",;:–—".contains(c), atBreak, count >= 40 {
+                clause = next
+            }
+            if let e = lastEnd, count >= limit { return e }
+            if first, let e = lastEnd { return e }
+            i = next
+        }
+        if finished { return text.endIndex }
+        if let e = lastEnd { return e }
+        // Erstes Stück: langer Satz ohne Ende → am Komma beginnen, damit OSKAR nicht stumm wartet
+        if first, let c = clause { return c }
+        return nil
+    }
+
+    // MARK: Rendern
+
+    private func render(_ part: Part) -> Task<AVAudioPCMBuffer?, Never> {
+        let lang = language ?? "de-DE"
+        return Task { @MainActor in
+            let buf = await self.synthesize(part.plain, emotion: part.emotion, language: lang)
+            return buf.map { Self.polish($0, endingWith: part.plain) }
+        }
+    }
+
+    /// Ein Stück Text als Audio in OSKARs aktueller Stimme (auch für vorab berechnete Füllwörter).
+    func synthesize(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
+        if Self.useThorsten(for: lang) {
+            let style = (emotion ?? .neutral).thorstenStyle.style
+            let buf = await ThorstenVoice.shared.synthesize(Anglicisms.apply(text), speed: Self.thorstenSpeed(emotion), style: style)
+            return buf.flatMap { Self.convert($0) }
+        }
+        return await renderApple(text, emotion: emotion, language: lang)
+    }
+
+    private func renderApple(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
+        let spoken = lang.hasPrefix("de") ? Anglicisms.apply(text) : text   // englische Begriffe englisch aussprechen
+        let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
+        u.voice = Self.bestVoice(for: lang)
+        let v = (emotion ?? .neutral).voice
+        u.pitchMultiplier = Float(pow(2, Double(v.pitchCents) / 1200))
+        u.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate))
+        let collector = BufferCollector()
+        let ok: Bool = await withCheckedContinuation { cont in
+            let once = OnceFlag()
+            writer.write(u) { buffer in
+                guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                if pcm.frameLength == 0 {
+                    if once.claim() { cont.resume(returning: true) }
+                } else {
+                    collector.add(pcm)
                 }
             }
-            index = next
+            // Manche Stimmen melden kein Ende – nach der erwarteten Dauer + Puffer aufhören zu warten
+            let timeout = 3 + Double(text.count) * 0.12
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { if once.claim() { cont.resume(returning: !collector.isEmpty) } }
         }
-        finishedSynth = true
-        // Auf das Ende der Wiedergabe warten
-        if thorstenToken == token, played < scheduled {
-            await withCheckedContinuation { c in waiter = c }
-        }
-        guard thorstenToken == token else { return } // gestoppt – stop() hat aufgeräumt
-        if !spokeAnything {
-            // Modell fehlt oder lieferte nichts → Apple-Stimme als Rückfall
-            thorstenActive = false
-            let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(Anglicisms.apply(text)))
-            u.voice = Self.appleVoice(for: "de-DE")
-            u.rate = AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(1)
-            await withCheckedContinuation { cont in
-                continuation = cont
-                synth.speak(u)
-            }
-            return
-        }
-        finish()
+        guard ok else { return nil }
+        return collector.joined(to: Self.playFormat)
     }
 
-    /// Puffer, die nach dem gerade laufenden noch im Player liegen (für Stimmlage/Schwarm beim Übergang).
-    private var queuedBuffers: [(part: (offset: Int, emotion: Emotion?, text: String), buf: AVAudioPCMBuffer)] = []
-    private var pulseTask: Task<Void, Never>?
+    /// Rückfall: Apple-Stimme direkt sprechen (wenn das Rendern in Puffer nicht geht).
+    private func speakDirect(_ part: Part) async {
+        let lang = language ?? "de-DE"
+        let spoken = lang.hasPrefix("de") ? Anglicisms.apply(part.plain) : part.plain
+        let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
+        u.voice = Self.bestVoice(for: lang)
+        u.rate = AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(1)
+        SwarmSignal.shared.mode = .speaking
+        announceSound()
+        timeline.append((part.plain, Double(part.plain.count) / 14, Date()))
+        await withCheckedContinuation { c in
+            directContinuation = c
+            synth.speak(u)
+        }
+    }
 
-    /// Ein Abschnitt fängt an zu klingen: Emotion an den Schwarm, Stimmlage einstellen, im Takt pulsieren.
-    private func begin(_ part: (offset: Int, emotion: Emotion?, text: String), _ buf: AVAudioPCMBuffer) {
-        reached(part.offset)
-        applyVoice(part.emotion)
-        // Stimmungswechsel mitten im Abschnitt: Schwarm zeitlich passend nachziehen (Position im Text ≈ Position im Audio).
-        let length = max(1, (part.text as NSString).length)
+    // MARK: Wiedergabe
+
+    private func connectIfNeeded() {
+        guard !connected else { return }
+        engine.connect(player, to: engine.mainMixerNode, format: Self.playFormat)
+        connected = true
+    }
+
+    private func enqueue(_ part: Part, _ buf: AVAudioPCMBuffer, token t: UUID) {
+        connectIfNeeded()
+        do { try AudioHub.shared.use("speech") } catch {
+            SpotifyService.log("Audio: \(error.localizedDescription)")
+            return
+        }
+        let index = timeline.count
+        if !part.isClip { timeline.append((part.plain, Double(buf.frameLength) / buf.format.sampleRate, nil)) }
+        if scheduled == played { begin(part, buf, timelineIndex: part.isClip ? nil : index) }
+        else { queued.append((part, buf)); queuedIndex.append(part.isClip ? nil : index) }
+        scheduled += 1
+        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.token == t else { return }
+                self.played += 1
+                if !self.queued.isEmpty {
+                    let q = self.queued.removeFirst()
+                    let idx = self.queuedIndex.removeFirst()
+                    self.begin(q.part, q.buf, timelineIndex: idx)
+                }
+                if self.played >= self.scheduled { self.playbackWaiter?.resume(); self.playbackWaiter = nil }
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+    private var queuedIndex: [Int?] = []
+
+    private func announceSound() {
+        guard !soundAnnounced else { return }
+        soundAnnounced = true
+        TurnTiming.soundStarted(scheduled <= 1 && timeline.isEmpty ? "Füllwort" : "Antwort")
+    }
+
+    /// Ein Stück fängt an zu klingen: Gefühl an den Schwarm, im Takt pulsieren, Zeit für „wirklich gesagt“ merken.
+    private func begin(_ part: Part, _ buf: AVAudioPCMBuffer, timelineIndex: Int?) {
+        #if DEBUG
+        print(String(format: "[OSKAR.Stimme] %.2f s Audio: %@", Double(buf.frameLength) / buf.format.sampleRate, part.isClip ? "(Füllwort)" : part.plain))
+        #endif
+        SwarmSignal.shared.mode = .speaking
+        announceSound()
+        if let i = timelineIndex, i < timeline.count { timeline[i].started = Date() }
+        if let e = part.emotion, e != SwarmSignal.shared.currentEmotion { SwarmSignal.shared.feel(e, hold: 600) }
+        // Stimmungswechsel mitten im Stück: Schwarm zeitlich passend nachziehen (Position im Text ≈ Position im Audio).
+        let length = max(1, (part.plain as NSString).length)
         let seconds = Double(buf.frameLength) / buf.format.sampleRate
-        for m in current.marks where m.offset > part.offset && m.offset < part.offset + length {
-            let delay = seconds * Double(m.offset - part.offset) / Double(length)
+        let t = token
+        for m in part.marks {
+            let delay = seconds * Double(m.offset) / Double(length)
             let emotion = m.emotion
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(delay))
-                guard let self, self.thorstenActive else { return }
+                guard let self, self.token == t else { return }
                 SwarmSignal.shared.feel(emotion, hold: 600)
             }
         }
@@ -236,68 +540,38 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func schedule(_ buf: AVAudioPCMBuffer, done: @escaping @MainActor () -> Void) {
-        if engineFormat != buf.format {
-            engine.stop()
-            engine.disconnectNodeOutput(player)
-            engine.disconnectNodeOutput(pitch)
-            engine.connect(player, to: pitch, format: buf.format)
-            engine.connect(pitch, to: engine.mainMixerNode, format: buf.format)
-            engineFormat = buf.format
-        }
-        if !engine.isRunning {
-            do { try engine.start() } catch { SpotifyService.log("Thorsten-Audio: \(error.localizedDescription)"); done(); return }
-        }
-        player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { _ in
-            Task { @MainActor in done() }
-        }
-        if !player.isPlaying { player.play() }
+    private func finish() {
+        let spoke = soundAnnounced || scheduled > 0
+        handedPlain = ""
+        AudioHub.shared.release("speech")
+        #if os(iOS)
+        // Audio freigeben, damit andere Apps (Spotify) wieder in voller Lautstärke spielen dürfen.
+        if spoke, !conversationAudio { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        #endif
+        if SwarmSignal.shared.mode == .speaking { SwarmSignal.shared.mode = .idle }
+        // Gefühl nach dem Sprechen noch kurz nachklingen lassen
+        if spoke { SwarmSignal.shared.linger(7) }
     }
 
-    /// Thorsten klingt unbearbeitet am natürlichsten – Tonhöhen-Verschiebung erzeugt hörbare Artefakte.
-    /// Die Stimmung steckt im Tempo, mit dem der Abschnitt erzeugt wurde.
-    private func applyVoice(_ e: Emotion?) {
-        pitch.pitch = 0
-        pitch.rate = 1
-        pitch.bypass = true
+    // MARK: Tempo
+
+    /// Angleichung ans Sprechtempo des Nutzers – nur im Gesprächsmodus.
+    static var tempo: Double { shared.conversationAudio ? TurnTiming.tempoFactor : 1 }
+
+    /// Tempo der Apple-Stimme: Grundtempo aus den Einstellungen, Emotion nur leicht darauf.
+    static func appleRate(_ emotionRate: Float) -> Float {
+        let base = Float(Prefs.speechRate) * Float(tempo)
+        // Apple-Rate wirkt nicht linear – Abweichungen etwas dämpfen
+        return 1 + (base * (1 + (emotionRate - 1) * 0.6) - 1) * 0.55
     }
 
-    /// Sprechabschnitte: der erste kurz (OSKAR fängt sofort an), danach längere zusammenhängende Stücke
-    /// gleicher Emotion – weniger Übergänge, natürlichere Satzmelodie.
-    static func speechChunks(_ t: EmotionText) -> [(offset: Int, emotion: Emotion?, text: String)] {
-        var out: [(offset: Int, emotion: Emotion?, text: String)] = []
-        // Erst an Stimmungswechseln trennen, dann in Sätze – so behält auch „Super!“ seine eigene Stimmung.
-        let pieces = emotionChunks(t).flatMap { c in sentences(c.text).map { (offset: c.offset + $0.offset, emotion: c.emotion, text: $0.text) } }
-        for s in pieces {
-            let e = s.emotion
-            let limit = out.count <= 1 ? 140 : 320
-            // Ohne Sprechstile entscheidet die Stimmung nicht über Abschnittsgrenzen – weniger Brüche in der Satzmelodie.
-            let sameVoice = !ThorstenVoice.hasStyles || out.last?.emotion == e
-            if out.count >= 1, let last = out.last, sameVoice, last.text.count + s.text.count < limit,
-               out.count > 1 || last.text.count < 40 {
-                out[out.count - 1].text += " " + s.text
-            } else {
-                out.append((s.offset, e, s.text))
-            }
-        }
-        return out
+    /// Tempo für Thorsten: Grundtempo × leichte Emotions-Variation (direkt im Modell – klingt natürlich,
+    /// im Gegensatz zu nachträglichem Zeitstrecken) × leichte Angleichung ans Tempo des Nutzers.
+    static func thorstenSpeed(_ e: Emotion?) -> Float {
+        1.03 * Float(Prefs.speechRate) * Float(tempo) * (e ?? .neutral).thorstenStyle.speed
     }
 
-    /// Text in Abschnitte gleicher Emotion zerlegen (Positionen in UTF-16, wie die Markierungen).
-    static func emotionChunks(_ t: EmotionText) -> [(offset: Int, emotion: Emotion?, text: String)] {
-        let ns = t.plain as NSString
-        var bounds = [0] + t.marks.map(\.offset).filter { $0 > 0 && $0 < ns.length } + [ns.length]
-        bounds = Array(Set(bounds)).sorted()
-        var out: [(offset: Int, emotion: Emotion?, text: String)] = []
-        for i in 0..<(bounds.count - 1) {
-            let piece = ns.substring(with: NSRange(location: bounds[i], length: bounds[i + 1] - bounds[i]))
-            guard !piece.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            out.append((bounds[i], t.emotion(at: bounds[i]), piece))
-        }
-        return out.isEmpty ? [(0, t.emotion(at: 0), t.plain)] : out
-    }
-
-    /// Sätze mit ihrer Position im Text (für die Emotions-Markierungen).
+    /// Text in Sätze teilen (für Haru, das Sätze einzeln nachspricht).
     static func sentences(_ text: String) -> [(offset: Int, text: String)] {
         let tok = NLTokenizer(unit: .sentence)
         tok.string = text
@@ -319,30 +593,74 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         return merged.isEmpty ? [(0, text)] : merged
     }
 
-    private func finish() {
-        lastUtterance = nil
-        let wasSpeaking = continuation != nil || thorstenActive
-        continuation?.resume()
-        continuation = nil
-        if thorstenActive {
-            thorstenActive = false
-            player.stop()
-            engine.stop()
+    #if DEBUG
+    /// Selbsttest (OSKAR_SPEECH_TEST=1): streamt einen Text wie ein Modell und protokolliert Stücke und Lücken.
+    static func selfTest() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            let text = "Okay. [freude] Morgen wird es in Berlin sonnig, bei etwa zwölf Grad, am Nachmittag ziehen ein paar Wolken auf und es bleibt trocken. [neutral] Nimm trotzdem eine Jacke mit! Brauchst du sonst noch etwas?"
+            let t0 = Date()
+            shared.beginStream()
+            for chunk in stride(from: 0, to: text.count, by: 6).map({ String(Array(text)[$0..<min($0 + 6, text.count)]) }) {
+                shared.appendStream(chunk)
+                try? await Task.sleep(for: .milliseconds(40))   // ~150 Zeichen/s wie ein schnelles Modell
+            }
+            await shared.finishStream()
+            print(String(format: "[OSKAR.Selbsttest] Stream fertig nach %.2f s", Date().timeIntervalSince(t0)))
+            await shared.speak("Und das hier ist der normale Weg, alles auf einmal. Klingt das flüssig?")
+            print("[OSKAR.Selbsttest] speak fertig, gesagt: \(shared.lastPlain)")
         }
-        #if os(iOS)
-        // Audio freigeben, damit andere Apps (Spotify) wieder in voller Lautstärke spielen dürfen.
-        if wasSpeaking { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
-        #endif
-        if SwarmSignal.shared.mode == .speaking { SwarmSignal.shared.mode = .idle }
-        // Gefühl nach dem Sprechen noch kurz nachklingen lassen
-        if wasSpeaking { SwarmSignal.shared.linger(7) }
+    }
+    #endif
+
+    // MARK: Audio aufbereiten
+
+    /// Ins einheitliche Wiedergabeformat umrechnen.
+    static func convert(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? { convertNonisolated(buf, to: playFormat) }
+
+    /// Stille an den Rändern abschneiden und eine zur Satzgrenze passende Pause anhängen –
+    /// gleichmäßige Übergänge statt zufälliger Lücken zwischen den Stücken.
+    static func polish(_ buf: AVAudioPCMBuffer, endingWith text: String) -> AVAudioPCMBuffer {
+        guard let data = buf.floatChannelData?[0], buf.frameLength > 0 else { return buf }
+        let n = Int(buf.frameLength)
+        let rate = buf.format.sampleRate
+        var peak: Float = 0
+        for i in 0..<n { peak = max(peak, abs(data[i])) }
+        guard peak > 0.001 else { return buf }
+        let threshold = peak * 0.02   // ~ -34 dB unter der Spitze
+        var first = 0
+        while first < n, abs(data[first]) < threshold { first += 1 }
+        var last = n - 1
+        while last > first, abs(data[last]) < threshold { last -= 1 }
+        // Etwas Luft lassen, damit Anlaute und ausklingende Silben nicht abgehackt klingen
+        first = max(0, first - Int(rate * 0.015))
+        last = min(n - 1, last + Int(rate * 0.06))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pause: Double
+        switch trimmed.last {
+        case "?": pause = 0.30
+        case ".", "!", "…": pause = 0.26
+        case ",", ";": pause = 0.14
+        case ":", "–", "—": pause = 0.20
+        default: pause = 0.12
+        }
+        let padding = Int(rate * pause)
+        let length = last - first + 1
+        guard let out = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: AVAudioFrameCount(length + padding)),
+              let dst = out.floatChannelData?[0] else { return buf }
+        dst.update(from: data + first, count: length)
+        // Kurze Blenden gegen Knackser an den Schnittkanten
+        let fade = min(length / 4, Int(rate * 0.004))
+        for i in 0..<fade {
+            let g = Float(i) / Float(max(1, fade))
+            dst[i] *= g
+            dst[length - 1 - i] *= g
+        }
+        (dst + length).update(repeating: 0, count: padding)
+        out.frameLength = AVAudioFrameCount(length + padding)
+        return out
     }
 
-    private func reached(_ offset: Int) {
-        if let e = current.emotion(at: offset), e != SwarmSignal.shared.currentEmotion {
-            SwarmSignal.shared.feel(e, hold: 600)
-        }
-    }
 
     static func detectLanguage(_ text: String) -> String {
         let r = NLLanguageRecognizer()
@@ -411,25 +729,68 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         !voices(for: language).contains { $0.quality != .default }
     }
 
-    // MARK: Delegate – Wort-Impulse lassen den Schwarm "sprechen"
+
+    // MARK: Delegate (nur Rückfall-Wiedergabe)
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance) {
         let amount = Float.random(in: 0.45...0.9) * min(1, Float(range.length) / 6 + 0.4)
-        let offset = range.location
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor in
-            SwarmSignal.shared.pulse(amount)
-            self.reached((self.utteranceOffsets[id] ?? 0) + offset)
-        }
+        Task { @MainActor in SwarmSignal.shared.pulse(amount) }
     }
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor in
-            // Bei mehreren Abschnitten erst nach dem letzten fertig melden.
-            if self.lastUtterance == nil || self.lastUtterance == id { self.finish() }
-        }
+        Task { @MainActor in self.directContinuation?.resume(); self.directContinuation = nil }
     }
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finish() }
+        Task { @MainActor in self.directContinuation?.resume(); self.directContinuation = nil }
+    }
+}
+
+/// Sammelt die Puffer, die AVSpeechSynthesizer.write liefert (beliebiger Thread).
+final class BufferCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parts: [AVAudioPCMBuffer] = []
+    var isEmpty: Bool { lock.lock(); defer { lock.unlock() }; return parts.isEmpty }
+    func add(_ b: AVAudioPCMBuffer) { lock.lock(); parts.append(b); lock.unlock() }
+
+    /// Alles in einen Puffer im Zielformat.
+    func joined(to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        lock.lock(); let all = parts; lock.unlock()
+        let converted = all.compactMap { SpeechOutput.convertNonisolated($0, to: format) }
+        let total = converted.reduce(0) { $0 + Int($1.frameLength) }
+        guard total > 0, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)),
+              let dst = out.floatChannelData?[0] else { return nil }
+        var at = 0
+        for b in converted {
+            guard let src = b.floatChannelData?[0] else { continue }
+            (dst + at).update(from: src, count: Int(b.frameLength))
+            at += Int(b.frameLength)
+        }
+        out.frameLength = AVAudioFrameCount(at)
+        return out
+    }
+}
+
+/// Einmal-Schalter (threadsicher).
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+
+extension SpeechOutput {
+    /// Wie `convert`, ohne Hauptthread (für Hintergrund-Sammler).
+    nonisolated static func convertNonisolated(_ buf: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        if buf.format == format { return buf }
+        guard let conv = AVAudioConverter(from: buf.format, to: format) else { return nil }
+        let capacity = AVAudioFrameCount(Double(buf.frameLength) * format.sampleRate / buf.format.sampleRate) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var fed = false
+        var error: NSError?
+        conv.convert(to: out, error: &error) { _, status in
+            if fed { status.pointee = .endOfStream; return nil }
+            fed = true
+            status.pointee = .haveData
+            return buf
+        }
+        return error == nil ? out : nil
     }
 }

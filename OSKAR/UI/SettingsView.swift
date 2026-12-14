@@ -200,6 +200,7 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     #endif
                     NavigationLink("Aussprache von Namen und Wörtern") { PronunciationView() }
+                    NavigationLink("Gesprächsfluss (Tempo, Unterbrechen, „mhm“)") { ConversationFlowView() }
                     if SpeechOutput.onlyBasicVoices(for: language) && !SpeechOutput.useThorsten(for: language) {
                         Label("Nur einfache Stimmen installiert – lade eine bessere (kostenlos), siehe unten.",
                               systemImage: "exclamationmark.triangle")

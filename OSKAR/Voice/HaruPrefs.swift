@@ -42,6 +42,12 @@ extension Prefs {
         get { hd.object(forKey: "haru.idle") != nil ? min(120, max(1, hd.integer(forKey: "haru.idle"))) : 10 }
         set { hd.set(min(120, max(1, newValue)), forKey: "haru.idle") }
     }
+    /// Haru als Mund, OSKAR als Kopf: Aufträge im Gespräch erledigt OSKAR im Hintergrund, Haru sagt das Ergebnis
+    /// in eigener Stimme – das Gespräch läuft weiter. Braucht den OSKAR-Patch (Tools/haru/setup.sh), sonst übernimmt OSKAR wie bisher.
+    static var haruHybrid: Bool {
+        get { hd.object(forKey: "haru.hybrid") as? Bool ?? true }
+        set { hd.set(newValue, forKey: "haru.hybrid") }
+    }
     /// Haru eröffnet das Gespräch selbst (wie ein Gegenüber, das „Na, was gibt's?“ sagt).
     static var haruSpeakFirst: Bool {
         get { hd.object(forKey: "haru.speakFirst") as? Bool ?? true }

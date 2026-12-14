@@ -78,20 +78,37 @@ final class LocalAgent {
     func prewarm() { if session == nil { session = makeSession() } }
     func reset() { session = nil }
 
-    func ask(_ text: String) async throws -> String {
-        let prompt = "[Jetzt: \(Self.now()); \(DayContext.line())]\n\(text)"
+    /// `voice`: Antwort wird vorgelesen (kurz, fürs Ohr). `onSpeech`: Text Stück für Stück, sobald er entsteht.
+    func ask(_ text: String, voice: Bool = false, onSpeech: ((String) -> Void)? = nil) async throws -> String {
+        let style = voice ? " Gesprochene Runde: kurz und fürs Ohr, meist ein bis drei Sätze, das Wichtigste zuerst." : ""
+        let prompt = "[Jetzt: \(Self.now()); \(DayContext.line()).\(style)]\n\(text)"
         // Persönlichkeit oder Kontext geändert → Sitzung mit neuen Anweisungen aufsetzen
         if sessionPersona != Prefs.personaVersion { session = nil }
         let s = session ?? makeSession()
         session = s
         do {
-            return try await s.respond(to: prompt).content
+            return try await run(s, prompt, onSpeech)
         } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
             // Kontext voll → frische Sitzung, Anfrage einmal wiederholen.
             let fresh = makeSession()
             session = fresh
-            return try await fresh.respond(to: prompt).content
+            return try await run(fresh, prompt, onSpeech)
         }
+    }
+
+    private func run(_ s: LanguageModelSession, _ prompt: String, _ onSpeech: ((String) -> Void)?) async throws -> String {
+        guard let onSpeech else { return try await s.respond(to: prompt).content }
+        // Gestreamt: jeder Zwischenstand enthält den ganzen bisherigen Text – nur das Neue weiterreichen
+        var sent = ""
+        for try await snapshot in s.streamResponse(to: prompt) {
+            let content = snapshot.content
+            if content.hasPrefix(sent) {
+                let delta = String(content.dropFirst(sent.count))
+                if !delta.isEmpty { onSpeech(delta) }
+            }
+            sent = content
+        }
+        return sent
     }
 
     static func now() -> String {

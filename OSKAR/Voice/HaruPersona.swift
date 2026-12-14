@@ -105,6 +105,11 @@ enum HaruPersona {
             facts += (facts.isEmpty ? "" : " ") + (line.hasSuffix(".") ? line : line + ".")
         }
         if !facts.isEmpty { situation += (de ? " Oskar weiß über \(other): " : " Oskar knows about \(other): ") + facts }
+        if Prefs.haruHybrid {
+            situation += de
+                ? " Will \(other) etwas wissen oder erledigt haben, das man nachschauen oder tun muss (Wetter, Termine, Nachrichten, Musik, Timer, Erinnerungen), sagt Oskar nur kurz, dass er sich darum kümmert – ohne ein Ergebnis zu erfinden. Das Ergebnis sagt Oskar gleich danach."
+                : " If \(other) wants to know or get something done that needs looking up or doing (weather, appointments, messages, music, timers, reminders), Oskar just briefly says he's on it – without making up a result. Oskar tells the result right after."
+        }
         card["situation"] = situation
         return card
     }

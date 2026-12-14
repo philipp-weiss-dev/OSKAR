@@ -96,7 +96,30 @@ final class Assistant {
         #endif
     }
 
-    func ask(_ text: String) async throws -> String {
+    /// Hinweis für die nächste Anfrage (z. B. „deine letzte Antwort wurde unterbrochen“) – für Backends, deren Verlauf
+    /// sich nicht nachträglich ändern lässt.
+    private var pendingNote: String?
+
+    /// Der Nutzer hat OSKAR unterbrochen: Im Verlauf soll nur stehen, was wirklich gesagt wurde.
+    /// War die Antwort schon fertig, wird sie im Claude-Verlauf gekürzt; sonst (abgebrochen, lokales Modell) bekommt die
+    /// nächste Anfrage einen Hinweis.
+    func noteInterrupted(question: String, spoken: String) {
+        let said = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)
+        let resume = " War sein Einwurf nur eine Zwischenfrage, beantworte sie kurz und biete an, dort weiterzumachen."
+        if lastBackend == .claude, claude.noteInterrupted(spoken: said, answering: String(q)) {
+            pendingNote = "[Hinweis: Du wurdest eben unterbrochen.\(resume)]"
+            return
+        }
+        pendingNote = said.isEmpty
+            ? "[Hinweis: Auf „\(q)“ wolltest du gerade antworten, aber der Nutzer hat dich unterbrochen, bevor etwas zu hören war.]"
+            : "[Hinweis: Auf „\(q)“ hast du geantwortet: „\(said.suffix(220))“ – dann hat der Nutzer dich unterbrochen, den Rest hat er nicht gehört.\(resume)]"
+    }
+
+    /// `voice`: Antwort wird vorgelesen. `onSpeech`: gestreamter Text zum Vorlesen, während er entsteht.
+    func ask(_ text: String, voice: Bool = false, onSpeech: ((String) -> Void)? = nil) async throws -> String {
+        let text = pendingNote.map { "\($0)\n\(text)" } ?? text
+        pendingNote = nil
         var lastError: Error?
         var backends = try Self.plan()
         // Lokal gewählt, aber eine App muss bedient werden → stärkeres Modell mit App-Werkzeugen vorziehen (falls eingerichtet)
@@ -112,12 +135,24 @@ final class Assistant {
                 let answer: String
                 switch backend {
                 case .claude:
-                    answer = try await claude.ask(text)
+                    claude.voiceTurn = voice
+                    claude.onSpeech = onSpeech
+                    // Plaudern und kurze Fragen im Gespräch → schnelles Modell; Mac-Steuerung und Längeres → großes
+                    claude.fast = voice && Prefs.fastVoice && !Self.needsAppControl(text) && text.count < 300
+                    defer { claude.onSpeech = nil; claude.voiceTurn = false; claude.fast = false }
+                    do {
+                        answer = try await claude.ask(text)
+                    } catch let e as ClaudeClient.ClientError where claude.fast {
+                        // Schnelles Modell nicht verfügbar → einmal mit dem großen
+                        onStatus?("Schnelles Modell nicht erreichbar (\(e.localizedDescription)) – nutze \(Prefs.model) …")
+                        claude.fast = false
+                        answer = try await claude.ask(text)
+                    }
                 case .kit:
                     answer = try await kit.ask(text)
                 case .local:
                     guard #available(iOS 26.0, macOS 26.0, *) else { continue }
-                    answer = try await localAgent().ask(text)
+                    answer = try await localAgent().ask(text, voice: voice, onSpeech: onSpeech)
                 }
                 lastBackend = backend
                 return answer

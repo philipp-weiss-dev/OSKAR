@@ -12,6 +12,8 @@ struct HaruError: LocalizedError {
 /// Nachrichtentypen des Haru-Servers (`python -m haru_mlx.native`, siehe haru_mlx/native.py).
 enum HaruMessage: UInt8 {
     case audio = 0x01, start = 0x02, prepare = 0x03
+    /// OSKAR-Patch (Tools/haru/inject.patch): Text, den Haru als Nächstes in eigener Stimme sagt.
+    case inject = 0x04
     case hello = 0x10, frame = 0x11, text = 0x12, assets = 0x13, error = 0x14, ready = 0x15
 }
 

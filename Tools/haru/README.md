@@ -33,9 +33,11 @@ sonst stockt das Gespräch.
 ## Bedienung
 
 - Gesprächsmodus starten wie gewohnt („Lass uns reden“ oder der Gesprächsknopf).
-- **Haru kann keine Werkzeuge benutzen** (kein Timer, keine Musik, keine Nachrichten). Für Aufträge **„Oskar, …“** sagen,
-  z. B. „Oskar, stell einen Timer auf zehn Minuten“ oder „Frag Oskar, wie das Wetter morgen wird“ – dann endet das
-  Haru-Gespräch und der normale Assistent übernimmt.
+- **Aufträge im Gespräch** (Einstellung „Aufträge im Gespräch erledigen“, Standard an): Sag „Oskar, …“ oder einen klaren
+  Auftrag wie „Stell einen Timer auf zehn Minuten“. Haru sagt kurz, dass er sich kümmert, der normale Assistent erledigt es
+  im Hintergrund, und sobald du eine Pause machst, spricht Haru das Ergebnis mit seiner eigenen Stimme. Das Gespräch läuft
+  dabei weiter. Das braucht den OSKAR-Patch (`inject.patch`, spielt `setup.sh` automatisch ein).
+- Ohne Patch oder mit ausgeschalteter Einstellung endet das Haru-Gespräch bei „Oskar, …“ und der normale Assistent übernimmt.
 - „Danke, das war's“ oder „Tschüss“ beendet das Gespräch, ebenso eine Minute Stille (einstellbar).
 - Mitgeschrieben wird lokal mit Apples Spracherkennung; Harus eigene Worte erscheinen ebenfalls im Chat.
 
@@ -64,6 +66,9 @@ werden nicht mit OSKAR ausgeliefert, sondern von `setup.sh` bzw. beim ersten Sta
   um Modellschritt + Mikrofonblock + 60 ms vor.
 - Persönlichkeit: Charakterkarte (`name` Oskar, `other_name` = dein Name, `persona` aus OSKARs Persönlichkeitsreglern,
   `situation` mit ein paar Notizen aus „Über dich“).
+- Typ `0x04` (INJECT, OSKAR-Patch): JSON `{"text": "…"}`. Der Server legt die Tokens als Text vor, den Haru als Nächstes
+  sagt. Sie ersetzen die nächsten nicht-stillen Text-Tokens, nach etwa 0,8 s Stille wird Haru sanft zum Sprechen angestoßen.
+  Leerer Text verwirft das Vorgelegte. Der Server meldet `"features": ["inject"]` in seinen Assets.
 - Server-Ausgabe landet im OSKAR-Log und unter Einstellungen → Haru → „Ausgabe des Servers“.
 
 ## Fehlersuche
