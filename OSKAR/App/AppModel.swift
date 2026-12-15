@@ -70,6 +70,18 @@ final class AppModel {
         #if os(macOS)
         if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
         if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
+        if ProcessInfo.processInfo.environment["OSKAR_PRON_TEST"] != nil {
+            Task { @MainActor in
+                for t in ["Die EU und die G20 treffen sich in Miami.", "Der Weg ist das Ziel, aber jetzt bin ich weg.",
+                          "Die SPD, CDU und das BSW streiten; die NATO schweigt.", "Am 15.12.2026 um 7:30 Uhr hat es 3,5 Grad.",
+                          "Über 1.000 LKWs standen im Stau, das war 1989 schon so.", "Die AfD und die GmbH zahlen 20 % mehr.",
+                          "Das ist SEHR wichtig, sagt der TÜV.", "Sure, the EU summit starts at 10 and costs 2.5 million."] {
+                    let lang = SpeechOutput.detectLanguage(t)
+                    print("[OSKAR.Pron] \(t)\n           → \(Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(t) : t, language: lang))")
+                }
+                print("[OSKAR.Pron] fertig")
+            }
+        }
         #endif
         if ProcessInfo.processInfo.environment["OSKAR_SMARTTURN_TEST"] != nil {
             SmartTurn.shared.load()

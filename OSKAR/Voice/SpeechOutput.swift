@@ -507,7 +507,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         #if os(macOS)
         // Eigene (geklonte) Stimme – ist der Server noch nicht bereit, spricht solange die normale Stimme
         if let voice = CloneVoice.voice(for: Prefs.voiceID),
-           let buf = await CloneVoiceServer.shared.synthesize(Anglicisms.apply(text), voice: voice, emotion: emotion, language: lang) {
+           let buf = await CloneVoiceServer.shared.synthesize(
+               Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(text) : text, language: lang),
+               voice: voice, emotion: emotion, language: lang) {
             return Self.convert(buf)
         }
         #endif

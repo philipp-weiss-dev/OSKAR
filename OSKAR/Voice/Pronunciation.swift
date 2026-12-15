@@ -1,4 +1,9 @@
 import Foundation
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
@@ -77,7 +82,120 @@ enum Pronunciation {
         t = expandDates(t)
         t = applyRules(t)
         t = applyLexicon(t, ipa: { ipaToGerman($0) })
+        t = spellAcronyms(t)
+        t = fixHomographs(t)
         return t
+    }
+
+    // MARK: Abkürzungen, Zahlen, mehrdeutige Wörter
+
+    /// Deutsche Buchstabennamen, so geschrieben, dass jede Stimme sie als Buchstaben liest.
+    private static let letterNames: [Character: String] = [
+        "A": "Ah", "B": "Beh", "C": "Zeh", "D": "Deh", "E": "Eh", "F": "Eff", "G": "Geh", "H": "Hah", "I": "Ih", "J": "Jott",
+        "K": "Kah", "L": "Ell", "M": "Emm", "N": "Enn", "O": "Oh", "P": "Peh", "Q": "Kuh", "R": "Err", "S": "Ess", "T": "Teh",
+        "U": "Uh", "V": "Fau", "W": "Weh", "X": "Ix", "Y": "Üpsilon", "Z": "Zett", "Ä": "Äh", "Ö": "Öh", "Ü": "Üh",
+    ]
+    /// Kürzel, die man als Wort spricht (NATO, nicht N-A-T-O).
+    private static let acronymWords: Set<String> = [
+        "NATO", "UNO", "UNESCO", "UNICEF", "NASA", "ESA", "DAX", "AIDS", "FIFA", "UEFA", "OPEC", "ASEAN", "PIN", "TÜV",
+        "LAN", "GAU", "COVID", "DIN", "ISO", "RAM", "ROM", "CERN", "BAFÖG", "NEOS", "MINT", "ETF", "EFTA",
+    ]
+    /// Gemischte Kürzel, die buchstabiert werden.
+    private static let mixedAcronyms: Set<String> = ["AfD", "GmbH", "KfW", "SpVgg", "BaWü", "WoW", "IoT", "PhD", "DiY"]
+
+    static func spell(_ letters: String) -> String {
+        letters.uppercased().compactMap { letterNames[$0] }.joined(separator: "-")
+    }
+
+    /// „EU“ → „Eh-Uh“, „G20“ → „Geh 20“, „LKWs“ → „Ell-Kah-Wehs“, „AfD“ → „Ah-Eff-Deh“; NATO & Co. bleiben Wörter,
+    /// großgeschriebene deutsche Wörter („SEHR“) werden normal gelesen.
+    static func spellAcronyms(_ s: String) -> String {
+        guard let rx = try? NSRegularExpression(pattern: #"(?<![\p{L}\d])([A-ZÄÖÜ][A-ZÄÖÜa-z]*?)(s?)(\d{0,4})(?![\p{L}\d])"#) else { return s }
+        let ns = s as NSString
+        var out = "", last = 0
+        for m in rx.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            let whole = ns.substring(with: m.range)
+            let core = ns.substring(with: m.range(at: 1)), plural = ns.substring(with: m.range(at: 2)), digits = ns.substring(with: m.range(at: 3))
+            var spoken: String?
+            let allCaps = core.count >= 2 && core == core.uppercased() && core.count <= 6
+            if mixedAcronyms.contains(core + plural) {
+                spoken = spell(core + plural)
+            } else if allCaps || (core.count == 1 && !digits.isEmpty) {
+                if acronymWords.contains(core) {
+                    spoken = core.prefix(1) + core.dropFirst().lowercased() + plural
+                } else if core.count >= 4, isGermanWord(core.lowercased()) {
+                    spoken = core.prefix(1) + core.dropFirst().lowercased() + plural
+                } else {
+                    spoken = spell(core) + plural
+                }
+                if !digits.isEmpty { spoken! += " " + digits }
+            }
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            out += spoken ?? whole
+            last = m.range.location + m.range.length
+        }
+        return out + ns.substring(from: last)
+    }
+
+    private static func isGermanWord(_ w: String) -> Bool {
+        #if os(macOS)
+        let checker = NSSpellChecker.shared
+        guard let l = checker.availableLanguages.first(where: { $0 == "de" || $0.hasPrefix("de_") }) else { return false }
+        return checker.checkSpelling(of: w, startingAt: 0, language: l, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        #elseif canImport(UIKit)
+        guard let l = UITextChecker.availableLanguages.first(where: { $0.hasPrefix("de") }) else { return false }
+        return UITextChecker().rangeOfMisspelledWord(in: w, range: NSRange(location: 0, length: (w as NSString).length),
+                                                     startingAt: 0, wrap: false, language: l).location == NSNotFound
+        #else
+        return false
+        #endif
+    }
+
+    /// Gleich geschriebene Wörter mit anderer Aussprache: „der Weg“ (lang) vs. „weg“ (kurz).
+    static func fixHomographs(_ s: String) -> String {
+        // Großes „Weg“ mitten im Satz ist das Nomen → langes e
+        s.replacingOccurrences(of: #"(?<=[\p{Ll},;:] )Weg(s|es)?(?![\p{L}])"#, with: "Weeg$1", options: .regularExpression)
+    }
+
+    /// Zahlen als Wörter (für Stimmen, die Ziffern unsicher lesen): „20“ → „zwanzig“, „3,5“ → „drei Komma fünf“,
+    /// „1.000“ → „tausend“, Jahre 1100–1999 als „neunzehnhundert…“.
+    static func spellNumbers(_ s: String, language: String) -> String {
+        let german = language.hasPrefix("de")
+        let f = NumberFormatter()
+        f.numberStyle = .spellOut
+        f.locale = Locale(identifier: language.replacingOccurrences(of: "-", with: "_"))
+        let sep = german ? "," : "."
+        let group = german ? "." : ","
+        let pattern = #"(?<![\p{L}\d])(\d{1,3}(?:\#(NSRegularExpression.escapedPattern(for: group))\d{3})+|\d+)(?:\#(NSRegularExpression.escapedPattern(for: sep))(\d+))?(?![\d])"#
+        guard let rx = try? NSRegularExpression(pattern: pattern) else { return s }
+        let ns = s as NSString
+        var out = "", last = 0
+        for m in rx.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            let intPart = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: group, with: "")
+            guard let n = Int(intPart), n < 1_000_000_000 else { continue }
+            var words: String
+            if german, (1100...1999).contains(n), m.range(at: 2).location == NSNotFound, intPart.count == 4 {
+                let hi = f.string(from: NSNumber(value: n / 100)) ?? "", lo = n % 100
+                words = hi + "hundert" + (lo > 0 ? (f.string(from: NSNumber(value: lo)) ?? "") : "")
+            } else {
+                words = f.string(from: NSNumber(value: n)) ?? intPart
+            }
+            if m.range(at: 2).location != NSNotFound {
+                let decimals = ns.substring(with: m.range(at: 2))
+                words += (german ? " Komma " : " point ") + decimals.compactMap { Int(String($0)) }.map { f.string(from: NSNumber(value: $0)) ?? "" }.joined(separator: " ")
+            }
+            // NumberFormatter setzt weiche Trennstriche (U+00AD) – die würden manche Stimmen als Pause lesen
+            words = words.replacingOccurrences(of: "\u{00AD}", with: "")
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last)) + words
+            last = m.range.location + m.range.length
+        }
+        return out + ns.substring(from: last)
+    }
+
+    /// Aufbereitung für die eigene (geklonte) Stimme: alle Regeln plus Zahlen als Wörter.
+    static func forClone(_ text: String, language: String) -> String {
+        let german = language.hasPrefix("de")
+        return spellNumbers(prepare(text, german: german), language: language)
     }
 
     #if canImport(AVFoundation)
@@ -91,6 +209,8 @@ enum Pronunciation {
             ipaParts.append((word: "x", ipa: ipa))
             return "\u{E000}\(ipaParts.count - 1)\u{E001}"
         })
+        t = spellAcronyms(t)
+        t = fixHomographs(t)
         let out = NSMutableAttributedString()
         var rest = Substring(t)
         while let open = rest.firstIndex(of: "\u{E000}"), let close = rest[open...].firstIndex(of: "\u{E001}"),
