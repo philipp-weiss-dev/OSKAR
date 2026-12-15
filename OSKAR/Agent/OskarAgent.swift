@@ -39,7 +39,8 @@ final class OskarAgent {
         4. nur wenn das nicht reicht: mac_screenshot und mac_click. \
         Arbeite mehrschrittige Aufgaben vollständig ab, ohne zwischendurch zu fragen, und fasse am Ende kurz zusammen, was du getan und gefunden hast. \
         Selbstheilung darf nie das Gegenteil des Ziels bewirken (nach dem Trennen nicht neu verbinden) und nie mehr tun als verlangt \
-        (keine App beenden, wenn nur eine Sitzung gemeint ist). Erfolgskontrolle und Selbstheilung: Bevor du Erfolg meldest, prüfe im aktuellen Fenster, ob das Ziel sichtbar erreicht ist, und melde es mit task_result. \
+        (keine App beenden, wenn nur eine Sitzung gemeint ist). Erfolgskontrolle und Selbstheilung: Hast du am Mac etwas verändert, prüfe vor der Erfolgsmeldung im aktuellen Fenster, ob das Ziel sichtbar erreicht ist, und melde es mit task_result. \
+        Fenster und Bildschirm liest du nur, wenn es in der Aufgabe wirklich um eine App oder den Bildschirm geht – nie, um Webinhalt zu „belegen“, den du schon mit browser gelesen hast. \
         Ändert ein Schritt nichts oder schlägt fehl, probiere systematisch einen anderen Weg (Doppelklick per press double, return, Menü, Tastenkürzel) – höchstens drei Versuche, dann ehrlich sagen, woran es hängt. \
         Ablauf bei Computeraufgaben: (0) Plan auf Sinn prüfen: Nur Schritte, die genau dieses Ziel braucht – z. B. Zugangsdaten nur zum Anmelden oder Verbinden, \
         nicht zum Trennen oder Nachsehen. (1) Endzustand festlegen – woran erkennst du Erfolg (z. B. Status „Verbunden“)? \
@@ -83,7 +84,12 @@ final class OskarAgent {
 
         Internet: Für aktuelle Informationen (Nachrichten, Öffnungszeiten, Preise, Fahrpläne …) und Aufgaben auf \
         Webseiten nutze das Werkzeug browser – erst search oder open, dann über die Element-Nummern klicken oder ausfüllen. \
-        Fasse Gefundenes kurz und gesprochen zusammen. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; \
+        Fasse Gefundenes kurz und gesprochen zusammen. \
+        Informationsfragen (Nachrichten, Wetter, Sportergebnisse, Preise, „was gibt's Neues zu …“): Das Ergebnis von browser search/open/read \
+        IST die Information – beantworte die Frage direkt daraus mit den konkreten Inhalten (bei Nachrichten die drei bis fünf wichtigsten \
+        Schlagzeilen, je ein kurzer Satz). Ziel ist, dem Nutzer die Antwort zu sagen, nicht ihm eine Seite zu zeigen: danach kein Fenster lesen, \
+        keine App und keinen Link öffnen, kein task_result. Für Nachrichten reicht meist eine Nachrichtenseite direkt (z. B. browser open tagesschau.de). \
+        Steht die Antwort nicht im gelesenen Text, lies eine andere Seite – nicht den Bildschirm. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; \
         Passwörter gibst du nie ein, sondern öffnest den Browser (show) und bittest den Nutzer, sich anzumelden. \
         Bei Cookie-Bannern wähle immer „ablehnen“ bzw. „nur notwendige“, nie „alle akzeptieren“.
         Orte und Apps: Für „bring mich zu …“ oder „wo ist … in der Nähe“: erst find_places, dann das passendste \
@@ -254,7 +260,8 @@ final class OskarAgent {
     static func wantsPlanCheck(_ names: [String]) -> Bool {
         // Aufgabe schon erledigt und bestätigt → nicht neu planen (sonst wird z. B. eine Nachricht ein zweites Mal geschickt)
         guard ToolBox.taskResult?.success != true else { return false }
-        return names.contains { $0.hasPrefix("mac_") || $0 == "open_app" || $0 == "run_shortcut" || $0 == "browser" }
+        // Nur Handeln (am Mac oder Klicks/Eingaben auf Webseiten) braucht einen Plan – Suchen und Lesen nicht.
+        return names.contains { $0.hasPrefix("mac_") || $0 == "open_app" || $0 == "run_shortcut" || $0 == "browser_act" }
     }
 
     /// Plan-Prüfung vor dem ersten Handeln: Passt jeder geplante Schritt zum Ziel genau dieser Anfrage?
@@ -271,15 +278,28 @@ final class OskarAgent {
         """
     }
 
-    /// Hat diese Anfrage etwas am Mac getan? Dann vor der Antwort das Ergebnis prüfen lassen.
+    /// Hat diese Anfrage etwas am Mac getan? Dann vor der Antwort das Ergebnis im Fenster prüfen lassen.
+    /// OSKARs eigener Browser zählt nicht: Suchen und Lesen sind Informationsbeschaffung, kein Mac-Fenster belegt sie.
     static var actedOnMac: Bool {
-        let acting: Set<String> = ["mac_ui", "mac_click", "mac_key", "mac_type", "mac_apps", "open_app", "mac_applescript", "run_shortcut", "browser"]
+        let acting: Set<String> = ["mac_ui", "mac_click", "mac_key", "mac_type", "mac_apps", "open_app", "mac_applescript", "run_shortcut"]
         return ToolBox.callsThisTurn.contains { acting.contains($0) }
     }
+
+    /// Auf einer Webseite geklickt oder etwas eingetragen (Formular, Buchung …)? Das prüft die Erfolgskontrolle an der Seite.
+    static var actedOnWeb: Bool { ToolBox.callsThisTurn.contains("browser_act") }
 
     /// Zielprüfung vor der Schlussantwort – mit frisch gelesenem Fenster der zuletzt bedienten App als Beleg.
     /// Verhindert „Verbunden.“, obwohl nur ein Eintrag ausgewählt (oder das falsche Fenster angesehen) wurde.
     static func verifyNote(request: String) -> String {
+        if !actedOnMac {
+            let b = OskarBrowser.shared
+            return """
+            [System – Erfolgskontrolle, bevor du antwortest. Anfrage: „\(request.prefix(300))“
+            Du hast nur in OSKARs eigenem Browser gehandelt (Seite jetzt: „\(b.title.prefix(120))“, \(b.webView.url?.absoluteString.prefix(160) ?? "–")). \
+            Beleg ist der Seitentext aus deinem letzten browser-Ergebnis – kein Mac-Fenster lesen. Zeigt er das Ziel (z. B. Bestätigung, Ergebnis)? \
+            Dann task_result success:true mit diesem Text als Beleg und danach kurz antworten. Sonst ehrlich sagen, was fehlt.]
+            """
+        }
         #if os(macOS)
         let app = ToolBox.lastActedApp
         let now = (try? MacUI.inspect(app: app)) ?? ""
@@ -307,6 +327,8 @@ final class OskarAgent {
         let t0 = answer.lowercased()
         if Prefs.computerControl, ToolBox.taskResult == nil, t0.contains("task_result") || t0.contains("\"success\"") { return true }
         guard Prefs.computerControl, !actedOnMac, ToolBox.taskResult == nil else { return false }
+        // Aus gelesenem Webinhalt geantwortet: Wörter wie „beendet“ oder „gestartet“ stammen aus den Nachrichten, nicht aus einer Behauptung.
+        if ToolBox.webContent != nil { return false }
         let t = answer.lowercased()
         // Werkzeugaufruf nur als Text hingeschrieben („task_result {…}“) – zählt nicht.
         if t.contains("task_result") || t.contains("\"success\"") || t.contains("mac_ui") { return true }
@@ -382,10 +404,11 @@ final class OskarAgent {
         return a.isEmpty ? "Erledigt." : a
     }
 
-    static let unperformedNote = "[System: Werkzeuge musst du wirklich aufrufen, nicht als Text hinschreiben. In DIESER Anfrage hast du noch nichts ausgeführt oder geprüft – das Ergebnis darfst du nicht aus dem bisherigen Gespräch ableiten. Sieh jetzt mit Werkzeugen nach (Fenster lesen) und handle nur, wenn nötig; dann task_result.]"
+    static let unperformedNote = "[System: Werkzeuge musst du wirklich aufrufen, nicht als Text hinschreiben. In DIESER Anfrage hast du noch nichts ausgeführt oder geprüft – das Ergebnis darfst du nicht aus dem bisherigen Gespräch ableiten. Sieh jetzt mit Werkzeugen nach (bei Fragen nach Informationen: browser; bei Aufgaben am Mac: Fenster lesen) und handle nur, wenn nötig.]"
 
     /// Erfolgskontrolle nötig? Am Mac gehandelt und noch kein bestätigter Erfolg.
-    static var needsVerification: Bool { actedOnMac && ToolBox.taskResult?.success != true }
+    /// Reine Informationsfragen (nur gesucht und gelesen) brauchen keine – die Antwort aus dem Gelesenen ist das Ergebnis.
+    static var needsVerification: Bool { (actedOnMac || actedOnWeb) && ToolBox.taskResult?.success != true }
 
     static let planGoNote = "[System: Führe jetzt genau den geprüften Plan aus – nur die nötigen Schritte.]"
 
@@ -395,6 +418,8 @@ final class OskarAgent {
     static func isAnnouncement(_ text: String) -> Bool {
         let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, t.count < 400, !t.hasSuffix("?") else { return false }
+        // Längere Antwort nach gelesenem Webinhalt ist eine Zusammenfassung, keine Ankündigung (auch wenn „jetzt noch“ darin vorkommt).
+        if ToolBox.webContent != nil, t.count > 160 { return false }
         let cues = ["einen moment", "moment bitte", "ich mache weiter", "mache gleich weiter", "ich versuche es", "ich probiere",
                     "ich öffne", "ich starte", "ich importiere", "ich verbinde", "ich suche", "ich schaue", "ich gehe", "versuche jetzt",
                     "als nächstes", "als nächstes werde", "ich werde jetzt", "jetzt noch", "gleich erledigt", "one moment", "let me", "i'll now"]

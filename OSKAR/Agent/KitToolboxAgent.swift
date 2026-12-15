@@ -87,7 +87,11 @@ final class KitToolboxAgent {
                     return OskarAgent.honestFinal(answer)
                 }
                 // Vor der ersten Aktion am Mac: Plan auf Sinn prüfen lassen (geplante Aufrufe werden noch nicht ausgeführt).
-                let names = calls.compactMap { $0["function"]?["name"]?.string }
+                let names = calls.compactMap { c -> String? in
+                    guard let n = c["function"]?["name"]?.string else { return nil }
+                    let args = (try? JSON.parse(Data((c["function"]?["arguments"]?.string ?? "{}").utf8))) ?? [:]
+                    return ToolBox.callKind(n, args)
+                }
                 if !planChecked, !wrapUp, OskarAgent.wantsPlanCheck(names) {
                     planChecked = true
                     history.removeLast() // geplante Aufrufe verwerfen – sie kommen nach der Prüfung bereinigt neu

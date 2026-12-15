@@ -174,8 +174,15 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             const kind = tag === 'a' ? 'Link' : tag === 'button' || el.getAttribute('role') === 'button' || type === 'submit' ? 'Knopf'
               : tag === 'select' ? 'Auswahl' : type === 'password' ? 'Passwortfeld' : type === 'checkbox' ? 'Häkchen' : (tag === 'input' || tag === 'textarea') ? 'Feld' : tag;
             return '[' + n + '] ' + kind + ' „' + label(el) + '“'; });
-          const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, \(maxText));
-          return JSON.stringify({ title: document.title, url: location.href, text, list });
+          // Hauptinhalt statt Navigation, Menüs und Fußzeile – sonst bleibt bei Nachrichtenseiten vom Textbudget kaum etwas für die Meldungen.
+          const main = document.querySelector('main, [role=main], #main, #content, article');
+          const root = main && main.innerText.trim().length > 600 ? main : document.body;
+          const text = (root ? root.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, \(maxText));
+          // Überschriften (Schlagzeilen, Abschnitte) kompakt vorneweg – sie tragen bei Übersichtsseiten die eigentliche Information.
+          const seen = new Set();
+          const headings = root ? [...root.querySelectorAll('h1, h2, h3')].filter(vis)
+            .map(h => h.innerText.replace(/\\s+/g, ' ').trim()).filter(h => h.length >= 12 && !seen.has(h) && seen.add(h)).slice(0, 30) : [];
+          return JSON.stringify({ title: document.title, url: location.href, text, list, headings });
         })()
         """
         guard let raw = try? await webView.evaluateJavaScript(js) as? String,
@@ -190,6 +197,8 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if text.lowercased().contains("captcha") || text.lowercased().contains("i'm not a robot") || text.lowercased().contains("ich bin kein roboter") {
             out += "HINWEIS: Die Seite verlangt eine Roboter-Prüfung. Bitte den Nutzer, den Browser zu öffnen (Globus oben) und sie selbst zu lösen.\n"
         }
+        let headings = (j["headings"] as? [String]) ?? []
+        if headings.count >= 3 { out += "Überschriften:\n" + headings.map { "– " + $0.prefix(160) }.joined(separator: "\n") + "\n" }
         out += "Inhalt:\n\(text)\n"
         if !list.isEmpty { out += "Elemente (mit click/type über die Nummer ansprechen):\n" + list.joined(separator: "\n") }
         return out

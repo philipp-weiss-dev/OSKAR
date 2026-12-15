@@ -557,6 +557,44 @@ final class AppModel {
                 exit(0)
             }
         }
+        if let question = UserDefaults.standard.string(forKey: "oskarTestNews") {
+            // „-oskarTestNews 'was sind die news?'“: Informationsfrage einmal echt durch den Agenten schicken (ohne Vorlesen)
+            // und jeden Schritt ausgeben – erwartet: wenige Browser-Schritte, kein Fenster lesen, Antwort mit Schlagzeilen.
+            Task {
+                for (req, screen) in [("was sind die news?", false), ("Wie hat der KSC gespielt?", false), ("Was kostet ein iPhone 17?", false),
+                                      ("Lies mir vor, was in Safari offen ist", true), ("Zeig mir die Tagesschau", true), ("Was steht auf meinem Bildschirm?", true)] {
+                    print("NEWSTEST screen=\(ToolBox.requestIsAboutScreen(req) == screen ? "ok  " : "FALSCH") \(ToolBox.requestIsAboutScreen(req)) | \(req)")
+                }
+                ToolBox.currentRequest = "was sind die news?"; ToolBox.callsThisTurn = []
+                ToolBox.webContent = "tagesschau.de"
+                for (name, input) in [("mac_ui", ["action": "inspect", "app": "Google Chrome"] as JSON), ("open_url", ["url": "https://www.tagesschau.de"]),
+                                      ("mac_applescript", ["script": "tell application \"Google Chrome\" to get title of active tab of front window"]),
+                                      ("task_result", ["success": true, "evidence": "x"]), ("browser", ["action": "read"])] {
+                    print("NEWSTEST umweg=\(ToolBox.detourAfterReading(name, input) != nil ? "blockiert" : "erlaubt  ") | \(name)")
+                }
+                print("NEWSTEST verify=\(OskarAgent.needsVerification) plan=\(OskarAgent.wantsPlanCheck(["browser"])) planAct=\(OskarAgent.wantsPlanCheck(["browser_act"]))")
+                let previous = ToolBox.onEvent
+                var steps = 0
+                ToolBox.onEvent = { e in
+                    previous?(e)
+                    switch e {
+                    case .started(_, let name, let input):
+                        steps += 1
+                        print("STEP \(steps) \(name) \(input.prettyString.replacingOccurrences(of: "\n", with: " ").prefix(160))")
+                    case .finished(_, let out):
+                        print("  → \(out.isError ? "FEHLER " : "")\((out.content.string ?? "").replacingOccurrences(of: "\n", with: " ").prefix(220))")
+                    }
+                }
+                ToolBox.callsThisTurn = []; ToolBox.signaturesThisTurn = []
+                ToolBox.currentRequest = question
+                let started = Date()
+                do {
+                    let answer = try await self.agent.ask(question)
+                    print("ANSWER (\(steps) Schritte, \(Int(Date().timeIntervalSince(started))) s): \(answer)")
+                } catch { print("NEWSFEHLER \(error.localizedDescription)") }
+                exit(0)
+            }
+        }
         if let chat = UserDefaults.standard.string(forKey: "oskarTestReact") {
             Task {
                 let out = await MacMessages.react(chat: chat, match: UserDefaults.standard.string(forKey: "oskarTestReactMatch") ?? "", emoji: "👍")

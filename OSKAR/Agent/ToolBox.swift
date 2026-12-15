@@ -127,7 +127,7 @@ enum ToolBox {
                       "submit": bool("Bei set_text: danach Enter drücken"),
                       "double": bool("Bei press: Doppelklick (öffnet/verbindet z. B. Hosts, Dateien, Listeneinträge)"),
                       "path": str("Bei menu: Menüpfad mit '>' getrennt")], required: ["action"]),
-                tool("task_result", "Erfolgskontrolle: Melde nach einer Aufgabe am Mac, ob das Ziel laut aktuellem Fenster wirklich erreicht ist – mit Beleg (sichtbarer Text). Pflicht, bevor du Erfolg meldest.",
+                tool("task_result", "Erfolgskontrolle: Melde nach einer Aufgabe, die am Mac etwas verändert, ob das Ziel laut aktuellem Fenster wirklich erreicht ist – mit Beleg (sichtbarer Text). Pflicht, bevor du dort Erfolg meldest. Bei reinen Informationsfragen (Nachrichten, Wetter, Preise …) nicht nötig: Dort ist die Antwort aus dem gelesenen Inhalt das Ergebnis.",
                      ["success": bool("true nur, wenn der Beleg das Ziel eindeutig zeigt"),
                       "evidence": str("Sichtbarer Beleg aus dem Fenster, z. B. „Terminal mit root@invoiceflow“ oder was fehlt"),
                       "app": str("App, mit der die Aufgabe erledigt wurde")], required: ["success", "evidence"]),
@@ -249,6 +249,11 @@ enum ToolBox {
         }
         onEvent?(.finished(id: id, output: out))
         AgentJournal.log(name, input: input, output: out)
+        if readsWindow(name, input), out.isError { windowReadFailures += 1 }
+        if callKind(name, input) == "browser", !out.isError, let text = out.content.string, text.count > 400,
+           ["search", "open", "read", "back"].contains(input["action"]?.string?.lowercased() ?? "") {
+            webContent = text.split(separator: "\n").first.map { String($0).replacingOccurrences(of: "Seite: ", with: "") } ?? "Webseite"
+        }
         // Letzter handelnder Schritt gescheitert? Dann darf task_result nicht „erreicht“ melden.
         let observing = name == "task_result" || name == "mac_screenshot" || (name == "mac_ui" && input["action"]?.string == "inspect")
         if !observing, name.hasPrefix("mac_") || name == "open_app" || name == "send_message" || name == "whatsapp_react" {
@@ -265,7 +270,46 @@ enum ToolBox {
     static var signaturesThisTurn: [String] = []
     /// Wortlaut der aktuellen Nutzeranfrage (für Plausibilitätsprüfungen, z. B. Passwortfelder).
     static var currentRequest = "" {
-        didSet { observedApps = []; lastActedApp = nil; taskResult = nil; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil }
+        didSet { observedApps = []; lastActedApp = nil; taskResult = nil; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
+                 webContent = nil; windowReadFailures = 0 }
+    }
+    /// In dieser Anfrage per browser search/open/read gelesene Seite (Titel) – Informationsfragen werden daraus beantwortet.
+    static var webContent: String?
+    /// Gescheiterte Fenster-Lese-Versuche in dieser Anfrage – nach zweien kein weiteres Herumprobieren.
+    static var windowReadFailures = 0
+
+    /// Werkzeugname für die Ablaufsteuerung: browser-Klicks und -Eingaben handeln („browser_act“), Suchen und Lesen nicht.
+    static func callKind(_ name: String, _ input: JSON) -> String {
+        guard name == "browser" else { return name }
+        let a = input["action"]?.string?.lowercased() ?? ""
+        return a == "click" || a == "type" ? "browser_act" : "browser"
+    }
+
+    /// Liest der Aufruf ein Fenster bzw. den Bildschirm (statt etwas zu verändern)?
+    static func readsWindow(_ name: String, _ input: JSON) -> Bool {
+        let a = input["action"]?.string?.lowercased() ?? ""
+        return name == "mac_screenshot" || (name == "mac_ui" && (a == "inspect" || a == "read"))
+    }
+
+    /// Geht es in der Anfrage wirklich um den Bildschirm, ein Fenster oder eine App – oder will der Nutzer etwas sehen/öffnen?
+    /// Sonst ist es eine Informationsfrage, und gelesener Webinhalt ist die Antwort.
+    static func requestIsAboutScreen(_ request: String) -> Bool {
+        let t = request.lowercased()
+        if Assistant.needsAppControl(request) { return true }
+        return t.range(of: #"\b(bildschirm\w*|fenster\w*|screen\w*|window\w*|tab|tabs|zeig\w*|öffne\w*|klick\w*|starte\w*|bedien\w*|aktivier\w*|schau .*(auf|in) .*(app|seite)|safari|chrome|firefox|app|apps|programm\w*|open|show|click)\b"#,
+                       options: .regularExpression) != nil
+    }
+
+    /// Umweg über Fenster, Apps oder den System-Browser, obwohl der Webinhalt schon gelesen ist und die Frage
+    /// nur Information will? Dann gleich aus dem Gelesenen antworten lassen (statt „die Seite ist in Chrome offen“).
+    static func detourAfterReading(_ name: String, _ input: JSON) -> String? {
+        guard let page = webContent, !OskarAgent.actedOnMac, !requestIsAboutScreen(currentRequest) else { return nil }
+        let detours: Set<String> = ["mac_ui", "mac_screenshot", "mac_apps", "mac_applescript", "mac_click", "mac_key", "mac_type", "open_url", "open_app", "task_result"]
+        guard detours.contains(name) else { return nil }
+        return "Nicht nötig: Du hast den Seiteninhalt (\(page.prefix(80))) bereits mit browser gelesen – er steht oben im Werkzeugergebnis. "
+            + "Das ist eine Informationsfrage: Ziel ist, dem Nutzer die Antwort zu SAGEN, nicht ihm eine Seite zu zeigen. "
+            + "Antworte jetzt direkt aus diesem Text mit den konkreten Inhalten (bei Nachrichten die wichtigsten Schlagzeilen, je ein kurzer Satz). "
+            + "Kein Fenster lesen, keine App und keinen Link öffnen, kein task_result. Steht die Antwort wirklich nicht im Text, lies eine andere Seite mit browser open."
     }
     /// Der zuletzt gescheiterte handelnde Schritt dieser Anfrage (nil, sobald danach einer klappt).
     static var lastStepFailed: String?
@@ -539,11 +583,21 @@ enum ToolBox {
         if let hint = dedicatedToolHint(name, input) { return .error(hint) }
         #endif
         SpotifyService.log("Werkzeug \(name): \(input.prettyString.replacingOccurrences(of: "\n", with: " "))")
-        callsThisTurn.append(name)
+        // Informationsfrage, Webinhalt schon gelesen → nicht über Fenster/Apps „beweisen“, sondern antworten.
+        if let answerNow = detourAfterReading(name, input) {
+            if name == "task_result" { taskResult = (true, "aus gelesenem Webinhalt beantwortet") }
+            return .text(answerNow)
+        }
+        // Fenster lesen ist in dieser Anfrage schon zweimal gescheitert → keine Schleife über weitere Fenster und Apps.
+        if windowReadFailures >= 2, readsWindow(name, input) {
+            return .error("Fenster lesen ist in dieser Anfrage schon \(windowReadFailures)-mal gescheitert. Nicht weiter probieren – auch nicht über andere Apps, "
+                + "Fenster oder AppleScript. Antworte mit dem, was du hast" + (webContent != nil ? " – den gelesenen Webinhalt hast du schon, beantworte die Frage daraus." : "; sag ehrlich, woran es hängt."))
+        }
+        callsThisTurn.append(callKind(name, input))
         // Aufgabe ist schon erledigt und bestätigt → keine weiteren handelnden Schritte (kein doppeltes Senden, kein Neu-Ausführen).
         let observing = name == "task_result" || name == "mac_screenshot" || (name == "mac_ui" && input["action"]?.string == "inspect")
         if let done = taskResult, done.success, !observing,
-           name.hasPrefix("mac_") || name == "open_app" || name == "send_message" || name == "browser" || name == "run_shortcut" {
+           name.hasPrefix("mac_") || name == "open_app" || name == "send_message" || callKind(name, input) == "browser_act" || name == "run_shortcut" {
             return .text("Die Aufgabe ist bereits erledigt und bestätigt (\(done.evidence.prefix(160))). Nichts wiederholen – antworte jetzt nur kurz mit dem Ergebnis.")
         }
         #if os(macOS)
@@ -780,6 +834,14 @@ enum ToolBox {
                 default: return .error("Unbekannte Aktion. Erlaubt: inspect, press, set_text, read, menu, context_menu.")
                 }
             case "task_result":
+                // Nichts am Mac getan (nur gesucht, gelesen oder im eigenen Browser gehandelt): Der Beleg ist das Werkzeugergebnis,
+                // nicht ein Mac-Fenster – „aus dem Gelesenen beantwortet“ zählt als Erfolg.
+                if !OskarAgent.actedOnMac {
+                    let ok = input["success"]?.bool ?? false
+                    taskResult = (ok, input["evidence"]?.string ?? "")
+                    return .text(ok ? "Bestätigt. Antworte jetzt direkt mit dem Ergebnis bzw. den gelesenen Inhalten – in ganzen, natürlichen Sätzen, ohne Labels und ohne task_result-Text."
+                                    : "Notiert. Sag dem Nutzer ehrlich in einem Satz, was fehlt – oder lies eine andere Seite mit browser.")
+                }
                 if let a = input["app"]?.string, isProtectedApp(a) {
                     return .error("„\(a)“ gehört nicht zur Aufgabe – ein Beleg aus dieser App zählt nicht. Prüfe in der richtigen App.")
                 }
