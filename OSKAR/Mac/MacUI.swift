@@ -72,7 +72,6 @@ enum MacUI {
         guard AXUIElementPerformAction(e, kAXShowMenuAction as CFString) == .success else {
             throw err("Element \(ref) hat kein Kontextmenü.")
         }
-        try await Task.sleep(for: .milliseconds(600))
         var items: [AXUIElement] = []
         func walk(_ x: AXUIElement, _ d: Int) {
             guard d < 30 else { return }
@@ -82,7 +81,13 @@ enum MacUI {
             for k in (attr(x, kAXChildrenAttribute) as [AXUIElement]?) ?? [] { walk(k, d + 1) }
         }
         let app = AXUIElementCreateApplication(pid)
-        for c in (attr(app, kAXChildrenAttribute) as [AXUIElement]?) ?? [] where (string(c, kAXRoleAttribute) ?? "") != "AXMenuBar" { walk(c, 0) }
+        // Sobald das Menü Einträge zeigt, weiter – höchstens 600 ms warten.
+        let deadline = ContinuousClock.now + .milliseconds(600)
+        repeat {
+            try await Task.sleep(for: .milliseconds(50))
+            items = []
+            for c in (attr(app, kAXChildrenAttribute) as [AXUIElement]?) ?? [] where (string(c, kAXRoleAttribute) ?? "") != "AXMenuBar" { walk(c, 0) }
+        } while items.isEmpty && ContinuousClock.now < deadline
         guard !items.isEmpty else { return "Kontextmenü geöffnet, aber keine Einträge lesbar. Mit Escape schließen." }
         refs = items; refApp = pid
         let lines = items.enumerated().map { "[\($0.offset + 1)] \(string($0.element, kAXTitleAttribute) ?? "")" }
@@ -112,16 +117,13 @@ enum MacUI {
             activateTargetApp()
             guard let c = center(of: e) else { throw err("Element \(ref) hat keine Position für einen Doppelklick.") }
             try MacControl.click(screenPoint: c, double: true)
-            try await Task.sleep(for: .milliseconds(700))
-            return fingerprint() != before ? "Element \(ref) doppelt angeklickt." : "Element \(ref) doppelt angeklickt, aber nichts hat sich geändert."
+            return try await waitForChange(from: before, timeout: 700) ? "Element \(ref) doppelt angeklickt." : "Element \(ref) doppelt angeklickt, aber nichts hat sich geändert."
         }
         let first = try pressOnce(e, ref)
-        try await Task.sleep(for: .milliseconds(450))
-        if fingerprint() != before { return first }
+        if try await waitForChange(from: before, timeout: 450) { return first }
         if let c = center(of: e) {
             try MacControl.click(screenPoint: c)
-            try await Task.sleep(for: .milliseconds(450))
-            if fingerprint() != before { return "Element \(ref) angeklickt." }
+            if try await waitForChange(from: before, timeout: 450) { return "Element \(ref) angeklickt." }
         }
         return "Element \(ref) ausgelöst, aber im Fenster hat sich nichts geändert. Vermutlich nicht klickbar – nimm ein anderes Element, return oder ein Tastenkürzel."
     }
@@ -203,8 +205,10 @@ enum MacUI {
     static func menu(app name: String?, path: String) async throws -> String {
         try requireAX()
         let app = try target(name)
-        app.activate()
-        try await Task.sleep(for: .milliseconds(200))
+        if !app.isActive {
+            app.activate()
+            try await Task.sleep(for: .milliseconds(200))
+        }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 2)
         guard let bar: AXUIElement = attr(axApp, kAXMenuBarAttribute) else { throw err("Keine Menüleiste gefunden.") }
@@ -495,9 +499,48 @@ enum MacUI {
         if manual == .success { usleep(600_000) }
     }
 
+    // MARK: - Warten auf Wirkung
+
+    /// Wartet, bis sich das Fenster gegenüber `before` ändert – höchstens `timeout` ms. Statt fest zu schlafen
+    /// wird alle 50 ms nachgesehen; reagiert die App sofort, geht es sofort weiter.
+    static func waitForChange(from before: String, timeout: Int, pid: pid_t? = nil) async throws -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(timeout)
+        repeat {
+            try await Task.sleep(for: .milliseconds(50))
+            if fingerprint(pid: pid ?? refApp) != before { return true }
+        } while ContinuousClock.now < deadline
+        return false
+    }
+
+    /// Fingerabdruck des Fensters einer App (Name oder – ohne – die vordere fremde App); leer, wenn nicht lesbar.
+    static func fingerprint(app name: String?) -> String {
+        guard let app = try? target(name) else { return "" }
+        return fingerprint(pid: app.processIdentifier)
+    }
+
+    /// Nach einer Aktion warten, bis das Fenster reagiert hat und zur Ruhe gekommen ist – höchstens `maxWait` ms.
+    /// Mit `before` (Zustand vor der Aktion) erst auf eine Änderung warten, sonst nur auf Ruhe:
+    /// zwei gleiche, nicht leere Lesungen im Abstand von 50 ms. `minWait` hält Zeit für verzögerte Reaktionen frei
+    /// (z. B. Abschicken mit Return).
+    static func settle(app name: String?, before: String? = nil, minWait: Int = 0, maxWait: Int) async {
+        let start = ContinuousClock.now
+        var changed = before == nil
+        var last: String?
+        while ContinuousClock.now - start < .milliseconds(maxWait) {
+            try? await Task.sleep(for: .milliseconds(50))
+            let now = fingerprint(app: name)
+            if !changed {
+                if now != before { changed = true; last = now }
+                continue
+            }
+            if !now.isEmpty, now == last, ContinuousClock.now - start >= .milliseconds(minWait) { return }
+            last = now
+        }
+    }
+
     /// Grober Fingerabdruck des vordersten Fensters der Ziel-App (Texte + Anzahl), um Änderungen zu erkennen.
-    private static func fingerprint() -> String {
-        let axApp = AXUIElementCreateApplication(refApp)
+    private static func fingerprint(pid: pid_t? = nil) -> String {
+        let axApp = AXUIElementCreateApplication(pid ?? refApp)
         AXUIElementSetMessagingTimeout(axApp, 1)
         guard let w: AXUIElement = attr(axApp, kAXFocusedWindowAttribute) ?? (attr(axApp, kAXWindowsAttribute) as [AXUIElement]?)?.first
         else { return "" }

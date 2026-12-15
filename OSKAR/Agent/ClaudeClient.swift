@@ -20,6 +20,8 @@ struct ClaudeClient: Sendable {
     var apiKey: String
     var model: String = "claude-opus-5-5"
     var effort: String = "medium"
+    /// Systemprompt und Verlauf zwischen den Runden cachen lassen (schneller und günstiger in der Werkzeug-Schleife).
+    var promptCaching = true
 
     private static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
 
@@ -149,8 +151,8 @@ struct ClaudeClient: Sendable {
         var body: [String: JSON] = [
             "model": .string(model),
             "max_tokens": .int(maxTokens),
-            "system": .string(system),
-            "messages": .array(messages),
+            "system": promptCaching ? [["type": "text", "text": .string(system), "cache_control": Self.ephemeral]] : .string(system),
+            "messages": .array(promptCaching ? Self.markCacheBreakpoint(messages) : messages),
             "thinking": ["type": "adaptive"],
             "output_config": .object(outputConfig),
             // Bei einer Ablehnung durch Sicherheitsklassifikatoren automatisch
@@ -170,6 +172,29 @@ struct ClaudeClient: Sendable {
         request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
         request.httpBody = try JSON.object(body).data()
         return request
+    }
+
+    private static let ephemeral: JSON = ["type": "ephemeral"]
+
+    /// Prompt-Caching: Der Systemprompt (samt der davor liegenden Werkzeug-Definitionen) trägt einen Cache-Punkt,
+    /// ein zweiter sitzt am letzten Block der neuesten Nachricht. In der Werkzeug-Schleife muss Claude so nur das Neue
+    /// (letztes Werkzeugergebnis) verarbeiten statt jedes Mal Systemprompt, Werkzeuge und ganzen Verlauf von vorn.
+    /// Der Verlauf selbst bleibt unverändert – markiert wird nur die Kopie für diese Anfrage.
+    static func markCacheBreakpoint(_ messages: [JSON]) -> [JSON] {
+        guard let i = messages.indices.last, case .object(var msg) = messages[i] else { return messages }
+        var blocks: [JSON]
+        if let s = msg["content"]?.string { blocks = [["type": "text", "text": .string(s)]] }
+        else if let a = msg["content"]?.array { blocks = a }
+        else { return messages }
+        // thinking-Blöcke dürfen keinen Cache-Punkt tragen
+        guard let j = blocks.indices.last, case .object(var block) = blocks[j],
+              !["thinking", "redacted_thinking"].contains(block["type"]?.string ?? "") else { return messages }
+        block["cache_control"] = ephemeral
+        blocks[j] = .object(block)
+        msg["content"] = .array(blocks)
+        var out = messages
+        out[i] = .object(msg)
+        return out
     }
 
     /// Baut die Verbindung zu api.anthropic.com schon auf (TLS), solange der Nutzer noch spricht –

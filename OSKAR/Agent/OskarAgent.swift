@@ -184,6 +184,11 @@ final class OskarAgent {
             }
             let stop = response["stop_reason"]?.string
             let content = response["content"] ?? .array([])
+            #if DEBUG
+            if let u = response["usage"] {
+                print("Claude Runde \(round): neu \(u["input_tokens"]?.int ?? 0), aus Cache \(u["cache_read_input_tokens"]?.int ?? 0), in Cache geschrieben \(u["cache_creation_input_tokens"]?.int ?? 0)")
+            }
+            #endif
 
             if stop == "refusal" {
                 // Abgelehnte Runde nicht im Verlauf lassen, sonst scheitert jede Folgeanfrage.

@@ -458,9 +458,12 @@ enum ToolBox {
 
     #if os(macOS)
     /// Nach einer Aktion den neuen Fensterzustand gleich mitliefern – spart den separaten „Fenster lesen“-Schritt.
-    private static func afterAction(_ message: String, app: String? = nil, wait: Int = 350) async -> String {
-        try? await Task.sleep(for: .milliseconds(wait))
+    /// Gewartet wird nur, bis das Fenster reagiert hat und ruhig ist (höchstens `wait` ms), nicht pauschal.
+    /// `before`: Fensterzustand vor der Aktion – dann wird erst auf eine Änderung gewartet.
+    private static func afterAction(_ message: String, app: String? = nil, before: String? = nil,
+                                    minWait: Int = 0, wait: Int = 350) async -> String {
         if let app { lastActedApp = app }
+        await MacUI.settle(app: app ?? lastActedApp, before: before, minWait: minWait, maxWait: wait)
         // Fenster der App zeigen, an der gerade gehandelt wurde – nicht irgendein oben liegendes Fenster.
         guard let state = (try? MacUI.inspect(app: app ?? lastActedApp)) ?? (try? MacUI.inspect(app: nil)) else { return message }
         return message + "\n\nFenster jetzt (Nummern gelten ab sofort):\n" + state
@@ -745,7 +748,8 @@ enum ToolBox {
                 guard let text = try await withSecrets(raw, app: NSWorkspace.shared.frontmostApplication?.localizedName ?? "die aktive App") else {
                     return .error("Abgebrochen: Der Nutzer hat das Eintragen der Zugangsdaten nicht erlaubt. Nicht anders versuchen.")
                 }
-                try await MacControl.typeSlowly(text); return .text(await afterAction("Getippt."))
+                let before = MacUI.fingerprint(app: lastActedApp)
+                try await MacControl.typeSlowly(text); return .text(await afterAction("Getippt.", before: before))
             case "mac_key":
                 // Tastenkürzel gehen an die vordere App – erst die App nach vorne holen, an der gerade gearbeitet wird.
                 // (Sonst landet z. B. cmd+w bei einer ganz anderen App und „wirkt nicht“.)
@@ -760,8 +764,9 @@ enum ToolBox {
                     target.unhide(); target.activate()
                     try? await Task.sleep(for: .milliseconds(250))
                 }
+                let before = MacUI.fingerprint(app: lastActedApp)
                 try MacControl.key(input["combo"]?.string ?? "")
-                return .text(await afterAction("Gedrückt: \(input["combo"]?.string ?? "")."))
+                return .text(await afterAction("Gedrückt: \(input["combo"]?.string ?? "").", before: before))
             case "mac_scroll":
                 try MacControl.scroll(dy: input["lines"]?.int ?? 3); return .text("Gescrollt.")
             case "mac_apps":
@@ -772,7 +777,7 @@ enum ToolBox {
                         let hint = hintedApp().map { " Laut Anfrage bzw. Gelerntem ist „\($0)“ die passende App – nimm die." } ?? ""
                         return .error("„\(name)“ wird für diese Aufgabe nicht benutzt (die Anfrage nennt es nicht).\(hint)")
                     }
-                    return .text(await afterAction(try await MacApps.open(name), app: name, wait: 600))
+                    return .text(await afterAction(try await MacApps.open(name), app: name, minWait: 250, wait: 600))
                 case "activate":
                     if isProtectedApp(name) {
                         let hint = hintedApp().map { " Laut Anfrage bzw. Gelerntem ist „\($0)“ die passende App – nimm die." } ?? ""
@@ -822,15 +827,18 @@ enum ToolBox {
                     if text == raw, MacUI.isSecureField(target), !raw.isEmpty, !currentRequest.contains(raw) {
                         return .error("Das ist ein Passwortfeld, „\(raw)“ ist aber kein Passwort. Lies die Datei mit den Zugangsdaten mit mac_files read und setze den gelieferten Platzhalter ⟨geheim:N⟩ ein – oder frag den Nutzer.")
                     }
-                    return .text(await afterAction(try await MacUI.setText(target, text, submit: input["submit"]?.bool ?? false,
-                                                                         secret: text != raw)))
+                    let submit = input["submit"]?.bool ?? false
+                    // Abschicken wirkt oft verzögert (Senden, Laden) – dafür etwas Zeit lassen.
+                    return .text(await afterAction(try await MacUI.setText(target, text, submit: submit, secret: text != raw),
+                                                   minWait: submit ? 300 : 0, wait: submit ? 600 : 350))
                 case "read": return .text(try MacUI.read(ref))
                 case "context_menu": return .text(try await MacUI.contextMenu(ref))
                 case "menu":
                     let path = input["path"]?.string ?? ""
+                    let before = MacUI.fingerprint(app: app ?? lastActedApp)
                     let r = try await MacUI.menu(app: app, path: path)
                     // Reines Auflisten eines Menüs ändert nichts am Fenster.
-                    return .text(path.contains(">") || path.contains("›") ? await afterAction(r) : r)
+                    return .text(path.contains(">") || path.contains("›") ? await afterAction(r, before: before) : r)
                 default: return .error("Unbekannte Aktion. Erlaubt: inspect, press, set_text, read, menu, context_menu.")
                 }
             case "task_result":
