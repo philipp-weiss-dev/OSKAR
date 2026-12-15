@@ -490,6 +490,30 @@ def conditionals(ref, exaggeration):
     return c
 
 
+def tighten(a, max_gap=0.28):
+    """Chatterbox lässt am Ende ~0,5 s Rauschen/Atem stehen und macht zwischen Sätzen lange Pausen.
+    Ränder nach Lautheit (10-ms-Fenster) abschneiden, Pausen im Stück auf max_gap kürzen – die Satzpause
+    zwischen den Stücken setzt OSKAR selbst."""
+    f = RATE // 100
+    n = len(a) // f
+    if n < 10:
+        return a
+    rms = np.sqrt((a[: n * f].reshape(n, f) ** 2).mean(axis=1))
+    loud = rms >= max(float(rms.max()) * 0.03, 10 ** (-48 / 20))
+    idx = np.where(loud)[0]
+    if len(idx) == 0:
+        return a
+    first, last = max(0, idx[0] - 3), min(n, idx[-1] + 1 + 6)  # 30 ms davor, 60 ms ausklingen
+    keep, run = [], 0
+    limit = int(max_gap * 100)
+    for i in range(first, last):
+        run = 0 if loud[i] else run + 1
+        if run <= limit:
+            keep.append(i)
+    out = np.concatenate([a[i * f:(i + 1) * f] for i in keep])
+    return out.astype(np.float32)
+
+
 def synth(text, ref, lang, exaggeration, cfg, steps=10):
     with lock:
         model.s3gen.flow.n_timesteps = max(2, min(10, steps))
@@ -498,6 +522,7 @@ def synth(text, ref, lang, exaggeration, cfg, steps=10):
                                                  lang_code=lang, verbose=False)]
         audio = np.array(mx.concatenate(parts) if len(parts) > 1 else parts[0], dtype=np.float32)
         mx.clear_cache()
+    audio = tighten(audio)
     pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
