@@ -22,6 +22,8 @@ struct CloneVoiceSettingsView: View {
     @State private var showScript = false
     /// Wie weit im Beispieltext vorgelesen wurde (Zeichen) – wächst, solange ins Mikrofon gesprochen wird.
     @State private var readPosition: Double = 0
+    /// Spracherkennung, die beim Vorlesen die Stelle im Beispieltext findet.
+    @State private var readAlong = ReadAlong(text: Self.script.map(\.text).joined(separator: " "))
     /// Wann (Sekunden in der laufenden Aufnahme) welcher Absatz des Beispieltexts dran war; -1 = Popup zu, frei gesprochen.
     @State private var moodLog: [(time: Double, part: Int)] = []
     /// Stimmungs-Abschnitte der letzten Aufnahme, bis daraus eine Stimme angelegt wird.
@@ -113,8 +115,12 @@ struct CloneVoiceSettingsView: View {
             if let r = recorder, recordStart != nil {
                 if showScript {
                     r.updateMeters()
-                    if r.averagePower(forChannel: 0) > -38 {
-                        readPosition = min(readPosition + 0.25 * Self.charsPerSecond, Double(Self.scriptLength))
+                    // Folgt die Spracherkennung gerade, bestimmt sie die Stelle; sonst grob nach Lautstärke weiterschätzen,
+                    // aber nie mehr als einen Satz vor der zuletzt erkannten Stelle
+                    let following = readAlong.lastMatch.map { now.timeIntervalSince($0) < 4 } ?? false
+                    if !following, r.averagePower(forChannel: 0) > -38 {
+                        let cap = readAlong.lastMatch == nil ? Double(Self.scriptLength) : readAlong.position + 90
+                        readPosition = min(readPosition + 0.25 * Self.charsPerSecond * 0.8, cap, Double(Self.scriptLength))
                     }
                 }
                 // Merken, wann welcher Stimmungs-Absatz gelesen wurde
@@ -132,7 +138,7 @@ struct CloneVoiceSettingsView: View {
                 if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
             }
         }
-        .onDisappear { recorder?.stop() }
+        .onDisappear { recorder?.stop(); readAlong.stop() }
     }
 
     private func startRecording() {
@@ -151,6 +157,9 @@ struct CloneVoiceSettingsView: View {
                     moodLog = []
                     guard r.record() else { error = "Aufnahme ließ sich nicht starten."; return }
                     recorder = r; recordStart = Date(); if addRecording == nil { recorded = nil }
+                    readAlong.jump(to: readPosition)
+                    readAlong.onMove = { pos in readPosition = pos }
+                    readAlong.start()
                 } catch { self.error = error.localizedDescription }
             }
         }
@@ -160,6 +169,7 @@ struct CloneVoiceSettingsView: View {
         guard let r = recorder else { return }
         let moods = Self.moodMarks(moodLog, until: r.currentTime)
         r.stop()
+        readAlong.stop()
         recorder = nil; recordStart = nil; moodLog = []
         if let v = addRecording { addRecording = nil; appendMaterial(v, r.url, moods: moods) }
         else { recorded = r.url; recordedMoods = moods }
@@ -243,7 +253,7 @@ struct CloneVoiceSettingsView: View {
                                         .background(current ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 6))
                                         .fixedSize(horizontal: false, vertical: true)
                                         .contentShape(Rectangle())
-                                        .onTapGesture { readPosition = Double(Self.script[i].start) }
+                                        .onTapGesture { readPosition = Double(Self.script[i].start); readAlong.jump(to: readPosition) }
                                         .id(i)
                                 }
                             }
@@ -251,8 +261,12 @@ struct CloneVoiceSettingsView: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .onChange(of: currentSentence) { _, i in withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(i, anchor: .center) } }
-                .onAppear { proxy.scrollTo(currentSentence, anchor: .center) }
+                // Sanft mitscrollen: aktueller Satz im oberen Drittel, damit das Folgende sichtbar bleibt –
+                // ohne harte Sprünge in die Mitte
+                .onChange(of: currentSentence) { _, i in
+                    withAnimation(.easeInOut(duration: 0.9)) { proxy.scrollTo(i, anchor: UnitPoint(x: 0.5, y: 0.3)) }
+                }
+                .onAppear { proxy.scrollTo(currentSentence, anchor: UnitPoint(x: 0.5, y: 0.3)) }
             }
         }
         .padding(14)
