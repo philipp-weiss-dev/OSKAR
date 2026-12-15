@@ -84,24 +84,30 @@ final class ReadAlong {
         }
     }
 
-    /// Letzte erkannte Wörter vorwärts im Text suchen (bis ~40 Wörter voraus, ein Stück zurück erlaubt).
+    /// Kleine Wörter, die überall vorkommen – taugen allein nicht als Anker.
+    private static let common: Set<String> = ["und", "ich", "du", "die", "der", "das", "den", "dem", "des", "ein", "eine", "einen",
+        "es", "ist", "in", "im", "zu", "mit", "wir", "uns", "so", "ja", "nein", "nicht", "noch", "dann", "auch", "wie", "was",
+        "mal", "da", "auf", "an", "am", "aus", "von", "fur", "sie", "er", "man", "mir", "dich", "mich", "schon", "jetzt", "nur", "aber"]
+
+    /// Letzte erkannte Wörter im Text suchen – nur vorwärts und nur mit sicherem Anker:
+    /// mindestens zwei aufeinanderfolgende Wörter, oder ein seltenes längeres Wort ganz in der Nähe.
+    /// Zurück geht es nie von selbst (nur per Klick), weit voraus auch nicht.
     private func match(_ heard: [String]) {
-        guard let last = heard.last, last.count >= 2 else { return }
-        let from = max(0, cursor - 6), to = min(words.count, cursor + 40)
-        guard from < to else { return }
+        guard let last = heard.last else { return }
+        let to = min(words.count, cursor + 15)
+        guard cursor < to else { return }
         var best: (index: Int, score: Int)?
-        for i in from..<to where words[i].word == last {
-            // Vorherige erkannte Wörter, die direkt davor im Text stehen, zählen mit
+        for i in cursor..<to where words[i].word == last {
             var score = 1
-            for (k, w) in heard.dropLast().reversed().enumerated() where i - k - 1 >= 0 && words[i - k - 1].word == w { score += 1 }
-            // Nähe zur bisherigen Stelle bevorzugen
-            let distance = abs(i - cursor)
-            if best == nil || score > best!.score || (score == best!.score && distance < abs(best!.index - cursor)) {
-                best = (i, score)
+            for (k, w) in heard.dropLast().reversed().enumerated() {
+                guard i - k - 1 >= 0, words[i - k - 1].word == w else { break }
+                score += 1
             }
+            let sure = score >= 2 || (last.count >= 6 && !Self.common.contains(last) && i - cursor <= 3)
+            guard sure else { continue }
+            if best == nil || score > best!.score { best = (i, score) }
         }
-        // Weit voraus nur mit Bestätigung durch ein weiteres Wort – sonst springt der Text bei häufigen Wörtern
-        guard let b = best, b.score >= 2 || b.index - cursor <= 6 else { return }
+        guard let b = best else { return }
         cursor = b.index + 1
         position = Double(words[b.index].offset)
         lastMatch = Date()

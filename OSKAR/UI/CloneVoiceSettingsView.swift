@@ -115,13 +115,8 @@ struct CloneVoiceSettingsView: View {
             if let r = recorder, recordStart != nil {
                 if showScript {
                     r.updateMeters()
-                    // Folgt die Spracherkennung gerade, bestimmt sie die Stelle; sonst grob nach Lautstärke weiterschätzen,
-                    // aber nie mehr als einen Satz vor der zuletzt erkannten Stelle
-                    let following = readAlong.lastMatch.map { now.timeIntervalSince($0) < 4 } ?? false
-                    if !following, r.averagePower(forChannel: 0) > -38 {
-                        let cap = readAlong.lastMatch == nil ? Double(Self.scriptLength) : readAlong.position + 90
-                        readPosition = min(readPosition + 0.25 * Self.charsPerSecond * 0.8, cap, Double(Self.scriptLength))
-                    }
+                    // Die Stelle bestimmt allein die Spracherkennung (ReadAlong) – keine Schätzung nach Lautstärke mehr,
+                    // die lief voraus und sprang
                 }
                 // Merken, wann welcher Stimmungs-Absatz gelesen wurde
                 let part = showScript ? Self.script[currentSentence].part : -1
