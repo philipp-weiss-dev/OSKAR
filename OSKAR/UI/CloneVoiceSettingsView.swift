@@ -254,7 +254,7 @@ struct CloneVoiceSettingsView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                         .contentShape(Rectangle())
                                         .onTapGesture { readPosition = Double(Self.script[i].start); readAlong.jump(to: readPosition) }
-                                        .id(i)
+                                        .id("satz-\(i)")
                                 }
                             }
                         }
@@ -264,9 +264,9 @@ struct CloneVoiceSettingsView: View {
                 // Sanft mitscrollen: aktueller Satz im oberen Drittel, damit das Folgende sichtbar bleibt –
                 // ohne harte Sprünge in die Mitte
                 .onChange(of: currentSentence) { _, i in
-                    withAnimation(.easeInOut(duration: 0.9)) { proxy.scrollTo(i, anchor: UnitPoint(x: 0.5, y: 0.3)) }
+                    withAnimation(.easeInOut(duration: 0.9)) { proxy.scrollTo("satz-\(i)", anchor: UnitPoint(x: 0.5, y: 0.3)) }
                 }
-                .onAppear { proxy.scrollTo(currentSentence, anchor: UnitPoint(x: 0.5, y: 0.3)) }
+                .onAppear { proxy.scrollTo("satz-\(currentSentence)", anchor: UnitPoint(x: 0.5, y: 0.3)) }
             }
         }
         .padding(14)
