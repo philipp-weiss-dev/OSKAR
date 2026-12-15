@@ -28,18 +28,60 @@ struct CloneVoice: Codable, Identifiable, Hashable {
     private static func save(_ list: [CloneVoice]) {
         try? JSONEncoder().encode(list).write(to: index, options: .atomic)
     }
+    #if DEBUG
+    /// Selbsttest: Stimme verwenden, ohne die gespeicherte Stimmwahl zu ändern.
+    static var testOverride: CloneVoice?
+    #endif
+
     static func voice(for tag: String) -> CloneVoice? {
+        #if DEBUG
+        if let v = testOverride { return v }
+        #endif
         guard tag.hasPrefix(prefix) else { return nil }
         let id = String(tag.dropFirst(prefix.count))
         return all().first { $0.id == id }
     }
 
-    /// Aufnahme oder Datei (WAV, M4A, MP3, AIFF …) übernehmen: Mono, 24 kHz, 16 Bit, höchstens 30 s, Stille vorn/hinten weg.
+    /// Höchstens so viel Material wird gespeichert (mehr bringt bei Chatterbox kaum noch etwas).
+    static let maxSeconds = 300
+
+    /// Aufnahme oder Datei (WAV, M4A, MP3, AIFF …) übernehmen: Mono, 24 kHz, 16 Bit, höchstens 5 min, Stille vorn/hinten weg.
     static func add(name: String, from source: URL) throws -> CloneVoice {
         let v = CloneVoice(id: UUID().uuidString, name: name.isEmpty ? "Eigene Stimme" : name, consentAt: Date())
         try normalize(source, to: v.file)
         save(all() + [v])
         return v
+    }
+
+    /// Weiteres Material an eine Stimme anhängen (mehr Material = stabilerer, ähnlicherer Klang).
+    static func append(_ v: CloneVoice, from source: URL) throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("oskar-voice-add.wav")
+        try normalize(source, to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let old = try AVAudioFile(forReading: v.file), add = try AVAudioFile(forReading: tmp)
+        let fmt = old.processingFormat
+        let gap = AVAudioFrameCount(fmt.sampleRate * 0.4)
+        let total = min(AVAudioFrameCount(old.length + add.length) + gap, AVAudioFrameCount(Double(maxSeconds) * fmt.sampleRate))
+        guard let a = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(old.length)),
+              let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(add.length)),
+              let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: total) else { throw AudioError(errorDescription: "Kein Speicher.") }
+        try old.read(into: a); try add.read(into: b)
+        let d = out.floatChannelData![0]
+        var n = 0
+        for i in 0..<Int(a.frameLength) where n < Int(total) { d[n] = a.floatChannelData![0][i]; n += 1 }
+        for _ in 0..<Int(gap) where n < Int(total) { d[n] = 0; n += 1 }
+        for i in 0..<Int(b.frameLength) where n < Int(total) { d[n] = b.floatChannelData![0][i]; n += 1 }
+        out.frameLength = AVAudioFrameCount(n)
+        let merged = v.file.deletingLastPathComponent().appendingPathComponent(v.id + "-merge.wav")
+        let file = try AVAudioFile(forWriting: merged, settings: old.fileFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        try file.write(from: out)
+        _ = try FileManager.default.replaceItemAt(v.file, withItemAt: merged)
+    }
+
+    /// Länge des gespeicherten Materials in Sekunden.
+    var seconds: Double {
+        guard let f = try? AVAudioFile(forReading: file) else { return 0 }
+        return Double(f.length) / f.processingFormat.sampleRate
     }
 
     static func remove(_ v: CloneVoice) {
@@ -82,7 +124,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
         while a < n, abs(s[a]) < gate { a += 1 }
         while b > a, abs(s[b]) < gate { b -= 1 }
         a = max(0, a - 2400); b = min(n - 1, b + 4800)
-        let length = min(b - a + 1, 30 * 24_000)
+        let length = min(b - a + 1, maxSeconds * 24_000)
         guard length >= 3 * 24_000 else { throw AudioError(errorDescription: "Zu kurz – bitte mindestens 5, besser 10–30 Sekunden.") }
         let gain = min(0.9 / peak, 4)
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 24_000, AVNumberOfChannelsKey: 1,
@@ -121,6 +163,20 @@ final class CloneVoiceServer {
     @ObservationIgnored private var pending = ""
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let token = UUID().uuidString
+    /// Gelernte Geschwindigkeit: Rechenzeit ≈ Faktor × (1,9 s + 0,022 s je Zeichen), Audio ≈ Sekunden je Zeichen.
+    @ObservationIgnored private var speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.65; case 5...7: 0.75; default: 1.0 }
+    @ObservationIgnored private(set) var secondsPerChar = 0.058
+
+    /// Ist die eigene Stimme gerade aktiv (gewählt und Server bereit)? Dann plant SpeechOutput lückenlos voraus.
+    var isActive: Bool { phase == .ready && CloneVoice.voice(for: Prefs.voiceID) != nil }
+
+    /// Geschätzte Rechenzeit für so viele Zeichen.
+    func estimateSeconds(chars: Int) -> Double { speedFactor * (1.9 + 0.022 * Double(chars)) }
+
+    /// Nach einem Wechsel der Klang-Feinheit neu einschätzen (weniger Schritte = schneller).
+    func qualityChanged() {
+        speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.65; case 5...7: 0.75; default: 1.0 }
+    }
 
     static var folder: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("OSKARVoice") }
     static var python: URL { folder.appendingPathComponent(".venv/bin/python") }
@@ -230,13 +286,29 @@ final class CloneVoiceServer {
         req.setValue(token, forHTTPHeaderField: "X-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": String(language.prefix(2)),
-                                   "exaggeration": Self.exaggeration(emotion), "cfg": 0.5]
+                                   "exaggeration": Self.exaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let t0 = Date()
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        lastMs = Int(Date().timeIntervalSince(t0) * 1000)
-        return Self.decodeWAV(data)
+        let took = Date().timeIntervalSince(t0)
+        lastMs = Int(took * 1000)
+        let buf = Self.decodeWAV(data)
+        // Mitlernen, wie schnell dieser Mac ist und wie lang die Stimme spricht
+        let chars = max(text.count, 1)
+        // Langsamer werden sofort übernehmen, schneller nur vorsichtig
+        // (nur aus normal langen Stücken lernen – kurze und der erste Satz einer neuen Stimme verzerren)
+        let measured = took / (1.9 + 0.022 * Double(chars))
+        if chars >= 30 {
+            speedFactor = min(3, max(0.4, measured > speedFactor ? 0.5 * speedFactor + 0.5 * measured : 0.8 * speedFactor + 0.2 * measured))
+        }
+        #if DEBUG
+        print("[OSKAR.Voice] \(chars) Zeichen: \(String(format: "%.2f", took)) s, Faktor \(String(format: "%.2f", speedFactor)), \(String(format: "%.3f", secondsPerChar)) s/Zeichen")
+        #endif
+        if let buf, chars >= 20 {
+            secondsPerChar = min(0.12, max(0.035, 0.7 * secondsPerChar + 0.3 * Double(buf.frameLength) / buf.format.sampleRate / Double(chars)))
+        }
+        return buf
     }
 
     #if DEBUG
@@ -256,6 +328,21 @@ final class CloneVoiceServer {
                 print("[OSKAR.Voice] \(e.rawValue): \(String(format: "%.2f", Date().timeIntervalSince(t0))) s → \(buf.map { String(format: "%.2f s Audio", Double($0.frameLength) / $0.format.sampleRate) } ?? "nil")")
                 if let buf, let out = SpeechOutput.convert(buf) { _ = out }
             }
+            // Lückenlos? Lange Antwort wie aus dem Sprachmodell streamen (leise abgespielt)
+            CloneVoice.testOverride = v
+            SpeechOutput.baseVolume = 0.05
+            let answer = "Gute Frage! [freude] Ich habe mal nachgeschaut. Der Teig muss jetzt etwa eine Stunde an einem warmen Ort gehen, am besten abgedeckt mit einem feuchten Tuch. In der Zwischenzeit kannst du die Füllung vorbereiten: Butter weich werden lassen, Zucker und Zimt mischen und die Arbeitsfläche leicht bemehlen. Wenn der Teig sein Volumen ungefähr verdoppelt hat, rollst du ihn rechteckig aus, etwa einen halben Zentimeter dick. Dann die Butter verstreichen, Zimtzucker darüber und von der langen Seite her aufrollen. [ruhe] Lass dir ruhig Zeit dabei, es muss nicht perfekt aussehen."
+            let speech = SpeechOutput.shared
+            speech.beginStream()
+            for word in answer.split(separator: " ", omittingEmptySubsequences: false) {
+                speech.appendStream(String(word) + " ")
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let t1 = Date()
+            await speech.finishStream()
+            print("[OSKAR.Voice] Antwort fertig gesprochen (\(String(format: "%.1f", Date().timeIntervalSince(t1))) s nach Textende)")
+            CloneVoice.testOverride = nil
+            SpeechOutput.baseVolume = 1
             try? FileManager.default.removeItem(at: v.file)
             server.stop()
             print("[OSKAR.Voice] fertig")
@@ -355,18 +442,57 @@ lock = threading.Lock()
 conds_cache = {}
 
 
+def _unit(v):
+    return v / (mx.linalg.norm(v) + 1e-8)
+
+
+def build_conds(ref, exaggeration):
+    """Viel Material nutzen: Chatterbox selbst nimmt nur 6–10 s als Vorlage. Bei längeren Aufnahmen wird
+    (1) das typischste 10-s-Fenster als Vorlage gewählt (Klang am nächsten am Durchschnitt, nicht leise),
+    (2) der Sprecher-Fingerabdruck beider Modellteile über das ganze Material gemittelt – stabilerer Klang."""
+    from mlx_audio.utils import load_audio, resample_audio
+    wav = load_audio(ref, sample_rate=RATE)
+    if wav.ndim == 2:
+        wav = wav.squeeze(0)
+    n, win, hop = wav.shape[0], 10 * RATE, 5 * RATE
+    if n <= 14 * RATE:
+        return model.prepare_conditionals(wav, RATE, exaggeration)
+    starts = list(range(0, n - win + 1, hop))
+    rms = [float(mx.sqrt(mx.mean(wav[s:s + win] ** 2))) for s in starts]
+    median = sorted(rms)[len(rms) // 2]
+    keep = [s for s, r in zip(starts, rms) if r >= 0.6 * median]
+    w16 = [resample_audio(wav[s:s + win], RATE, 16000) for s in keep]
+    ve = [_unit(model.ve.embeds_from_wavs([w], sample_rate=16000).mean(axis=0)) for w in w16]
+    mean_ve = _unit(mx.stack(ve).mean(axis=0))
+    scores = [float(mx.sum(v * mean_ve)) for v in ve]
+    order = sorted(range(len(keep)), key=lambda i: -scores[i])
+    best = order[0]
+    c = model.prepare_conditionals(wav[keep[best]:keep[best] + win], RATE, exaggeration)
+    c.t3.speaker_emb = mx.expand_dims(mean_ve * mx.linalg.norm(c.t3.speaker_emb), 0).astype(c.t3.speaker_emb.dtype)
+    if "embedding" in c.gen:
+        top = order[: min(8, len(order))]
+        xs = [model.s3gen.speaker_encoder.inference(mx.expand_dims(w16[i], 0)) for i in top]
+        x = mx.stack(xs).mean(axis=0)
+        ref_norm = mx.linalg.norm(c.gen["embedding"])
+        c.gen["embedding"] = (x / (mx.linalg.norm(x) + 1e-8) * ref_norm).astype(c.gen["embedding"].dtype)
+    mx.eval(c.t3.speaker_emb, *[v for v in c.gen.values() if isinstance(v, mx.array)])
+    print(f"[voice] Material {n / RATE:.0f} s, {len(keep)} Fenster, Vorlage ab {keep[best] / RATE:.0f} s", flush=True)
+    return c
+
+
 def conditionals(ref, exaggeration):
     key = (ref, os.path.getmtime(ref))
     c = conds_cache.get(key)
     if c is None:
-        c = model.prepare_conditionals(ref, RATE, exaggeration)
+        c = build_conds(ref, exaggeration)
         conds_cache.clear()  # nur die zuletzt genutzte Stimme warm halten
         conds_cache[key] = c
     return c
 
 
-def synth(text, ref, lang, exaggeration, cfg):
+def synth(text, ref, lang, exaggeration, cfg, steps=10):
     with lock:
+        model.s3gen.flow.n_timesteps = max(2, min(10, steps))
         conds = conditionals(ref, exaggeration) if ref else None
         parts = [r.audio for r in model.generate(text, conds=conds, exaggeration=exaggeration, cfg_weight=cfg,
                                                  lang_code=lang, verbose=False)]
@@ -402,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             t0 = time.time()
             wav = synth(req["text"], req.get("ref") or None, req.get("lang", "de"),
-                        float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)))
+                        float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)))
             print(f"[voice] {len(req['text'])} Zeichen in {time.time() - t0:.2f} s", flush=True)
             self._reply(200, wav, "audio/wav")
         except Exception as e:  # Fehler an OSKAR melden, Server bleibt stehen

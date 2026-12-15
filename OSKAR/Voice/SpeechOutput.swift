@@ -23,6 +23,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     private var engine: AVAudioEngine { AudioHub.shared.engine }
     private let player = AVAudioPlayerNode()
+    private var streamStarted = Date()
+    /// Nur für Selbsttests leiser stellbar.
+    static var baseVolume: Float = 1
     private var connected = false
     /// Einheitliches Wiedergabeformat – alle Stimmen werden darauf umgerechnet, damit nie neu verkabelt werden muss.
     static let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -139,7 +142,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         timeline = []
         soundAnnounced = false
         partsHanded = 0
-        player.volume = 1
+        player.volume = Self.baseVolume
+        streamStarted = Date()
         let t = token
         loop = Task { [weak self] in await self?.run(t) }
     }
@@ -268,11 +272,20 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
         var pending: Task<AVAudioPCMBuffer?, Never>?
         var pendingPart: Part?
+        var pendingStarted = Date()
+        // Eigene Stimme rechnet langsamer als Echtzeit-Stimmen: erst losspielen, wenn das Vorausberechnete reicht,
+        // damit mitten in der Antwort keine Lücke entsteht (siehe gaplessReady)
+        var held: [(Part, AVAudioPCMBuffer)] = []
+        func flush() {
+            for (p, b) in held { enqueue(p, b, token: t) }
+            held = []
+        }
 
         while token == t {
             if pending == nil {
                 guard let part = nextPart() else {
                     if streamFinished && rawCursorAtEnd { break }
+                    flush()
                     await withCheckedContinuation { c in textWaiter = c }
                     continue
                 }
@@ -282,16 +295,25 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 pendingPart = part
                 pending = render(part)
+                pendingStarted = Date()
             }
             guard let task = pending, let part = pendingPart else { break }
             let buf = await task.value
             guard token == t else { return }
             pending = nil; pendingPart = nil
             // Nächstes Stück schon berechnen, während dieses läuft
-            if let next = nextPart() { pendingPart = next; pending = render(next) }
+            if let next = nextPart() { pendingPart = next; pending = render(next); pendingStarted = Date() }
             if let buf {
+                #if os(macOS)
+                if CloneVoiceServer.shared.isActive, played >= scheduled || !held.isEmpty {
+                    held.append((part, buf))
+                    if gaplessReady(held: held.map(\.1), pending: pendingPart, since: pendingStarted) { flush() }
+                    continue
+                }
+                #endif
                 enqueue(part, buf, token: t)
             } else if !part.isClip {
+                flush()
                 // Rendern ging nicht → Apple-Stimme direkt (ohne Lückenlosigkeit, aber hörbar)
                 await waitForPlayback(t)
                 guard token == t else { return }
@@ -299,12 +321,42 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             }
         }
         guard token == t else { return }
+        flush()
         await waitForPlayback(t)
         guard token == t else { return }
         loop = nil
         finish()
         streamDone?.resume(); streamDone = nil
     }
+
+    #if os(macOS)
+    /// Reicht das schon fertige Audio, damit alles Weitere rechtzeitig fertig wird? Simuliert die Reihe der noch zu
+    /// rechnenden Stücke (das laufende plus der noch ungesprochene Text) gegen die Abspielzeit.
+    private func gaplessReady(held: [AVAudioPCMBuffer], pending: Part?, since: Date) -> Bool {
+        let server = CloneVoiceServer.shared
+        var playEnd = held.reduce(0) { $0 + Double($1.frameLength) / $1.format.sampleRate }
+        var chunks: [Int] = []
+        if let p = pending, !p.plain.isEmpty { chunks.append(p.plain.count) }
+        let rest = String(raw[(rawCursor ?? raw.startIndex)...])
+            .replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines).count
+        var r = rest
+        while r > 0 { let c = min(r, Self.cloneChunk); chunks.append(c); r -= c }
+        #if DEBUG
+        defer { print("[OSKAR.Speech] Vorlauf \(String(format: "%.1f", held.reduce(0) { $0 + Double($1.frameLength) / $1.format.sampleRate })) s, Stücke \(chunks)") }
+        #endif
+        var clock = -Date().timeIntervalSince(since)
+        for c in chunks {
+            // 20 % Sicherheitsaufschlag – die Rechenzeit schwankt, wenn der Mac nebenher arbeitet
+            clock += server.estimateSeconds(chars: c) * 1.2
+            if clock - playEnd > -0.2 { return false }
+            playEnd += server.secondsPerChar * Double(c) + 0.15
+        }
+        return true
+    }
+    #endif
+    /// Stückgröße für die eigene Stimme: kurz genug, dass das nächste Stück fertig ist, bevor das laufende endet.
+    static let cloneChunk = 160
 
     private var rawCursorAtEnd: Bool { (rawCursor ?? raw.startIndex) >= raw.endIndex || muted }
 
@@ -357,7 +409,15 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
         let available = stable[start...]
         let first = partsHanded == 0
-        guard let end = Self.cut(available, first: first, finished: streamFinished) else { return nil }
+        #if os(macOS)
+        let clone = CloneVoiceServer.shared.isActive
+        #else
+        let clone = false
+        #endif
+        // Eigene Stimme: jeder Aufruf kostet ~2 s Grundzeit – kurze Sätze am Anfang zusammenfassen
+        guard let end = Self.cut(available, first: first, finished: streamFinished,
+                                 limit: clone && !first ? (partsHanded == 1 ? 100 : Self.cloneChunk) : nil,
+                                 minSentence: clone ? 50 : 12, clauseCut: clone) else { return nil }
         rawCursor = end
         let piece = String(available[..<end])
         if piece.contains(Emotion.silentMarker) { muted = true }
@@ -381,8 +441,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
-    static func cut(_ text: Substring, first: Bool, finished: Bool) -> String.Index? {
-        let limit = first ? 160 : 320
+    static func cut(_ text: Substring, first: Bool, finished: Bool, limit: Int? = nil, minSentence: Int = 12, clauseCut: Bool = false) -> String.Index? {
+        let limit = limit ?? (first ? 160 : 320)
         var lastEnd: String.Index?
         var clause: String.Index?
         var count = 0
@@ -407,11 +467,13 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 lastEnd = next
             } else if ".!?…".contains(c), atBreak {
                 // Mindestlänge: „Okay.“ allein klingt abgehackt – an den nächsten Satz hängen, wenn der schon da ist
-                if count >= 12 || next == text.endIndex { lastEnd = next }
+                if count >= minSentence || next == text.endIndex { lastEnd = next }
             } else if ",;:–—".contains(c), atBreak, count >= 40 {
                 clause = next
             }
             if let e = lastEnd, count >= limit { return withPause(e) }
+            // Eigene Stimme: sehr langen Satz am Komma teilen, damit kein Stück zu lange rechnet
+            if clauseCut, lastEnd == nil, let c = clause, count >= limit { return c }
             if first, let e = lastEnd { return withPause(e) }
             i = next
         }
@@ -507,6 +569,12 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             return
         }
         let index = timeline.count
+        #if DEBUG
+        if scheduled == played {
+            let since = String(format: "%.2f", Date().timeIntervalSince(streamStarted))
+            print(timeline.isEmpty ? "[OSKAR.Speech] Start nach \(since) s" : "[OSKAR.Speech] LÜCKE vor „\(part.plain.prefix(30))“ (\(since) s)")
+        }
+        #endif
         if !part.isClip { timeline.append((part.plain, Double(buf.frameLength) / buf.format.sampleRate, nil)) }
         if scheduled == played { begin(part, buf, timelineIndex: part.isClip ? nil : index) }
         else { queued.append((part, buf)); queuedIndex.append(part.isClip ? nil : index) }

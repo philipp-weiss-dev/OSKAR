@@ -125,6 +125,11 @@ enum Prefs {
         get { d.string(forKey: "voiceID") ?? "" }
         set { d.set(newValue, forKey: "voiceID") }
     }
+    /// Eigene Stimme: Feinheit des Klangs (Rechenschritte, 4 = schnell, 6 = ausgewogen, 10 = fein).
+    static var cloneVoiceSteps: Int {
+        get { d.object(forKey: "cloneVoiceSteps") as? Int ?? 6 }
+        set { d.set(newValue, forKey: "cloneVoiceSteps") }
+    }
     /// Grund-Sprechtempo (1.0 = normal). Emotionen variieren davon ausgehend nur leicht.
     static var speechRate: Double {
         get { (d.object(forKey: "speechRate") as? Double).map { min(1.5, max(0.7, $0)) } ?? 1.0 }
