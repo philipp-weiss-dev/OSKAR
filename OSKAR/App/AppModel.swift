@@ -1485,6 +1485,10 @@ final class AppModel {
 
     /// Gesprächsmodus: hören → antworten → wieder hören, ohne Antippen. Während OSKAR spricht, kann man
     /// dazwischenreden. Endet mit „Danke, das war's“ oder nach zweimal Stille.
+    /// Im Gespräch zuhören in der Sprache, in der OSKAR zuletzt geantwortet hat – wechselt man die Sprache
+    /// („let's speak English“), antwortet OSKAR in der neuen Sprache und hört danach auch so zu.
+    var listenLanguage: String { SpeechOutput.lastReplyLanguage ?? Prefs.language }
+
     func startConversation() {
         guard !voiceMode else { return }
         #if os(macOS)
@@ -1503,6 +1507,7 @@ final class AppModel {
         }
         #endif
         voiceMode = true
+        SpeechOutput.lastReplyLanguage = nil
         SpeechOutput.shared.conversationAudio = true
         // Engine mit Echounterdrückung bleibt fürs ganze Gespräch an – sonst kostet jeder Neustart Zeit
         if AudioHub.shared.voiceProcessing { try? AudioHub.shared.use("conversation") }
@@ -1624,7 +1629,7 @@ final class AppModel {
                         SpeechOutput.shared.playBackchannel(clip)
                     }
                     hearing = true; isListening = true
-                    heard = try await SpeechInput.shared.listen(language: simulation?.language ?? Prefs.language, silence: 1.2,
+                    heard = try await SpeechInput.shared.listen(language: simulation?.language ?? listenLanguage, silence: 1.2,
                                                                 takeoverAfter: simulation != nil ? 30 : 45)
                     hearing = false; isListening = false
                     // OSKAR hat nach langem Monolog das Wort ergriffen → die Rolle darf einhaken
@@ -1766,7 +1771,7 @@ final class AppModel {
         }
         defer { monitor.cancel(); hearing = false }
         do {
-            let heard = try await SpeechInput.shared.listen(language: simulation?.language ?? Prefs.language, silence: 1.3, bargeIn: true)
+            let heard = try await SpeechInput.shared.listen(language: simulation?.language ?? listenLanguage, silence: 1.3, bargeIn: true)
             return triggered ? Self.stripEcho(heard, spoken: SpeechOutput.shared.spokenText) : nil
         } catch {
             return nil

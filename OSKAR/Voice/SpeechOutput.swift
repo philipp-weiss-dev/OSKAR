@@ -74,7 +74,12 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var isClip = false
         /// Ausdrückliche Sprechpause danach („[pause 400]“) in Millisekunden – ersetzt die übliche Satzpause.
         var pauseAfter: Int? = nil
+        /// Sprache dieses Stücks (BCP 47) – je Stück erkannt, damit OSKAR mitten in der Antwort wechseln kann.
+        var language: String? = nil
     }
+
+    /// Sprache der zuletzt gesprochenen Antwort – der Gesprächsmodus hört danach in dieser Sprache zu.
+    static var lastReplyLanguage: String?
 
     override init() {
         super.init()
@@ -432,12 +437,14 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             if let pause { return Part(plain: "", emotion: nil, marks: [], isClip: true, pauseAfter: pause) }
             return nextPart()
         }
-        if language == nil { language = Self.detectLanguage(plain) }
+        // Sprache je Stück: kurze Stücke („Okay.“) behalten die bisherige, längere werden neu erkannt
+        let partLanguage = plain.count >= 20 || language == nil ? Self.detectLanguage(plain, fallback: language) : language!
+        language = partLanguage
         partsHanded += 1
         handedPlain += (handedPlain.isEmpty ? "" : " ") + plain
         lastPlain = handedPlain
         let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
-        return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause)
+        return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause, language: partLanguage)
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
@@ -487,7 +494,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     // MARK: Rendern
 
     private func render(_ part: Part) -> Task<AVAudioPCMBuffer?, Never> {
-        let lang = language ?? "de-DE"
+        let lang = part.language ?? language ?? Prefs.language
         return Task { @MainActor in
             if part.plain.isEmpty, let ms = part.pauseAfter { return Self.silence(ms) }
             let buf = await self.synthesize(part.plain, emotion: part.emotion, language: lang)
@@ -540,7 +547,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Rückfall: Apple-Stimme direkt sprechen (wenn das Rendern in Puffer nicht geht).
     private func speakDirect(_ part: Part) async {
-        let lang = language ?? "de-DE"
+        let lang = part.language ?? language ?? Prefs.language
         let spoken = lang.hasPrefix("de") ? Anglicisms.apply(part.plain) : part.plain
         let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
         u.voice = Self.bestVoice(for: lang)
@@ -636,6 +643,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     private func finish() {
         let spoke = soundAnnounced || scheduled > 0
+        if handedPlain.count >= 15 { Self.lastReplyLanguage = Self.detectLanguage(handedPlain, fallback: language) }
         handedPlain = ""
         AudioHub.shared.release("speech")
         #if os(iOS)
@@ -766,11 +774,29 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     }
 
 
-    static func detectLanguage(_ text: String) -> String {
+    /// Sprachen, die OSKAR beim Sprechen erkennt (die eigene Stimme kann alle; Apple-Stimmen, soweit installiert).
+    static let languages: [NLLanguage: String] = [
+        .german: "de-DE", .english: "en-US", .french: "fr-FR", .spanish: "es-ES", .italian: "it-IT", .dutch: "nl-NL",
+        .polish: "pl-PL", .portuguese: "pt-PT", .swedish: "sv-SE", .danish: "da-DK", .norwegian: "nb-NO",
+        .finnish: "fi-FI", .turkish: "tr-TR", .russian: "ru-RU", .greek: "el-GR",
+    ]
+
+    /// Sprache eines Textes. Deutsch/Englisch werden direkt verglichen; andere Sprachen nur bei längerem Text und
+    /// klarer Erkennung – sonst verwechselt ein deutscher Satz mit Fremdwörtern schnell die Sprache.
+    static func detectLanguage(_ text: String, fallback: String? = nil) -> String {
         let r = NLLanguageRecognizer()
-        r.languageConstraints = [.german, .english]
+        r.languageConstraints = Array(languages.keys)
         r.processString(text)
-        return r.dominantLanguage == .english ? "en-US" : "de-DE"
+        let hyp = r.languageHypotheses(withMaximum: 4)
+        if let (best, p) = hyp.max(by: { $0.value < $1.value }), best != .german, best != .english,
+           p >= 0.85, text.count >= 25, let code = languages[best] {
+            return code
+        }
+        let de = hyp[.german] ?? 0, en = hyp[.english] ?? 0
+        if de == 0 && en == 0 { return fallback ?? Prefs.language }
+        // Knapp: lieber bei der bisherigen Sprache bleiben
+        if abs(de - en) < 0.15, let fallback, fallback.hasPrefix("de") || fallback.hasPrefix("en") { return fallback }
+        return en > de ? "en-US" : "de-DE"
     }
 
     /// Roboterhafte Stimmen (Eloquence wie „Eddy“, „Grandpa“ u. ä.) und Spaßstimmen nie automatisch wählen.

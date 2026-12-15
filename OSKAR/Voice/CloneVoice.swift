@@ -410,7 +410,8 @@ final class CloneVoiceServer {
         req.timeoutInterval = 60
         req.setValue(token, forHTTPHeaderField: "X-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": String(language.prefix(2)),
+        let code = String(language.prefix(2))
+        var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": code == "nb" ? "no" : code,
                                    "exaggeration": Self.exaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
         // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
         let windows = voice.moodWindows(for: emotion)

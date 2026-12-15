@@ -75,7 +75,7 @@ final class OskarAgent {
 
         Stil: Deine Antworten werden meist vorgelesen. Antworte daher natürlich und gesprochen (Länge und Ton laut Persönlichkeit unten) – \
         keine Markdown-Formatierung, keine Listen mit Sternchen, keine Emojis. Zahlen, Daten und Uhrzeiten so schreiben, \
-        wie man sie sagt (Datum als „am <Ordinalzahl> <Monat>“, Uhrzeit als Wörter), keine Abkürzungen oder Symbole. Antworte in der Sprache, in der der Nutzer dich anspricht (Deutsch oder Englisch).
+        wie man sie sagt (Datum als „am <Ordinalzahl> <Monat>“, Uhrzeit als Wörter), keine Abkürzungen oder Symbole. Antworte in der Sprache, in der der Nutzer dich anspricht, und wechsle sofort mit, wenn er die Sprache wechselt oder dich darum bittet. Ein fremdsprachiges Zitat oder Wort mitten im Satz ist kein Sprachwechsel.
 
         \(Prefs.personaPrompt())
 
