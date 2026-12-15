@@ -19,6 +19,13 @@ struct CloneVoiceSettingsView: View {
     @State private var addRecording: CloneVoice?
     @State private var error: String?
     @State private var tick = Date()
+    @State private var showScript = false
+    /// Wie weit im Beispieltext vorgelesen wurde (Zeichen) – wächst, solange ins Mikrofon gesprochen wird.
+    @State private var readPosition: Double = 0
+    /// Wann (Sekunden in der laufenden Aufnahme) welcher Absatz des Beispieltexts dran war; -1 = Popup zu, frei gesprochen.
+    @State private var moodLog: [(time: Double, part: Int)] = []
+    /// Stimmungs-Abschnitte der letzten Aufnahme, bis daraus eine Stimme angelegt wird.
+    @State private var recordedMoods: [CloneVoice.MoodMark] = []
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -47,7 +54,7 @@ struct CloneVoiceSettingsView: View {
                             .foregroundStyle(selected == v.tag ? Color.accentColor : .secondary)
                         VStack(alignment: .leading) {
                             Text(v.name)
-                            Text("\(Self.duration(v.seconds)) Material · Einverständnis bestätigt am \(v.consentAt.formatted(date: .abbreviated, time: .omitted))")
+                            Text("\(Self.duration(v.seconds)) Material\(Self.moodSummary(v)) · Einverständnis bestätigt am \(v.consentAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -69,9 +76,6 @@ struct CloneVoiceSettingsView: View {
 
             Section {
                 TextField("Name der Stimme", text: $name)
-                Text(CloneVoice.readingText)
-                    .font(.callout).padding(10)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
                 HStack {
                     if let start = recordStart {
                         Button { stopRecording() } label: { Label("Stopp", systemImage: "stop.circle.fill") }
@@ -86,19 +90,37 @@ struct CloneVoiceSettingsView: View {
                             Button("Anhören") { NSSound(contentsOf: recorded, byReference: true)?.play() }
                         }
                     }
+                    Spacer()
+                    Button { showScript.toggle() } label: { Image(systemName: "questionmark.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Beispieltext zum Vorlesen – mit Stimmungen, läuft beim Sprechen mit")
+                        .popover(isPresented: $showScript, arrowEdge: .trailing) { scriptPopover }
                 }
                 Toggle("Das ist meine eigene Stimme, oder die Person hat mir erlaubt, ihre Stimme so zu verwenden.", isOn: $consent)
                 Button("Stimme anlegen") { create() }
                     .disabled(!consent || recorded == nil || recordStart != nil)
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             } header: { Text("Neue Stimme") } footer: {
-                Text("Lies den Text oben in ruhiger Umgebung natürlich vor (mindestens 10 Sekunden) – oder wähle eine saubere Aufnahme ohne Musik und mit nur einer Person. Mehr Material (bis 5 Minuten, verschiedene Stimmungen) macht den Klang stabiler und ähnlicher: über „Material +“ jederzeit anhängen. Stimmen anderer nur mit deren Einverständnis, keine Promis.")
+                Text("Sprich in ruhiger Umgebung natürlich, was du willst (mindestens 10 Sekunden) – oder wähle eine saubere Aufnahme ohne Musik und mit nur einer Person. Einen Beispieltext mit verschiedenen Stimmungen gibt es über das Fragezeichen. Mehr Material (bis 5 Minuten, verschiedene Stimmungen) macht den Klang stabiler und ähnlicher: über „Material +“ jederzeit anhängen. Stimmen anderer nur mit deren Einverständnis, keine Promis.")
             }
         }
         .formStyle(.grouped)
         .navigationTitle("Eigene Stimmen")
         .onReceive(timer) { now in
             tick = now
+            // Beispieltext mitlaufen lassen, solange gesprochen wird (Pausen halten ihn an)
+            // Nur bei offenem Popup – frei Gesprochenes bekommt keine Stimmung.
+            if let r = recorder, recordStart != nil {
+                if showScript {
+                    r.updateMeters()
+                    if r.averagePower(forChannel: 0) > -38 {
+                        readPosition = min(readPosition + 0.25 * Self.charsPerSecond, Double(Self.scriptLength))
+                    }
+                }
+                // Merken, wann welcher Stimmungs-Absatz gelesen wurde
+                let part = showScript ? Self.script[currentSentence].part : -1
+                if moodLog.last?.part != part { moodLog.append((r.currentTime, part)) }
+            }
             if let start = recordStart, now.timeIntervalSince(start) >= Double(CloneVoice.maxSeconds) { stopRecording() }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
@@ -106,7 +128,7 @@ struct CloneVoiceSettingsView: View {
                 addingTo = nil
                 appendMaterial(v, url)
             } else if case .success(let url) = result {
-                recorded = url
+                recorded = url; recordedMoods = []
                 if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
             }
         }
@@ -123,6 +145,10 @@ struct CloneVoiceSettingsView: View {
                 guard ok else { error = "Kein Zugriff aufs Mikrofon (Systemeinstellungen → Datenschutz → Mikrofon)."; return }
                 do {
                     let r = try AVAudioRecorder(url: url, settings: settings)
+                    r.isMeteringEnabled = true
+                    // Neue Stimme: Beispieltext von vorn; beim Anhängen dort weiterlesen, wo man war
+                    if addRecording == nil { readPosition = 0 }
+                    moodLog = []
                     guard r.record() else { error = "Aufnahme ließ sich nicht starten."; return }
                     recorder = r; recordStart = Date(); if addRecording == nil { recorded = nil }
                 } catch { self.error = error.localizedDescription }
@@ -132,17 +158,121 @@ struct CloneVoiceSettingsView: View {
 
     private func stopRecording() {
         guard let r = recorder else { return }
+        let moods = Self.moodMarks(moodLog, until: r.currentTime)
         r.stop()
-        recorder = nil; recordStart = nil
-        if let v = addRecording { addRecording = nil; appendMaterial(v, r.url) } else { recorded = r.url }
+        recorder = nil; recordStart = nil; moodLog = []
+        if let v = addRecording { addRecording = nil; appendMaterial(v, r.url, moods: moods) }
+        else { recorded = r.url; recordedMoods = moods }
     }
 
-    private func appendMaterial(_ v: CloneVoice, _ url: URL) {
+    /// Mitschrift der Absätze → Stimmungs-Abschnitte (Absätze ohne passende OSKAR-Emotion und Freies fallen weg).
+    private static func moodMarks(_ log: [(time: Double, part: Int)], until end: Double) -> [CloneVoice.MoodMark] {
+        log.enumerated().compactMap { i, entry in
+            guard entry.part >= 0, let e = CloneVoice.readingParts[entry.part].emotion else { return nil }
+            let stop = i + 1 < log.count ? log[i + 1].time : end
+            return stop - entry.time >= 2 ? CloneVoice.MoodMark(start: entry.time, end: stop, emotion: e.rawValue) : nil
+        }
+    }
+
+    private func appendMaterial(_ v: CloneVoice, _ url: URL, moods: [CloneVoice.MoodMark] = []) {
         do {
-            try CloneVoice.append(v, from: url)
+            try CloneVoice.append(v, from: url, moods: moods)
             voices = CloneVoice.all(); error = nil
             // Server rechnet die Stimme beim nächsten Satz neu (Datei hat sich geändert)
         } catch { self.error = error.localizedDescription }
+    }
+
+    /// „ · 6 Stimmungen“, wenn Stimmungs-Abschnitte gemerkt sind.
+    private static func moodSummary(_ v: CloneVoice) -> String {
+        let n = Set(v.moods.map(\.emotion)).subtracting(["neutral"]).count
+        return n == 0 ? "" : " · \(n) Stimmung\(n == 1 ? "" : "en")"
+    }
+
+    // MARK: - Beispieltext (Popup)
+
+    /// Satz des Beispieltexts mit Absatz und Startposition (Zeichen) – für den Mitlauf.
+    private struct ScriptSentence { let part: Int; let text: String; let start: Int }
+    private static let script: [ScriptSentence] = {
+        var out: [ScriptSentence] = [], pos = 0
+        for (p, part) in CloneVoice.readingParts.enumerated() {
+            for s in part.sentences { out.append(ScriptSentence(part: p, text: s, start: pos)); pos += s.count + 1 }
+        }
+        return out
+    }()
+    private static let scriptLength = script.last.map { $0.start + $0.text.count } ?? 0
+    /// Gemütliches Vorlesetempo, gezählt nur während gesprochen wird.
+    private static let charsPerSecond = 14.0
+
+    private var currentSentence: Int {
+        Self.script.lastIndex { Double($0.start) <= readPosition } ?? 0
+    }
+
+    private var scriptPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Beispieltext", systemImage: "text.quote").font(.headline)
+                Text("nur ein Vorschlag").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if let start = recordStart {
+                    Text(Self.duration(tick.timeIntervalSince(start))).monospacedDigit().foregroundStyle(.secondary)
+                    Button { stopRecording() } label: { Label("Stopp", systemImage: "stop.circle.fill") }.tint(.red)
+                } else {
+                    Button { startRecording() } label: { Label("Aufnehmen", systemImage: "mic.circle") }
+                }
+            }
+            Text("Jeder Absatz hat eine Stimmung – sprich sie hörbar, gern etwas übertrieben. Solange dieses Fenster offen ist, merkt sich OSKAR, welche Stelle der Aufnahme welche Stimmung hat, und spricht später traurige, fröhliche oder ruhige Antworten aus genau diesen Stellen. Der Text läuft mit, während du sprichst; hängt er hinterher oder ist er voraus, klick auf den Satz, bei dem du bist.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(Array(CloneVoice.readingParts.enumerated()), id: \.offset) { p, part in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text(part.mood).font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 7).padding(.vertical, 2)
+                                        .background(Self.moodColor(part.mood).opacity(0.2), in: Capsule())
+                                        .foregroundStyle(Self.moodColor(part.mood))
+                                    Text(part.hint).font(.caption).foregroundStyle(.secondary)
+                                }
+                                ForEach(Self.script.indices.filter { Self.script[$0].part == p }, id: \.self) { i in
+                                    let current = recordStart != nil || readPosition > 0 ? i == currentSentence : false
+                                    Text(Self.script[i].text)
+                                        .font(.title3)
+                                        .foregroundStyle(i < currentSentence ? .secondary : .primary)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(current ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { readPosition = Double(Self.script[i].start) }
+                                        .id(i)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .onChange(of: currentSentence) { _, i in withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(i, anchor: .center) } }
+                .onAppear { proxy.scrollTo(currentSentence, anchor: .center) }
+            }
+        }
+        .padding(14)
+        .frame(width: 500, height: 460)
+    }
+
+    private static func moodColor(_ mood: String) -> Color {
+        switch mood {
+        case "überrascht": .orange
+        case "ruhig", "erzählend": .teal
+        case "verträumt": .indigo
+        case "begeistert": .pink
+        case "neugierig": .purple
+        case "fröhlich": .yellow
+        case "besorgt": .brown
+        case "traurig": .blue
+        case "genervt": .red
+        case "herzlich": .mint
+        default: .gray
+        }
     }
 
     static func duration(_ s: Double) -> String {
@@ -153,10 +283,10 @@ struct CloneVoiceSettingsView: View {
     private func create() {
         guard let source = recorded else { return }
         do {
-            let v = try CloneVoice.add(name: name, from: source)
+            let v = try CloneVoice.add(name: name, from: source, moods: recordedMoods)
             voices = CloneVoice.all()
             selected = v.tag
-            name = ""; consent = false; recorded = nil; error = nil
+            name = ""; consent = false; recorded = nil; recordedMoods = []; error = nil
         } catch { self.error = error.localizedDescription }
     }
 }

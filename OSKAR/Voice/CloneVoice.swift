@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// Eigene Stimmen: Referenzaufnahmen (10–30 s), aus denen der lokale Stimm-Server (Chatterbox über mlx-audio) klont.
+/// Eigene Stimmen: Referenzaufnahmen (10 s bis 5 min), aus denen der lokale Stimm-Server (Chatterbox über mlx-audio) klont.
 /// Gespeichert unter Application Support/OSKAR/Voices – nichts verlässt den Mac.
 struct CloneVoice: Codable, Identifiable, Hashable {
     var id: String
@@ -46,22 +46,27 @@ struct CloneVoice: Codable, Identifiable, Hashable {
     static let maxSeconds = 300
 
     /// Aufnahme oder Datei (WAV, M4A, MP3, AIFF …) übernehmen: Mono, 24 kHz, 16 Bit, höchstens 5 min, Stille vorn/hinten weg.
-    static func add(name: String, from source: URL) throws -> CloneVoice {
+    /// `moods`: Stimmungs-Abschnitte der Aufnahme (Zeiten in der Rohaufnahme), z. B. aus dem mitlaufenden Beispieltext.
+    static func add(name: String, from source: URL, moods: [MoodMark] = []) throws -> CloneVoice {
         let v = CloneVoice(id: UUID().uuidString, name: name.isEmpty ? "Eigene Stimme" : name, consentAt: Date())
-        try normalize(source, to: v.file)
+        let cut = try normalize(source, to: v.file)
+        v.saveMoods(MoodMark.shift(moods, by: -cut.trimmed, limit: cut.length))
         save(all() + [v])
         return v
     }
 
     /// Weiteres Material an eine Stimme anhängen (mehr Material = stabilerer, ähnlicherer Klang).
-    static func append(_ v: CloneVoice, from source: URL) throws {
+    static func append(_ v: CloneVoice, from source: URL, moods: [MoodMark] = []) throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("oskar-voice-add.wav")
-        try normalize(source, to: tmp)
+        let cut = try normalize(source, to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
         let old = try AVAudioFile(forReading: v.file), add = try AVAudioFile(forReading: tmp)
         let fmt = old.processingFormat
         let gap = AVAudioFrameCount(fmt.sampleRate * 0.4)
         let total = min(AVAudioFrameCount(old.length + add.length) + gap, AVAudioFrameCount(Double(maxSeconds) * fmt.sampleRate))
+        // Stimmungs-Abschnitte des neuen Stücks liegen hinter dem alten Material und der Pause
+        let offset = (Double(old.length) + Double(gap)) / fmt.sampleRate - cut.trimmed
+        let added = MoodMark.shift(moods, by: offset, limit: Double(total) / fmt.sampleRate)
         guard let a = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(old.length)),
               let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(add.length)),
               let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: total) else { throw AudioError(errorDescription: "Kein Speicher.") }
@@ -76,6 +81,59 @@ struct CloneVoice: Codable, Identifiable, Hashable {
         let file = try AVAudioFile(forWriting: merged, settings: old.fileFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         try file.write(from: out)
         _ = try FileManager.default.replaceItemAt(v.file, withItemAt: merged)
+        if !added.isEmpty { v.saveMoods(v.moods + added) }
+    }
+
+    // MARK: - Stimmungs-Abschnitte
+
+    /// Ein Stück des Materials, das in einer bestimmten Stimmung gesprochen wurde (Sekunden im gespeicherten Material).
+    struct MoodMark: Codable, Hashable {
+        var start: Double
+        var end: Double
+        var emotion: String
+
+        /// Zeiten verschieben (Zuschnitt, Anhängen) und auf das Material begrenzen; zu Kurzes fällt weg.
+        static func shift(_ marks: [MoodMark], by delta: Double, limit: Double) -> [MoodMark] {
+            marks.compactMap { m in
+                let a = max(0, m.start + delta), b = min(limit, m.end + delta)
+                return b - a >= 2 ? MoodMark(start: a, end: b, emotion: m.emotion) : nil
+            }
+        }
+    }
+
+    private var moodsFile: URL { Self.folder.appendingPathComponent(id + ".moods.json") }
+
+    /// Gemerkte Stimmungs-Abschnitte dieser Stimme (leer bei Dateien oder frei Gesprochenem).
+    var moods: [MoodMark] {
+        guard let data = try? Data(contentsOf: moodsFile) else { return [] }
+        return (try? JSONDecoder().decode([MoodMark].self, from: data)) ?? []
+    }
+
+    func saveMoods(_ marks: [MoodMark]) {
+        if marks.isEmpty { try? FileManager.default.removeItem(at: moodsFile); return }
+        try? JSONEncoder().encode(marks).write(to: moodsFile, options: .atomic)
+    }
+
+    /// Ähnliche Stimmungen, falls für die gewünschte nichts eingesprochen wurde.
+    private static let moodNeighbors: [Emotion: [Emotion]] = [
+        .freude: [.begeistert], .begeistert: [.freude, .ueberrascht], .ueberrascht: [.begeistert, .neugierig],
+        .neugierig: [.ueberrascht], .ruhe: [.zuneigung], .zuneigung: [.ruhe], .besorgt: [.traurig], .traurig: [.besorgt],
+    ]
+
+    /// Abschnitte, aus denen der Stimm-Server die Vorlage für diese Emotion wählen soll – als [[Start, Ende]] in Sekunden.
+    /// Die Grenzen sind geschätzt (Mitlauf nach Sprechtempo), daher an beiden Enden etwas eingerückt.
+    /// Leer bei neutral oder ohne passendes Material – dann nimmt der Server das typischste Stück.
+    func moodWindows(for emotion: Emotion?) -> [[Double]] {
+        guard let emotion, emotion != .neutral else { return [] }
+        let marks = moods
+        for e in [emotion] + (Self.moodNeighbors[emotion] ?? []) {
+            let w = marks.filter { $0.emotion == e.rawValue }.compactMap { m -> [Double]? in
+                let a = m.start + 0.8, b = m.end - 0.8
+                return b - a >= 3 ? [a, b] : nil
+            }
+            if !w.isEmpty { return w }
+        }
+        return []
     }
 
     /// Länge des gespeicherten Materials in Sekunden.
@@ -86,6 +144,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
 
     static func remove(_ v: CloneVoice) {
         try? FileManager.default.removeItem(at: v.file)
+        v.saveMoods([])
         save(all().filter { $0.id != v.id })
     }
 
@@ -93,7 +152,9 @@ struct CloneVoice: Codable, Identifiable, Hashable {
         let errorDescription: String?
     }
 
-    static func normalize(_ source: URL, to target: URL) throws {
+    /// Liefert, wie viel vorn abgeschnitten wurde und wie lang das Ergebnis ist (Sekunden) – für die Stimmungs-Abschnitte.
+    @discardableResult
+    static func normalize(_ source: URL, to target: URL) throws -> (trimmed: Double, length: Double) {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
         let input = try AVAudioFile(forReading: source)
@@ -101,7 +162,8 @@ struct CloneVoice: Codable, Identifiable, Hashable {
         guard let converter = AVAudioConverter(from: input.processingFormat, to: mono) else {
             throw AudioError(errorDescription: "Dieses Audioformat kann ich nicht lesen.")
         }
-        let frames = AVAudioFrameCount(min(input.length, AVAudioFramePosition(input.processingFormat.sampleRate * 60)))
+        // Etwas mehr als das Maximum einlesen – Stille am Anfang wird gleich noch abgeschnitten
+        let frames = AVAudioFrameCount(min(input.length, AVAudioFramePosition(input.processingFormat.sampleRate * Double(maxSeconds + 30))))
         guard let src = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: max(frames, 1)) else { throw AudioError(errorDescription: "Kein Speicher.") }
         try input.read(into: src, frameCount: frames)
         let outCap = AVAudioFrameCount(Double(frames) * 24_000 / input.processingFormat.sampleRate) + 4096
@@ -113,7 +175,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
             fed = true; status.pointee = .haveData; return src
         }
         if let err { throw err }
-        // Stille an den Rändern abschneiden, auf 30 s begrenzen
+        // Stille an den Rändern abschneiden, auf maxSeconds begrenzen
         let n = Int(out.frameLength)
         let s = out.floatChannelData![0]
         var peak: Float = 0
@@ -131,18 +193,81 @@ struct CloneVoice: Codable, Identifiable, Hashable {
                                        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
         try? FileManager.default.removeItem(at: target)
         let file = try AVAudioFile(forWriting: target, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        guard let clip = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(length)) else { return }
+        guard let clip = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(length)) else { throw AudioError(errorDescription: "Kein Speicher.") }
         clip.frameLength = AVAudioFrameCount(length)
         for i in 0..<length { clip.floatChannelData![0][i] = s[a + i] * gain }
         try file.write(from: clip)
+        return (Double(a) / 24_000, Double(length) / 24_000)
     }
 
-    /// Text zum Vorlesen für die Aufnahme – abwechslungsreich, mit Frage und Ausruf, damit der Klang lebendig wird.
-    static let readingText = """
-    Hallo, ich bin's. Heute probiere ich aus, wie meine Stimme klingt, wenn OSKAR mit ihr spricht. \
-    Weißt du eigentlich, wie spät es ist? Ach, schon fast Mittag – dann koche ich uns gleich etwas Schönes! \
-    Erst die Zwiebeln schneiden, dann langsam anbraten, und zum Schluss eine Prise Salz. Ganz ruhig, wir haben Zeit.
-    """
+    /// Ein Absatz des Beispieltexts mit der Stimmung, in der er gesprochen werden soll.
+    struct ReadingPart: Identifiable {
+        let id = UUID()
+        /// Anzeigename der Stimmung („traurig“, „sachlich“ …).
+        let mood: String
+        /// Passende OSKAR-Emotion (für eine spätere Auswahl stimmungsgleicher Vorlagen), nil = keine Entsprechung.
+        let emotion: Emotion?
+        /// Kurze Sprechanweisung.
+        let hint: String
+        let text: String
+        var sentences: [String] { CloneVoice.sentences(text) }
+    }
+
+    /// Beispieltext zum Vorlesen (etwa 5 Minuten), Absatz für Absatz mit gezielter Stimmung: neutral, überrascht, ruhig,
+    /// begeistert, neugierig, fröhlich, besorgt, traurig, genervt, herzlich – mit Fragen, Ausrufen und Zahlen.
+    /// Gefühle hörbar (ruhig etwas übertrieben) einsprechen, dann klingt die geklonte Stimme lebendiger.
+    /// Nur ein Vorschlag: Chatterbox klont allein aus dem Klang, der Text selbst wird nie ausgewertet.
+    static let readingParts: [ReadingPart] = [
+        .init(mood: "neutral", emotion: .neutral, hint: "ganz normal, wie im Gespräch",
+              text: "Hallo, ich bin's. Heute probiere ich aus, wie meine Stimme klingt, wenn OSKAR mit ihr spricht. Ich lese einfach in Ruhe vor, so wie ich auch sonst rede. Wenn ich mich verspreche, ist das nicht schlimm – ich mache einfach weiter."),
+        .init(mood: "neutral", emotion: .neutral, hint: "alltäglich, locker",
+              text: "Der Morgen fängt bei mir meistens mit einem Kaffee an. Erst wenn die Tasse halb leer ist, schaue ich aufs Handy. Drei neue Nachrichten, ein verpasster Anruf und eine Erinnerung: Um halb zehn ist die Besprechung. Na gut, dann wird's heute wohl ein langer Tag."),
+        .init(mood: "überrascht", emotion: .ueberrascht, hint: "ungläubig, Stimme geht hoch",
+              text: "Weißt du eigentlich, wie spät es ist? Schon kurz nach elf? Das kann doch nicht sein! Wo ist denn die Zeit geblieben? Und was liegt denn da? Mein Schlüssel! Den suche ich seit Tagen!"),
+        .init(mood: "ruhig", emotion: .ruhe, hint: "langsam, entspannt, mit Pausen",
+              text: "Zum Mittagessen koche ich uns etwas Schönes. Erst die Zwiebeln fein schneiden, dann langsam in etwas Öl anbraten, bis sie goldbraun sind. Danach kommen zwei Knoblauchzehen dazu, eine Dose Tomaten und ein Schluck Wasser. Das Ganze lasse ich etwa zwanzig Minuten köcheln. Zum Schluss noch eine Prise Salz, etwas Pfeffer und frisches Basilikum. Ganz ruhig, wir haben Zeit."),
+        .init(mood: "begeistert", emotion: .begeistert, hint: "aufgeregt, schneller, strahlend",
+              text: "Und jetzt stell dir vor: Gestern hat mich eine alte Freundin angerufen, die ich seit fast zehn Jahren nicht gesehen habe! Ich habe sie sofort an der Stimme erkannt. Wir haben über eine Stunde geredet und so viel gelacht wie lange nicht mehr. Nächsten Monat kommt sie zu Besuch – ich freue mich riesig!"),
+        .init(mood: "neugierig", emotion: .neugierig, hint: "interessiert, fragend",
+              text: "Sag mal, wie funktioniert das eigentlich genau? Woher weiß der Computer, wie meine Stimme klingt? Reichen dafür wirklich ein paar Minuten? Und was passiert, wenn ich erkältet bin – erkennt er mich dann trotzdem? Das würde ich zu gern verstehen."),
+        .init(mood: "sachlich", emotion: .neutral, hint: "klar und deutlich, wie eine Durchsage",
+              text: "Ein paar Zahlen zum Üben: Der Zug fährt um vierzehn Uhr zweiunddreißig von Gleis sieben. Die Fahrt dauert ungefähr zwei Stunden und fünfzehn Minuten. Das Ticket hat neunundzwanzig Euro neunzig gekostet. Mein Geburtstag ist am dritten März, und dieses Jahr feiere ich mit Freunden am See."),
+        .init(mood: "fröhlich", emotion: .freude, hint: "lächelnd sprechen",
+              text: "Draußen hat es gerade aufgehört zu regnen, und jetzt kommt sogar die Sonne raus! Die Straßen glänzen, und es riecht nach nasser Erde. Wie schön! Gleich gehe ich eine Runde spazieren, am Fluss entlang bis zur alten Brücke und dann durch den Park zurück."),
+        .init(mood: "besorgt", emotion: .besorgt, hint: "angespannt, leiser, zögernd",
+              text: "Hoffentlich ist mit Oma alles in Ordnung. Sie hat seit gestern nicht zurückgerufen, und das ist eigentlich gar nicht ihre Art. Ich versuche es gleich noch einmal. Wenn sie wieder nicht rangeht, fahre ich lieber kurz vorbei. Sicher ist sicher."),
+        .init(mood: "traurig", emotion: .traurig, hint: "leise, langsam, schwer",
+              text: "Letzte Woche mussten wir uns von unserem alten Kater verabschieden. Er war fast achtzehn Jahre bei uns. Es ist seltsam still in der Wohnung, wenn morgens niemand mehr um die Beine streicht. Ich vermisse ihn sehr."),
+        .init(mood: "genervt", emotion: nil, hint: "gereizt, mit Nachdruck",
+              text: "Was mich allerdings wirklich nervt: Schon wieder hat jemand das leere Milchpaket zurück in den Kühlschrank gestellt. Wer macht denn so etwas? Ehrlich, das ist jetzt das dritte Mal diese Woche! Na ja, ich schreibe es eben auf die Einkaufsliste."),
+        .init(mood: "herzlich", emotion: .zuneigung, hint: "warm, weich, nah",
+              text: "Abends, wenn es still wird, mag ich es am liebsten. Dann mache ich das Licht ein bisschen dunkler, lege eine Decke über die Beine und lese noch ein paar Seiten. Und wenn du dann neben mir sitzt, ist der Tag einfach schön. Danke, dass du da bist."),
+        .init(mood: "sachlich", emotion: .neutral, hint: "klar, aufzählend",
+              text: "Kurz noch zur Erinnerung für morgen: Zuerst den Müll rausbringen, dann die Pflanzen gießen, und bitte nicht vergessen, die Waschmaschine anzuschalten. Um fünfzehn Uhr kommt der Handwerker wegen der Heizung. Falls ich nicht da bin, liegt der Ersatzschlüssel bei den Nachbarn im zweiten Stock."),
+        .init(mood: "erzählend", emotion: .ruhe, hint: "wie beim Vorlesen einer Geschichte",
+              text: "Als ich klein war, haben wir jeden Sommer bei meinen Großeltern auf dem Land verbracht. Es gab einen großen Garten mit Apfelbäumen, ein paar Hühner und einen alten Hund, der immer unter dem Küchentisch geschlafen hat. Morgens sind wir barfuß über die Wiese gelaufen, und abends hat meine Oma Geschichten erzählt, bis uns die Augen zugefallen sind. An diese Zeit denke ich heute noch gern zurück."),
+        .init(mood: "fröhlich", emotion: .freude, hint: "gut gelaunt, einladend",
+              text: "Hättest du Lust, am Wochenende etwas zu unternehmen? Wir könnten wandern gehen, ins Kino oder einfach gemütlich frühstücken. Oder lieber alles auf einmal? Sag einfach Bescheid, ich bin für fast alles zu haben!"),
+        .init(mood: "verträumt", emotion: .ruhe, hint: "leise, gedehnt",
+              text: "Neulich war ich auf einem kleinen Konzert in einer Bar um die Ecke. Die Band hat ruhige, fast verträumte Lieder gespielt, und irgendwann hat der ganze Raum leise mitgesungen. Niemand hat aufs Handy geschaut, alle waren einfach da. Solche Abende sind selten geworden."),
+        .init(mood: "herzlich", emotion: .zuneigung, hint: "warm zum Abschied",
+              text: "So, das war's für heute. Danke fürs Zuhören! Ich bin gespannt, wie meine Stimme gleich klingt. Bis bald, und mach's gut."),
+    ]
+
+    /// Text in Sätze zerlegen (nach . ! ? mit folgendem Leerzeichen).
+    static func sentences(_ text: String) -> [String] {
+        var out: [String] = [], current = ""
+        let chars = Array(text)
+        for (i, c) in chars.enumerated() {
+            current.append(c)
+            if ".!?".contains(c), i + 1 < chars.count, chars[i + 1] == " " {
+                out.append(current.trimmingCharacters(in: .whitespaces)); current = ""
+            }
+        }
+        let rest = current.trimmingCharacters(in: .whitespaces)
+        if !rest.isEmpty { out.append(rest) }
+        return out
+    }
 }
 
 #if os(macOS)
@@ -285,8 +410,11 @@ final class CloneVoiceServer {
         req.timeoutInterval = 60
         req.setValue(token, forHTTPHeaderField: "X-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": String(language.prefix(2)),
+        var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": String(language.prefix(2)),
                                    "exaggeration": Self.exaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
+        // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
+        let windows = voice.moodWindows(for: emotion)
+        if let emotion, !windows.isEmpty { body["mood"] = emotion.rawValue; body["windows"] = windows }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let t0 = Date()
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -399,7 +527,8 @@ final class CloneVoiceServer {
 Läuft nur auf 127.0.0.1, verlangt das Token aus OSKAR_VOICE_TOKEN und beendet sich, sobald OSKAR weg ist
 (EOF auf stdin oder neuer Elternprozess). Gibt beim Start "[voice] ready on port N" aus.
 
-POST /speak  {"text": "...", "ref": "/pfad/stimme.wav", "lang": "de", "exaggeration": 0.5, "cfg": 0.5}
+POST /speak  {"text": "...", "ref": "/pfad/stimme.wav", "lang": "de", "exaggeration": 0.5, "cfg": 0.5,
+              "mood": "traurig", "windows": [[12.5, 31.0], ...]}   (mood/windows optional: Vorlage aus diesen Abschnitten)
              → audio/wav (16 Bit, Mono, Abtastrate des Modells)
 """
 import io, json, os, stat, sys, threading, time, wave
@@ -446,17 +575,18 @@ def _unit(v):
     return v / (mx.linalg.norm(v) + 1e-8)
 
 
-def build_conds(ref, exaggeration):
-    """Viel Material nutzen: Chatterbox selbst nimmt nur 6–10 s als Vorlage. Bei längeren Aufnahmen wird
-    (1) das typischste 10-s-Fenster als Vorlage gewählt (Klang am nächsten am Durchschnitt, nicht leise),
-    (2) der Sprecher-Fingerabdruck beider Modellteile über das ganze Material gemittelt – stabilerer Klang."""
+def analyze(ref):
+    """Einmal pro Stimme: Material laden, Sprecher-Fingerabdruck beider Modellteile über das ganze Material mitteln
+    (stabilerer Klang) und das typischste 10-s-Fenster bestimmen (Klang am nächsten am Durchschnitt, nicht leise).
+    Chatterbox selbst nimmt nur 6–10 s als Vorlage."""
     from mlx_audio.utils import load_audio, resample_audio
     wav = load_audio(ref, sample_rate=RATE)
     if wav.ndim == 2:
         wav = wav.squeeze(0)
     n, win, hop = wav.shape[0], 10 * RATE, 5 * RATE
+    a = {"wav": wav, "n": n, "ve": None, "gen": None, "best": None}
     if n <= 14 * RATE:
-        return model.prepare_conditionals(wav, RATE, exaggeration)
+        return a
     starts = list(range(0, n - win + 1, hop))
     rms = [float(mx.sqrt(mx.mean(wav[s:s + win] ** 2))) for s in starts]
     median = sorted(rms)[len(rms) // 2]
@@ -466,27 +596,68 @@ def build_conds(ref, exaggeration):
     mean_ve = _unit(mx.stack(ve).mean(axis=0))
     scores = [float(mx.sum(v * mean_ve)) for v in ve]
     order = sorted(range(len(keep)), key=lambda i: -scores[i])
-    best = order[0]
-    c = model.prepare_conditionals(wav[keep[best]:keep[best] + win], RATE, exaggeration)
-    c.t3.speaker_emb = mx.expand_dims(mean_ve * mx.linalg.norm(c.t3.speaker_emb), 0).astype(c.t3.speaker_emb.dtype)
-    if "embedding" in c.gen:
+    a["ve"], a["best"] = mean_ve, (keep[order[0]], keep[order[0]] + win)
+    try:
         top = order[: min(8, len(order))]
         xs = [model.s3gen.speaker_encoder.inference(mx.expand_dims(w16[i], 0)) for i in top]
         x = mx.stack(xs).mean(axis=0)
+        a["gen"] = x / (mx.linalg.norm(x) + 1e-8)
+    except Exception as e:
+        print(f"[voice] gen-Fingerabdruck: {e}", flush=True)
+    print(f"[voice] Material {n / RATE:.0f} s, {len(keep)} Fenster, Vorlage ab {a['best'][0] / RATE:.0f} s", flush=True)
+    return a
+
+
+def mood_window(a, windows):
+    """Vorlage aus den Abschnitten einer Stimmung: das lauteste, gut verständliche Stück (4–10 s) darin.
+    None, wenn die Abschnitte zu kurz sind."""
+    wav, n = a["wav"], a["n"]
+    best, best_score = None, -1.0
+    for w in windows or []:
+        s0, s1 = max(0, int(float(w[0]) * RATE)), min(n, int(float(w[1]) * RATE))
+        if s1 - s0 < 4 * RATE:
+            continue
+        span = min(10 * RATE, s1 - s0)
+        for s in range(s0, s1 - span + 1, max(1, RATE * 2)):
+            seg = wav[s:s + span]
+            score = float(mx.sqrt(mx.mean(seg ** 2))) * (span / (10 * RATE)) ** 0.5  # längere Stücke leicht bevorzugen
+            if score > best_score:
+                best, best_score = (s, s + span), score
+    return best
+
+
+def build_conds(a, exaggeration, window):
+    """Vorlage (Klang, Sprechweise) aus `window`, Sprecher-Fingerabdruck aus dem ganzen Material."""
+    wav = a["wav"]
+    seg = wav if window is None else wav[window[0]:window[1]]
+    c = model.prepare_conditionals(seg, RATE, exaggeration)
+    if a["ve"] is not None:
+        c.t3.speaker_emb = mx.expand_dims(a["ve"] * mx.linalg.norm(c.t3.speaker_emb), 0).astype(c.t3.speaker_emb.dtype)
+    if a["gen"] is not None and "embedding" in c.gen:
         ref_norm = mx.linalg.norm(c.gen["embedding"])
-        c.gen["embedding"] = (x / (mx.linalg.norm(x) + 1e-8) * ref_norm).astype(c.gen["embedding"].dtype)
+        c.gen["embedding"] = (a["gen"] * ref_norm).astype(c.gen["embedding"].dtype)
     mx.eval(c.t3.speaker_emb, *[v for v in c.gen.values() if isinstance(v, mx.array)])
-    print(f"[voice] Material {n / RATE:.0f} s, {len(keep)} Fenster, Vorlage ab {keep[best] / RATE:.0f} s", flush=True)
     return c
 
 
-def conditionals(ref, exaggeration):
-    key = (ref, os.path.getmtime(ref))
+analysis = {}
+
+
+def conditionals(ref, exaggeration, mood=None, windows=None):
+    """Vorlage je Stimme und Stimmung zwischenspeichern; nur die zuletzt genutzte Stimme bleibt warm."""
+    vkey = (ref, os.path.getmtime(ref))
+    if vkey not in analysis:
+        analysis.clear(); conds_cache.clear()
+        analysis[vkey] = analyze(ref)
+    a = analysis[vkey]
+    window = mood_window(a, windows) if mood and windows else None
+    key = (vkey, mood if window else None)
     c = conds_cache.get(key)
     if c is None:
-        c = build_conds(ref, exaggeration)
-        conds_cache.clear()  # nur die zuletzt genutzte Stimme warm halten
+        c = build_conds(a, exaggeration, window or a["best"])
         conds_cache[key] = c
+        if window:
+            print(f"[voice] Stimmung {mood}: Vorlage {window[0] / RATE:.1f}–{window[1] / RATE:.1f} s", flush=True)
     return c
 
 
@@ -514,10 +685,10 @@ def tighten(a, max_gap=0.28):
     return out.astype(np.float32)
 
 
-def synth(text, ref, lang, exaggeration, cfg, steps=10):
+def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None):
     with lock:
         model.s3gen.flow.n_timesteps = max(2, min(10, steps))
-        conds = conditionals(ref, exaggeration) if ref else None
+        conds = conditionals(ref, exaggeration, mood, windows) if ref else None
         parts = [r.audio for r in model.generate(text, conds=conds, exaggeration=exaggeration, cfg_weight=cfg,
                                                  lang_code=lang, verbose=False)]
         audio = np.array(mx.concatenate(parts) if len(parts) > 1 else parts[0], dtype=np.float32)
@@ -553,7 +724,8 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             t0 = time.time()
             wav = synth(req["text"], req.get("ref") or None, req.get("lang", "de"),
-                        float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)))
+                        float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)),
+                        req.get("mood"), req.get("windows"))
             print(f"[voice] {len(req['text'])} Zeichen in {time.time() - t0:.2f} s", flush=True)
             self._reply(200, wav, "audio/wav")
         except Exception as e:  # Fehler an OSKAR melden, Server bleibt stehen
