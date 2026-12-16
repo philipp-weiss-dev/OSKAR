@@ -125,7 +125,7 @@ struct RootView: View {
         // Titel liegt unabhängig von den Knöpfen immer exakt in der Bildschirmmitte
         ZStack {
             VStack(spacing: 2) {
-                Text("OSKAR")
+                Text(model.personaName.uppercased())
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .tracking(6)
                     .foregroundStyle(accent.opacity(0.8))

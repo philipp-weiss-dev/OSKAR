@@ -3,10 +3,21 @@ import SwiftUI
 /// OSKARs Charakter einstellen. Der Schwarm oben reagiert live auf jeden Regler,
 /// darunter steht, wie OSKAR mit diesen Einstellungen antworten würde.
 struct PersonalityView: View {
-    @State private var p = Prefs.personality
+    @State private var p: Personality
     @FocusState private var noteFocused: Bool
+    private let name: String
+    private let onSave: (Personality) -> Void
+    private let glow: Color
 
-    private let glow = Color(red: 0.42, green: 0.72, blue: 1)
+    /// Ohne Angaben: OSKARs eigene Persönlichkeit. Für andere Personas mit deren Werten, Namen und Farbe.
+    init(_ initial: Personality = Prefs.personality, name: String = "OSKAR", color: Persona.RGB = .oskar,
+         onSave: @escaping (Personality) -> Void = { Prefs.personality = $0 }) {
+        _p = State(initialValue: initial)
+        self.name = name
+        self.onSave = onSave
+        let c = color == .oskar ? Persona.RGB(r: 0.42, g: 0.72, b: 1) : color.mix(.white, 0.25)
+        glow = Color(red: c.r, green: c.g, blue: c.b)
+    }
 
     var body: some View {
         ScrollView {
@@ -40,7 +51,7 @@ struct PersonalityView: View {
         .toolbarBackground(Color.black, for: .navigationBar)
         #endif
         .onChange(of: p) { _, new in
-            Prefs.personality = new
+            onSave(new)
             SwarmSignal.shared.feel(new.mood, hold: 5)
             SwarmSignal.shared.pulse(0.35)
         }
@@ -84,7 +95,7 @@ struct PersonalityView: View {
                     .foregroundStyle(glow)
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Liest die Beispielantwort mit OSKARs Stimme vor")
+            .accessibilityHint("Liest die Beispielantwort mit \(name)s Stimme vor")
         }
         .padding(.top, 8)
         .frame(maxWidth: .infinity)
@@ -153,7 +164,7 @@ struct PersonalityView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(noteFocused ? glow.opacity(0.8) : .white.opacity(0.08), lineWidth: 1))
                 .animation(.easeOut(duration: 0.2), value: noteFocused)
-            Text("OSKAR hält sich daran, solange es nicht gegen deine Sicherheit oder die Werkzeuge verstößt.")
+            Text("\(name) hält sich daran, solange es nicht gegen deine Sicherheit oder die Werkzeuge verstößt.")
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.6))
         }

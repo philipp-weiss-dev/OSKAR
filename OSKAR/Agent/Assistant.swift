@@ -56,7 +56,7 @@ final class Assistant {
         let preferClaude = needsVision
 
         let order: [Backend]
-        switch Prefs.engine {
+        switch Personas.activeEngine {
         case .local: order = [.local]
         case .claude: order = [.claude]
         case .kit: order = [.kit]
@@ -99,6 +99,14 @@ final class Assistant {
     /// Hinweis für die nächste Anfrage (z. B. „deine letzte Antwort wurde unterbrochen“) – für Backends, deren Verlauf
     /// sich nicht nachträglich ändern lässt.
     private var pendingNote: String?
+    /// Hinweis nach einem Persona-Wechsel – gilt nur für die nächste Anfrage kurz danach.
+    private var switchNote: (text: String, at: Date)?
+
+    /// Eine andere Persona hat übernommen: Sie soll wissen, dass sie gerade gerufen wurde.
+    func personaSwitched(from old: String, to new: String) {
+        switchNote = ("[Hinweis: Der Nutzer hat eben von \(old) zu dir (\(new)) gewechselt; der Verlauf davor stammt von \(old). "
+            + "Hat er außer dem Wechsel nichts gefragt, begrüße ihn in einem kurzen Satz mit deinem Namen; sonst beantworte direkt sein Anliegen.]", Date())
+    }
 
     /// Der Nutzer hat OSKAR unterbrochen: Im Verlauf soll nur stehen, was wirklich gesagt wurde.
     /// War die Antwort schon fertig, wird sie im Claude-Verlauf gekürzt; sonst (abgebrochen, lokales Modell) bekommt die
@@ -118,8 +126,10 @@ final class Assistant {
 
     /// `voice`: Antwort wird vorgelesen. `onSpeech`: gestreamter Text zum Vorlesen, während er entsteht.
     func ask(_ text: String, voice: Bool = false, onSpeech: ((String) -> Void)? = nil) async throws -> String {
-        let text = pendingNote.map { "\($0)\n\(text)" } ?? text
+        var text = pendingNote.map { "\($0)\n\(text)" } ?? text
         pendingNote = nil
+        if let n = switchNote, Date().timeIntervalSince(n.at) < 120 { text = "\(n.text)\n\(text)" }
+        switchNote = nil
         var lastError: Error?
         var backends = try Self.plan()
         // Lokal gewählt, aber eine App muss bedient werden → stärkeres Modell mit App-Werkzeugen vorziehen (falls eingerichtet)
@@ -138,13 +148,15 @@ final class Assistant {
                     claude.voiceTurn = voice
                     claude.onSpeech = onSpeech
                     // Plaudern und kurze Fragen im Gespräch → schnelles Modell; Mac-Steuerung und Längeres → großes
-                    claude.fast = voice && Prefs.fastVoice && !Self.needsAppControl(text) && text.count < 300
+                    // Hat die Persona ein eigenes Modell gewählt, bleibt es dabei (kein Wechsel aufs schnelle Modell)
+                    let ownModel = !Personas.active.isDefault && Personas.active.model.hasPrefix("claude")
+                    claude.fast = voice && Prefs.fastVoice && !ownModel && !Self.needsAppControl(text) && text.count < 300
                     defer { claude.onSpeech = nil; claude.voiceTurn = false; claude.fast = false }
                     do {
                         answer = try await claude.ask(text)
                     } catch let e as ClaudeClient.ClientError where claude.fast {
                         // Schnelles Modell nicht verfügbar → einmal mit dem großen
-                        onStatus?("Schnelles Modell nicht erreichbar (\(e.localizedDescription)) – nutze \(Prefs.model) …")
+                        onStatus?("Schnelles Modell nicht erreichbar (\(e.localizedDescription)) – nutze \(Personas.active.claudeModel) …")
                         claude.fast = false
                         answer = try await claude.ask(text)
                     }

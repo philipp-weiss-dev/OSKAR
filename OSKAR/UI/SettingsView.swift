@@ -5,7 +5,9 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var apiKey = Keychain.get("anthropicKey")
     @State private var spotifyId = Keychain.get("spotifyClientId")
-    @State private var personaSummary = Prefs.personality.summary
+    @State private var personaSummary = SettingsView.personasSummary
+    /// Stimme wurde von einer Unterseite (Personas) geändert → beim Abgleich nicht vorsprechen.
+    @State private var syncingVoice = false
     @State private var factCount = Prefs.facts.count
     @State private var briefingSummary = BriefingSettingsView.summary
     // Profil-Übertragung
@@ -57,9 +59,9 @@ struct SettingsView: View {
             Form {
                 Section {
                     NavigationLink {
-                        PersonalityView()
+                        PersonasView()
                     } label: {
-                        settingsRow("Persönlichkeit", detail: personaSummary, symbol: "sparkles")
+                        settingsRow("Personas", detail: personaSummary, symbol: "person.2.crop.square.stack")
                     }
                     NavigationLink {
                         AppActionsView()
@@ -162,6 +164,7 @@ struct SettingsView: View {
                         }
                     }
                     .onChange(of: voiceID) { _, id in
+                        if syncingVoice { syncingVoice = false; return }
                         Prefs.voiceID = id
                         #if os(macOS)
                         CloneVoiceServer.shared.prepareIfSelected()
@@ -353,7 +356,11 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .onAppear {
                 // Nach Rückkehr aus den Unterseiten Zusammenfassungen auffrischen
-                personaSummary = Prefs.personality.summary
+                personaSummary = Self.personasSummary
+                // OSKARs Persona-Seite ändert Modell, Gehirn und Stimme mit – sonst überschriebe save() das wieder
+                modelID = Prefs.model
+                engine = Prefs.engine
+                if voiceID != Prefs.voiceID { syncingVoice = true; voiceID = Prefs.voiceID }
                 factCount = Prefs.facts.count
                 briefingSummary = BriefingSettingsView.summary
             }
@@ -421,6 +428,11 @@ struct SettingsView: View {
             }
             importData = nil
         }
+    }
+
+    static var personasSummary: String {
+        let n = Personas.custom.count
+        return "OSKAR (\(Prefs.personality.summary))" + (n == 0 ? "" : n == 1 ? " + 1 weitere" : " + \(n) weitere")
     }
 
     private func save() {

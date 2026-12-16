@@ -109,7 +109,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Thorsten spricht Deutsch, wenn verfügbar und automatisch oder ausdrücklich gewählt.
     static func useThorsten(for language: String) -> Bool {
         language.hasPrefix("de") && ThorstenVoice.isAvailable
-            && (Prefs.voiceID.isEmpty || Prefs.voiceID == thorstenID || Prefs.voiceID.hasPrefix(CloneVoice.prefix))
+            && (Personas.activeVoiceID.isEmpty || Personas.activeVoiceID == thorstenID || Personas.activeVoiceID.hasPrefix(CloneVoice.prefix))
     }
 
     // MARK: Öffentliche Schnittstelle
@@ -506,7 +506,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     func synthesize(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
         #if os(macOS)
         // Eigene (geklonte) Stimme – ist der Server noch nicht bereit, spricht solange die normale Stimme
-        if let voice = CloneVoice.voice(for: Prefs.voiceID),
+        if let voice = CloneVoice.voice(for: Personas.activeVoiceID),
            let buf = await CloneVoiceServer.shared.synthesize(
                Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(text) : text, language: lang),
                voice: voice, emotion: emotion, language: lang) {
@@ -835,7 +835,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     static func appleVoice(for language: String) -> AVSpeechSynthesisVoice? {
         // Eigene Wahl gilt, solange sie zur Sprache passt und installiert ist.
-        if !Prefs.voiceID.isEmpty, Prefs.voiceID != thorstenID, let v = AVSpeechSynthesisVoice(identifier: Prefs.voiceID),
+        if !Personas.activeVoiceID.isEmpty, Personas.activeVoiceID != thorstenID, let v = AVSpeechSynthesisVoice(identifier: Personas.activeVoiceID),
            v.language.hasPrefix(String(language.prefix(2))) { return v }
         let prefix = String(language.prefix(2))
         let all = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(prefix) }
@@ -850,7 +850,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Aktuell genutzte Stimmen für die Einstellungen.
     static func voiceSummary() -> String {
         ["de-DE", "en-US"].map { lang in
-            if let v = CloneVoice.voice(for: Prefs.voiceID) { return "\(lang): \(v.name) (eigene Stimme, lokal geklont)" }
+            if let v = CloneVoice.voice(for: Personas.activeVoiceID) { return "\(lang): \(v.name) (eigene Stimme, lokal geklont)" }
             if useThorsten(for: lang) { return "\(lang): Thorsten (natürlich, offline)" }
             guard let v = bestVoice(for: lang) else { return "\(lang): keine" }
             return "\(lang): \(v.name) (\(qualityLabel(v)))"

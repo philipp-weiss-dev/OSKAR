@@ -219,8 +219,11 @@ extension Prefs {
     }
 
     /// Persönlichkeit und Kontext als Prompt-Abschnitt. `limit` begrenzt die Länge (kleines lokales Modell).
+    /// Gilt für die gerade sprechende Persona (OSKAR oder eine andere) – samt ihrem eigenen System-Prompt.
     static func personaPrompt(limit: Int = 4000) -> String {
-        var s = personality.promptBlock
+        var s = Personas.active.personality.promptBlock
+        let who = Personas.promptBlock
+        if !who.isEmpty { s = who + "\n" + s }
         let f = facts
         if !f.isEmpty {
             var block = "\nWas du über den Nutzer weißt (nutze es natürlich, zähl es nicht auf):"

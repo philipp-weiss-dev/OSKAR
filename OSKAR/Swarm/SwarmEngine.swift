@@ -16,6 +16,11 @@ final class SwarmSignal: @unchecked Sendable {
     /// Kurzer Impuls, z. B. pro gesprochenem Wort.
     func pulse(_ amount: Float = 0.6) { level = max(level, amount) }
 
+    /// Grundfarbe der Wolke – die der sprechenden Persona (OSKAR: Blau).
+    var color = Persona.RGB.oskar
+    /// Vorschau beim Einstellen einer Persona (überdeckt `color`, solange gesetzt).
+    var previewColor: Persona.RGB?
+
     /// Stimmungsverlauf des gerade laufenden Songs (nil = keine Musik). Der Schwarm bewegt sich im Ruhemodus
     /// passend zum Abschnitt, der gerade läuft.
     var musicTimeline: MoodTimeline? { didSet { timelineID &+= 1 } }
@@ -148,6 +153,8 @@ final class SwarmEngine {
     private(set) var time: Double = .random(in: 0...1000)
     private var smoothedLevel: Float = 0
     var lastFrame: Date?
+    /// Angezeigte Grundfarbe – gleitet beim Persona-Wechsel sanft zur neuen.
+    var shownColor: Persona.RGB?
     /// Weich überblendete Wirkung der aktuellen Emotion.
     private(set) var feel = Emotion.Feel()
     private var lastEmotion: Emotion = .neutral

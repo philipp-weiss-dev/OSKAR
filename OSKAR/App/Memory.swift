@@ -103,7 +103,7 @@ enum Memory {
 
     /// Ausführen und kurze, gesprochene Bestätigung liefern.
     static func run(_ c: Command) -> String {
-        let sie = Prefs.personality.formal
+        let sie = Personas.active.personality.formal
         switch c {
         case .remember(let text):
             remember(text)

@@ -58,6 +58,8 @@ final class AppModel {
     var lastBriefing: Briefing?
     /// Welches Modell zuletzt geantwortet hat ("lokal", "KIT KI-Toolbox", "Claude").
     var backendLabel = ""
+    /// Name der gerade sprechenden Persona (Titel oben).
+    var personaName = "OSKAR"
     /// Lautlos sprechen (Lippenlesen über die Frontkamera)
     @ObservationIgnored let silent = SilentSpeech()
 
@@ -130,11 +132,22 @@ final class AppModel {
         #endif
         guard !launched else { return }
         launched = true
+        // Persona-Wechsel: Wolke umfärben, Titel und Stimme nachziehen
+        Personas.onChange = { p in
+            Task { @MainActor [weak self] in
+                SwarmSignal.shared.color = p.color
+                self?.personaName = p.name
+                Fillers.prepare()
+                #if os(macOS)
+                CloneVoiceServer.shared.prepareIfSelected()
+                #endif
+            }
+        }
         agent.prewarm()
         #if os(macOS)
         // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
         HaruServer.cleanUpOrphans()
-        if CloneVoice.voice(for: Prefs.voiceID) != nil { CloneVoiceServer.shared.start() }
+        if CloneVoiceServer.neededByAnyPersona { CloneVoiceServer.shared.start() }
         #endif
         #if DEBUG
         // Diagnose: App mit Startargument „-oskarTestSpotify <Song>“ starten → spielt den Song und protokolliert.
@@ -984,6 +997,15 @@ final class AppModel {
         #endif
         // Mitschauen starten/beenden („begleite mich bei den Hausaufgaben“, „hör auf zuzuschauen“)
         if let reply = await copilotCommand(text, speak: speak) { return reply }
+        // „Kann ich mit Luna reden?“ / „Luna, …“ / „zurück zu OSKAR“ → andere Persona übernimmt (Modell, Stimme, Wolke)
+        if let p = Personas.requested(in: text) {
+            let old = Personas.active.name
+            Personas.activate(p.id)
+            personaName = p.name
+            SwarmSignal.shared.color = p.color
+            agent.personaSwitched(from: old, to: p.name)
+            lines.append(.init(role: .system, text: "\(p.name) übernimmt."))
+        }
         // „Lass uns reden“ → Gesprächsmodus
         if Self.startsConversation(text) {
             #if os(macOS)
@@ -1530,6 +1552,8 @@ final class AppModel {
 
     func stopConversation() {
         guard voiceMode else { return }
+        // Nach dem Gespräch spricht wieder OSKAR
+        Personas.resetToDefault()
         #if os(macOS)
         if HaruConversation.shared.isActive {
             voiceMode = false
@@ -2042,6 +2066,7 @@ final class AppModel {
     }
 
     func newConversation() {
+        Personas.resetToDefault()
         agent.reset()
         lines.removeAll()
     }

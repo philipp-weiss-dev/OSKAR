@@ -13,6 +13,11 @@ struct SwarmView: View {
                 let now = timeline.date
                 let dt = engine.lastFrame.map { now.timeIntervalSince($0) } ?? 1.0 / 60
                 engine.lastFrame = now
+                // Persona-Farbe sanft überblenden (rastet am Ende exakt ein, damit OSKARs Blau unverändert bleibt)
+                let target = signal.previewColor ?? signal.color
+                let cur = engine.shownColor ?? target
+                let next = cur.mix(target, min(1, dt * 2.5))
+                engine.shownColor = abs(next.r - target.r) + abs(next.g - target.g) + abs(next.b - target.b) < 0.003 ? target : next
 
                 // Pegel klingt von selbst ab (Wort-Impulse beim Sprechen)
                 signal.level *= Float(exp(-dt * 3))
@@ -22,7 +27,7 @@ struct SwarmView: View {
                             music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat)
                 draw(&ctx, size: size)
             } symbols: {
-                GlowSprite().tag(0)
+                GlowSprite(palette: palette).tag(0)
             }
         }
         .background(Color.black)
@@ -35,7 +40,10 @@ struct SwarmView: View {
         let scale = Float(min(size.width, size.height)) * 0.30
         let t = Float(engine.cameraTime)
         let feel = engine.feel
-        let tint = Color(red: Double(feel.tint.x), green: Double(feel.tint.y), blue: Double(feel.tint.z))
+        let pal = palette
+        // Bei anderen Farben färbt die Emotion nur noch leicht um – sonst würde etwa Gold durch den blauen Filter grünlich
+        let ft = pal.isOskar ? feel.tint : SIMD3<Float>(repeating: 1) - (SIMD3<Float>(repeating: 1) - feel.tint) * 0.4
+        let tint = Color(red: Double(ft.x), green: Double(ft.y), blue: Double(ft.z))
         let yaw = t * 0.07
         let pitch = 0.28 * sin(t * 0.05)
         let cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
@@ -46,7 +54,7 @@ struct SwarmView: View {
         // Zentraler Lichtkern
         let coreR = CGFloat(scale) * CGFloat(0.9 + engine.level * 0.4)
         let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright)
-        let coreTint = Color(red: 0.33 * Double(feel.tint.x), green: 0.58 * Double(feel.tint.y), blue: Double(feel.tint.z))
+        let coreTint = Color(red: pal.core.r * Double(ft.x), green: pal.core.g * Double(ft.y), blue: pal.core.b * Double(ft.z))
         ctx.fill(Path(ellipseIn: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)),
                  with: .radialGradient(Gradient(colors: [coreTint.opacity(coreAlpha), .clear]),
                                        center: center, startRadius: 0, endRadius: coreR))
@@ -54,7 +62,7 @@ struct SwarmView: View {
         guard let sprite = ctx.resolveSymbol(id: 0) else { return }
 
         // Farbe: Ruhe = Tiefblau, Sprechen = Cyan, Denken = leicht violett; Emotion färbt über den Filter
-        let coreColor = Color(red: 0.75 + Double(think) * 0.1, green: 0.9 - Double(think) * 0.1, blue: 1)
+        let coreColor = Color(red: min(1, pal.dot.r + Double(think) * 0.1), green: max(0, pal.dot.g - Double(think) * 0.1), blue: pal.dot.b)
 
         ctx.drawLayer { ctx in
         ctx.addFilter(.colorMultiply(tint))
@@ -83,11 +91,32 @@ struct SwarmView: View {
     }
 }
 
+extension SwarmView {
+    /// Farben der Wolke aus der Grundfarbe der Persona. OSKARs Blau nutzt exakt die ursprünglichen Werte.
+    struct Palette {
+        var inner, outer, core, dot: Persona.RGB
+        var isOskar: Bool
+        init(_ c: Persona.RGB) {
+            isOskar = c == .oskar
+            if isOskar {
+                inner = .init(r: 0.6, g: 0.8, b: 1); outer = c
+                core = .init(r: 0.33, g: 0.58, b: 1); dot = .init(r: 0.75, g: 0.9, b: 1)
+            } else {
+                inner = c.mix(.white, 0.55); outer = c
+                core = c.mix(.white, 0.2); dot = c.mix(.white, 0.72)
+            }
+        }
+    }
+
+    var palette: Palette { Palette(engine.shownColor ?? signal.previewColor ?? signal.color) }
+}
+
 private struct GlowSprite: View {
+    let palette: SwarmView.Palette
     var body: some View {
         Circle()
-            .fill(RadialGradient(colors: [Color(red: 0.6, green: 0.8, blue: 1).opacity(0.9),
-                                          Color(red: 0.15, green: 0.43, blue: 1).opacity(0.35),
+            .fill(RadialGradient(colors: [Color(red: palette.inner.r, green: palette.inner.g, blue: palette.inner.b).opacity(0.9),
+                                          Color(red: palette.outer.r, green: palette.outer.g, blue: palette.outer.b).opacity(0.35),
                                           .clear],
                                  center: .center, startRadius: 0, endRadius: 32))
             .frame(width: 64, height: 64)

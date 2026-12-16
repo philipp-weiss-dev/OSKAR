@@ -14,7 +14,7 @@ final class OskarAgent {
 
     private var client: ClaudeClient {
         fast ? ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.fastModel, effort: "low")
-             : ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Prefs.model)
+             : ClaudeClient(apiKey: Keychain.get("anthropicKey"), model: Personas.active.claudeModel)
     }
 
     /// Stil für vorgelesene Antworten – zusätzlich zur Persönlichkeit.
@@ -69,9 +69,12 @@ final class OskarAgent {
         let device = "einem iPhone oder iPad. Andere Apps kannst du über URL-Schemata öffnen, aber nicht direkt bedienen."
         #endif
         let name = Prefs.userName.isEmpty ? "" : " Der Nutzer heißt \(Prefs.userName)."
+        let me = Personas.active
+        let intro = me.isDefault
+            ? "Du bist OSKAR (Orchestrated System for Knowledge, Automation & Reasoning), ein persönlicher KI-Assistent für Organisation und Alltag."
+            : "Du bist \(me.name), eine Persona im persönlichen KI-Assistenten OSKAR – mit denselben Werkzeugen und Regeln, aber eigener Rolle und Art (siehe unten)."
         return """
-        Du bist OSKAR (Orchestrated System for Knowledge, Automation & Reasoning), ein persönlicher KI-Assistent \
-        für Organisation und Alltag. Du läufst auf \(device)\(name)
+        \(intro) Du läufst auf \(device)\(name)
 
         Stil: Deine Antworten werden meist vorgelesen. Antworte daher natürlich und gesprochen (Länge und Ton laut Persönlichkeit unten) – \
         keine Markdown-Formatierung, keine Listen mit Sternchen, keine Emojis. Zahlen, Daten und Uhrzeiten so schreiben, \

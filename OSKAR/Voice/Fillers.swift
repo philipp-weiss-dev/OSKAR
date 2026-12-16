@@ -27,7 +27,7 @@ enum Fillers {
     /// Einmal pro Stimme und Sprache berechnen (im Hintergrund, blockiert nichts).
     static func prepare() {
         let english = Prefs.language.hasPrefix("en")
-        let key = "\(Prefs.voiceID)|\(Prefs.language)|\(Prefs.speechRate)"
+        let key = "\(Personas.activeVoiceID)|\(Prefs.language)|\(Prefs.speechRate)"
         guard key != cacheKey, !preparing else { return }
         preparing = true
         Task { @MainActor in

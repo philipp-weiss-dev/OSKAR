@@ -293,7 +293,7 @@ final class CloneVoiceServer {
     @ObservationIgnored private(set) var secondsPerChar = 0.058
 
     /// Ist die eigene Stimme gerade aktiv (gewählt und Server bereit)? Dann plant SpeechOutput lückenlos voraus.
-    var isActive: Bool { phase == .ready && CloneVoice.voice(for: Prefs.voiceID) != nil }
+    var isActive: Bool { phase == .ready && CloneVoice.voice(for: Personas.activeVoiceID) != nil }
 
     /// Geschätzte Rechenzeit für so viele Zeichen.
     func estimateSeconds(chars: Int) -> Double { speedFactor * (1.9 + 0.022 * Double(chars)) }
@@ -317,9 +317,12 @@ final class CloneVoiceServer {
         }
     }
 
-    /// Server starten, falls eine eigene Stimme gewählt ist (beim App-Start und bei der Stimmwahl).
+    /// Nutzt irgendeine Persona eine eigene Stimme? Dann bleibt der Server an – ein Wechsel der Persona muss nicht neu laden.
+    static var neededByAnyPersona: Bool { Personas.all.contains { CloneVoice.voice(for: $0.effectiveVoiceID) != nil } }
+
+    /// Server starten, falls eine Persona eine eigene Stimme hat (beim App-Start und bei der Stimmwahl).
     func prepareIfSelected() {
-        if CloneVoice.voice(for: Prefs.voiceID) != nil { start() } else { stop() }
+        if Self.neededByAnyPersona { start() } else { stop() }
     }
 
     func start() {
@@ -332,7 +335,7 @@ final class CloneVoiceServer {
         var env = ProcessInfo.processInfo.environment
         env["OSKAR_VOICE_TOKEN"] = token
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        if let v = CloneVoice.voice(for: Prefs.voiceID) { env["OSKAR_VOICE_WARM"] = v.file.path }
+        if let v = CloneVoice.voice(for: Personas.activeVoiceID) { env["OSKAR_VOICE_WARM"] = v.file.path }
         // Modell liegt im Cache – kein Netz nötig
         if FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/huggingface/hub/models--mlx-community--chatterbox-8bit").path) {

@@ -15,7 +15,7 @@ final class KitToolboxAgent {
     private var baseURL: String { Prefs.kitBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) }
     private var key: String { Keychain.get("kitToolboxKey") }
 
-    static var isConfigured: Bool { !Keychain.get("kitToolboxKey").isEmpty && !Prefs.kitModel.isEmpty }
+    static var isConfigured: Bool { !Keychain.get("kitToolboxKey").isEmpty && !Personas.active.kitModel.isEmpty }
 
     func reset() { history.removeAll() }
 
@@ -132,7 +132,7 @@ final class KitToolboxAgent {
         guard !key.isEmpty else { throw err("Kein KI-Toolbox-API-Key hinterlegt.") }
         guard let url = URL(string: baseURL + "/chat/completions") else { throw err("Ungültige KI-Toolbox-URL.") }
         var body: [String: JSON] = [
-            "model": .string(Prefs.kitModel),
+            "model": .string(Personas.active.kitModel),
             "messages": .array([["role": "system", "content": .string(systemOverride ?? OskarAgent.systemPrompt)]] + history),
         ]
         if withTools { body["tools"] = .array(tools) }
