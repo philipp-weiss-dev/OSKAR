@@ -66,6 +66,9 @@ final class LocalAgent {
                                  WeatherTool(), TravelTool(), MusicTool(), MusicControlTool(), RememberTool(), ForgetTool(), AlarmTool(), BrowserTool(), PlacesTool(), ShowPlacesTool(), NavigateTool(), OpenAppTool()]
         #if os(macOS)
         tools.append(SituationReminderTool())
+        #endif
+        if !Personas.custom.isEmpty { tools.append(SwitchPersonaTool()) }
+        #if os(macOS)
         tools.append(RewindAgentTool())
         tools.append(SendMessageAgentTool())
         #endif
@@ -370,6 +373,18 @@ struct OpenAppTool: Tool {
         var input: [String: JSON] = ["app": .string(a.app)]
         if !a.text.isEmpty { input["text"] = .string(a.text) }
         return await runTool(name, .object(input))
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+struct SwitchPersonaTool: Tool {
+    let name = "switch_persona"
+    let description = "Übergibt sofort an eine andere Persona, wenn der Nutzer mit ihr reden will. Als Erstes aufrufen, nichts dazu sagen."
+    @Generable struct Arguments {
+        @Guide(description: "Name der Persona") var name: String
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        await runTool(name, .object(["name": .string(a.name)]))
     }
 }
 

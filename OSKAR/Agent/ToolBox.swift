@@ -77,6 +77,10 @@ enum ToolBox {
             tool("open_url", "Öffnet eine URL oder ein App-URL-Schema (z. B. maps://, mailto:).",
                  ["url": str("Vollständige URL")], required: ["url"]),
         ]
+        if !Personas.custom.isEmpty {
+            tools.append(tool("switch_persona", "Übergibt sofort an eine andere Persona (oder zurück an OSKAR), wenn der Nutzer mit ihr reden will. Als Erstes aufrufen, ohne vorher etwas zu sagen; danach nichts mehr schreiben – die Persona antwortet selbst.",
+                              ["name": str("Name der Persona: " + Personas.all.map(\.name).joined(separator: ", "))], required: ["name"]))
+        }
         #if os(macOS)
         tools.append(tool("situation_reminder", "Erinnerung, die nicht zu einer Uhrzeit, sondern in einer Situation am Mac kommt: wenn eine App vorne ist (optional mit Wörtern im Fenstertitel, z. B. Termius + „InvoiceFlow“ für einen Server, Safari + „Amazon“ für eine Website), wenn ein Termin beginnt (Wörter aus Titel/Ort, z. B. ein Name), im WLAN X, oder wenn der Nutzer wieder am Mac ist. Für „wenn ich das nächste Mal …“, „sobald ich …“, „wenn ich wieder …“. Mit Uhrzeit → create_reminder. 'list' zeigt alle, 'delete' löscht eine.",
                           ["action": str("create (Standard), list oder delete"),
@@ -235,6 +239,21 @@ enum ToolBox {
         case finished(id: UUID, output: ToolOutput)
     }
     static var onEvent: ((Event) -> Void)?
+
+    /// Von switch_persona gewünschte Persona – die App wechselt nach dieser Antwort und fragt die neue.
+    static var pendingPersona: String?
+
+    static func requestPersona(_ name: String) -> String {
+        let n = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = Personas.all
+        guard let p = all.first(where: { $0.name.lowercased() == n })
+                ?? all.first(where: { !n.isEmpty && ($0.name.lowercased().contains(n) || n.contains($0.name.lowercased())) }) else {
+            return "Keine Persona „\(name)“. Vorhanden: " + all.map(\.name).joined(separator: ", ")
+        }
+        if p.id == Personas.active.id { return "\(p.name) spricht bereits – antworte einfach selbst." }
+        pendingPersona = p.id
+        return "Übergeben an \(p.name). Schreib jetzt nichts mehr – antworte nur mit [still]."
+    }
 
     /// Einziger Einstieg für alle Gehirne: Sicherheitsprüfung, Ausführung, Meldung an den Verlauf.
     static func run(_ name: String, input: JSON) async -> ToolOutput {
@@ -703,6 +722,8 @@ enum ToolBox {
             case "navigate":
                 return .text(await AppLauncher.navigate(to: input["destination"]?.string ?? "", app: input["app"]?.string ?? "auto",
                                                         mode: input["mode"]?.string ?? "driving"))
+            case "switch_persona":
+                return .text(Self.requestPersona(input["name"]?.string ?? ""))
             case "open_app":
                 #if os(macOS)
                 // Ohne Aktion lieber die echte Mac-App starten (kennt jede installierte App, auch „Notizen“).

@@ -105,7 +105,7 @@ final class Assistant {
     /// Eine andere Persona hat übernommen: Sie soll wissen, dass sie gerade gerufen wurde.
     func personaSwitched(from old: String, to new: String) {
         switchNote = ("[Hinweis: Der Nutzer hat eben von \(old) zu dir (\(new)) gewechselt; der Verlauf davor stammt von \(old). "
-            + "Hat er außer dem Wechsel nichts gefragt, begrüße ihn in einem kurzen Satz mit deinem Namen; sonst beantworte direkt sein Anliegen.]", Date())
+            + "Kommentiere den Wechsel nicht und stell dich nicht vor. Hat er außer dem Wechsel nichts gefragt, antworte nur ganz knapp (z. B. „Ja?“ oder „Was gibt's?“); sonst beantworte direkt sein Anliegen.]", Date())
     }
 
     /// Der Nutzer hat OSKAR unterbrochen: Im Verlauf soll nur stehen, was wirklich gesagt wurde.

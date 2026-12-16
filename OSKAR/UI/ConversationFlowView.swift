@@ -37,8 +37,6 @@ struct ConversationFlowView: View {
             } header: { Text("Schneller antworten") }
 
             Section {
-                Toggle("„Hm, gute Frage.“, wenn das Nachdenken dauert", isOn: $fillers)
-                    .onChange(of: fillers) { _, v in Prefs.fillers = v }
                 Toggle("Leises „mhm“, wenn du länger erzählst", isOn: $backchannels)
                     .onChange(of: backchannels) { _, v in Prefs.backchannels = v }
                 Toggle("Sprechtempo an deines angleichen", isOn: $mirrorTempo)

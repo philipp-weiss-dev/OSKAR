@@ -194,8 +194,12 @@ enum Personas {
         let p = me.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !p.isEmpty { s += (s.isEmpty ? "" : "\n") + "Deine Rolle und Anweisungen (vom Nutzer festgelegt, sie gehen dem allgemeinen Stil vor):\n\(p)" }
         if !others.isEmpty {
-            s += (s.isEmpty ? "" : "\n") + "Andere Personas in der App: " + others.map { $0.name }.joined(separator: ", ")
-                + ". Will der Nutzer mit einer davon reden, soll er sie einfach beim Namen rufen („\(others[0].name), …“ oder „Kann ich mit \(others[0].name) reden?“) – die App wechselt dann selbst."
+            let list = others.map { o -> String in
+                let role = o.prompt.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+                return role.isEmpty ? o.name : "\(o.name) (\(role.prefix(90)))"
+            }
+            s += (s.isEmpty ? "" : "\n") + "Andere Personas in der App: " + list.joined(separator: "; ")
+                + ". Erkennst du, dass der Nutzer mit einer davon reden will – auch umschrieben („meine Spanischlehrerin“, „der andere“) –, rufe sofort switch_persona auf: als Allererstes, ohne vorher etwas zu sagen, und kommentiere den Wechsel nie. Erkläre nie, wie man eine Persona anspricht."
         }
         return s
     }

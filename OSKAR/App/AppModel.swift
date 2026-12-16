@@ -1001,15 +1001,7 @@ final class AppModel {
         // Mitschauen starten/beenden („begleite mich bei den Hausaufgaben“, „hör auf zuzuschauen“)
         if let reply = await copilotCommand(text, speak: speak) { return reply }
         // „Kann ich mit Luna reden?“ / „Luna, …“ / „zurück zu OSKAR“ → andere Persona übernimmt (Modell, Stimme, Wolke)
-        if let p = Personas.requested(in: text) {
-            let old = Personas.active.name
-            Personas.activate(p.id)
-            personaName = p.name
-            personaColor = p.color
-            SwarmSignal.shared.color = p.color
-            agent.personaSwitched(from: old, to: p.name)
-            lines.append(.init(role: .system, text: "\(p.name) übernimmt."))
-        }
+        if let p = Personas.requested(in: text) { switchPersona(to: p.id) }
         // „Lass uns reden“ → Gesprächsmodus
         if Self.startsConversation(text) {
             #if os(macOS)
@@ -1107,20 +1099,12 @@ final class AppModel {
         SwarmSignal.shared.mode = .thinking
         let firstLine = lines.count
         var finalAnswer = ""
-        // Vorlesen, während die Antwort entsteht – und ein kurzes „Hm, …“, falls das Nachdenken dauert
+        // Vorlesen, während die Antwort entsteht (keine Füllwörter wie „Hm, gute Frage“)
         let streaming = speak && Prefs.streamSpeech
         let spokenRequest = voiceTurn
         if streaming { SpeechOutput.shared.beginStream() }
         let stream = SpeechOutput.shared.currentStream
-        let filler = Task { @MainActor in
-            guard streaming, spokenRequest, Prefs.fillers else { return }
-            try? await Task.sleep(for: .milliseconds(650))
-            guard !Task.isCancelled, SpeechOutput.shared.isActive, !SpeechOutput.shared.hasText,
-                  let clip = Fillers.clip(for: text) else { return }
-            SpeechOutput.shared.playClip(clip)
-        }
         defer {
-            filler.cancel()
             // Direktbefehl ohne Vorlesen o. Ä.: angefangene Ausgabe nicht offen lassen
             if streaming { SpeechOutput.shared.endStream(stream) }
             isBusy = false; status = ""
@@ -1156,9 +1140,19 @@ final class AppModel {
             AlarmControl.setThisTurn = []
             AgentJournal.task(text)
             let assistant = agent
+            ToolBox.pendingPersona = nil
+            // Hat das Modell switch_persona gerufen, wird ab da nichts mehr von der alten Persona vorgelesen
+            let speech: ((String) -> Void)? = streaming ? { t in if ToolBox.pendingPersona == nil { SpeechOutput.shared.appendStream(t) } } : nil
             let run = Task { @MainActor in
-                try await assistant.ask(task, voice: spokenRequest,
-                                        onSpeech: streaming ? { SpeechOutput.shared.appendStream($0) } : nil)
+                var a = try await assistant.ask(task, voice: spokenRequest, onSpeech: speech)
+                // Andere Persona gewünscht → sofort und kommentarlos wechseln, sie beantwortet dieselbe Anfrage
+                if let id = ToolBox.pendingPersona {
+                    ToolBox.pendingPersona = nil
+                    self.switchPersona(to: id)
+                    a = try await assistant.ask(task, voice: spokenRequest, onSpeech: speech)
+                    ToolBox.pendingPersona = nil
+                }
+                return a
             }
             askTask = run
             defer { askTask = nil }
@@ -1209,7 +1203,6 @@ final class AppModel {
             }
             lines.append(.init(role: .oskar, text: answer))
             if speak {
-                filler.cancel()
                 if streaming {
                     // Schon (teilweise) vorgelesen? Nur ergänzen, was die Nachbearbeitung geändert oder angehängt hat.
                     if !Self.covers(SpeechOutput.shared.streamedText, answer) {
@@ -1719,18 +1712,10 @@ final class AppModel {
             replyFinished = false
             interruptedAt = nil
             let watcher = Task { await self.watchBargeIn() }
-            // Ohne Streaming: denkt OSKAR länger, kurz signalisieren, dass er dran ist (mit Streaming macht das send())
-            let filler = Task { @MainActor in
-                guard !Prefs.streamSpeech else { return }
-                try? await Task.sleep(for: .milliseconds(1700))
-                guard !Task.isCancelled, !self.replyFinished, !SpeechOutput.shared.isSpeaking, self.voiceMode else { return }
-                await SpeechOutput.shared.speak(self.fillerWord())
-            }
             voiceTurn = true
             await send(heard)
             voiceTurn = false
             interrupting = false
-            filler.cancel()
             replyFinished = true
             let interruption = await watcher.value
             fadeOutHeard(heard)
@@ -1743,13 +1728,6 @@ final class AppModel {
                 }
             }
         }
-    }
-
-    private func fillerWord() -> String {
-        let en = (simulation?.language ?? Prefs.language).hasPrefix("en")
-        let words = simulation != nil ? (en ? ["Hmm.", "Mhm."] : ["Hm.", "Mhm."])
-                                      : (en ? ["Hmm, one sec.", "Okay, let me see."] : ["Hm, Moment.", "Okay, mal sehen.", "Einen Moment."])
-        return words.randomElement() ?? "Hm."
     }
 
     /// Hört zu, solange OSKAR antwortet (auch über mehrere Sprechabschnitte, z. B. Füllwort + Antwort).
@@ -2067,6 +2045,18 @@ final class AppModel {
             lines.append(.init(role: .system, text: error.localizedDescription))
             return nil
         }
+    }
+
+    /// Andere Persona übernimmt – ohne Ansage: Wolke, Titel, Stimme und Modell wechseln, sie antwortet als Nächstes.
+    func switchPersona(to id: String) {
+        let old = Personas.active.name
+        Personas.activate(id)
+        let p = Personas.active
+        guard p.name != old else { return }
+        personaName = p.name
+        personaColor = p.color
+        SwarmSignal.shared.color = p.color
+        agent.personaSwitched(from: old, to: p.name)
     }
 
     func newConversation() {
