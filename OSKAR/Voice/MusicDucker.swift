@@ -9,8 +9,8 @@ extension Prefs {
     }
     /// Beim Sprechen auf so viel Prozent der eigenen Lautstärke (20…90).
     static var duckLevel: Int {
-        get { UserDefaults.standard.object(forKey: "duckLevel") != nil ? min(90, max(20, UserDefaults.standard.integer(forKey: "duckLevel"))) : 50 }
-        set { UserDefaults.standard.set(min(90, max(20, newValue)), forKey: "duckLevel") }
+        get { UserDefaults.standard.object(forKey: "duckLevel") != nil ? min(90, max(5, UserDefaults.standard.integer(forKey: "duckLevel"))) : 50 }
+        set { UserDefaults.standard.set(min(90, max(5, newValue)), forKey: "duckLevel") }
     }
 }
 

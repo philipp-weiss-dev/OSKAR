@@ -202,7 +202,7 @@ struct SettingsView: View {
                                 Spacer()
                                 Text("\(duckLevel) % der Lautstärke").monospacedDigit().foregroundStyle(.secondary)
                             }
-                            Slider(value: Binding(get: { Double(duckLevel) }, set: { duckLevel = Int($0) }), in: 20...90, step: 5) {
+                            Slider(value: Binding(get: { Double(duckLevel) }, set: { duckLevel = Int($0) }), in: 5...90, step: 5) {
                                 Text("Musik beim Sprechen")
                             } minimumValueLabel: { Image(systemName: "speaker.wave.1") } maximumValueLabel: { Image(systemName: "speaker.wave.3") }
                             Text("Spotify und Apple Music werden sanft leiser und danach wieder lauter. Stellst du die Lautstärke in der Zeit selbst um, bleibt deine Einstellung.")
