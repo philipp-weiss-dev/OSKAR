@@ -164,6 +164,11 @@ enum ToolBox {
         tools.append(tool("run_shortcut", "Startet einen Kurzbefehl (Apple Shortcuts) des Nutzers über die Kurzbefehle-App – Brücke zu Apps und Gerätefunktionen, die OSKAR sonst nicht steuern kann (HomeKit, Fokus, App Intents). Das Ergebnis kommt nicht zurück.",
                           ["name": str("Exakter Name des Kurzbefehls"),
                            "input": str("Optional: Text als Eingabe")], required: ["name"]))
+        tools.append(tool("camera", "Kamera-Fernauslöser: OSKARs eigene Kameraansicht, die Fotos und Videos direkt ins Fotoalbum speichert. Für „mach ein Foto“, „fotografier uns“, „Selbstauslöser“, „film das“, „Video stoppen“. Ist die Kamera offen, hört OSKAR selbst auf kurze Zurufe („Foto“, „Stopp“) – du musst danach nichts weiter tun. Das Ergebnis ist verbindlich.",
+                          ["action": str("open (nur öffnen), photo, timer (Selbstauslöser), video_start, video_stop, switch (Kamera wechseln) oder close"),
+                           "seconds": num("Bei timer: Sekunden bis zur Aufnahme (Standard 3)"),
+                           "video": bool("Bei timer: true = nach dem Countdown ein Video starten statt eines Fotos"),
+                           "camera": str("Optional: front (Selfie) oder back (Rückkamera)")], required: ["action"]))
         #endif
         return tools
     }
@@ -226,6 +231,7 @@ enum ToolBox {
         case "mac_files": return "Suche in deinen Dateien …"
         case "mac_ui": return "Bediene die App …"
         case "run_shortcut": return "Starte Kurzbefehl …"
+        case "camera": return "Kamera …"
         default: return name.hasPrefix("mac_") ? "Bediene den Mac …" : "Arbeite …"
         }
     }
@@ -243,6 +249,15 @@ enum ToolBox {
     /// Von switch_persona gewünschte Persona – die App wechselt nach dieser Antwort und fragt die neue.
     static var pendingPersona: String?
 
+    /// Nennt die Anfrage die Persona beim Namen oder will erkennbar jemand anderen sprechen?
+    static func asksForPersona(_ request: String, _ p: Persona) -> Bool {
+        let t = request.lowercased()
+        let name = NSRegularExpression.escapedPattern(for: p.name.lowercased())
+        if !name.isEmpty, t.range(of: #"(?<![\p{L}\d])"# + name + #"(?![\p{L}\d])"#, options: .regularExpression) != nil { return true }
+        let intent = #"\b(mit|zu)\s+(?:\S+\s+){0,3}(reden|sprechen|quatschen|unterhalten|wechseln)\b|\bwechsel\w*\b|\bübergib\b|\bandere[nrm]?\s+(persona|stimme|assistent\w*)\b|\bzurück\s+zu\b|\b(talk|speak|switch)\s+(to|with)\b|\bsomeone else\b"#
+        return t.range(of: intent, options: .regularExpression) != nil
+    }
+
     static func requestPersona(_ name: String) -> String {
         let n = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let all = Personas.all
@@ -251,6 +266,10 @@ enum ToolBox {
             return "Keine Persona „\(name)“. Vorhanden: " + all.map(\.name).joined(separator: ", ")
         }
         if p.id == Personas.active.id { return "\(p.name) spricht bereits – antworte einfach selbst." }
+        // Nur wechseln, wenn der Nutzer wirklich jemand anderen will: Name genannt oder klarer Wechselwunsch.
+        guard Self.asksForPersona(currentRequest, p) else {
+            return "Kein Wechsel: Der Nutzer hat nicht nach einer anderen Persona gefragt. Beantworte seine Anfrage selbst und erwähne keinen Wechsel."
+        }
         pendingPersona = p.id
         return "Übergeben an \(p.name). Schreib jetzt nichts mehr – antworte nur mit [still]."
     }
@@ -259,14 +278,16 @@ enum ToolBox {
     static func run(_ name: String, input: JSON) async -> ToolOutput {
         let input = normalized(name, input)
         let id = UUID()
-        onEvent?(.started(id: id, name: name, input: input))
+        // Persona-Wechsel geschieht still – kein Schritt im Verlauf
+        let quiet = name == "switch_persona"
+        if !quiet { onEvent?(.started(id: id, name: name, input: input)) }
         var out = await perform(name, input: input)
         // Zugangsdaten nie ans Modell, in den Verlauf oder ins Lernen geben
         if let text = out.content.string {
             if text.contains("App: "), seenText.count < 200_000 { seenText += text.lowercased() + "\n" }
             out.content = .string(Secrets.mask(text) + stateCheckNote(text))
         }
-        onEvent?(.finished(id: id, output: out))
+        if !quiet { onEvent?(.finished(id: id, output: out)) }
         AgentJournal.log(name, input: input, output: out)
         if readsWindow(name, input), out.isError { windowReadFailures += 1 }
         if callKind(name, input) == "browser", !out.isError, let text = out.content.string, text.count > 400,
@@ -931,6 +952,12 @@ enum ToolBox {
                 guard let url = c.url else { return .error("Ungültiger Name.") }
                 BackgroundSpeech.hold()
                 return await UIApplication.shared.open(url) ? .text("Kurzbefehl „\(n)“ gestartet.") : .error("Kurzbefehle-App nicht verfügbar.")
+            case "camera":
+                guard let cmd = CameraCommand.from(tool: input) else { return .error("Unbekannte Kamera-Aktion.") }
+                let r = await CameraRemote.shared.run(cmd)
+                if r.hasPrefix("Fehler") { return .error(r) }
+                // Bei offener Kamera nichts vorlesen: Gesprochenes landete im Video und in der Befehlserkennung
+                return .text(r + (CameraRemote.shared.isOpen ? "\nDie Kamera zeigt das Ergebnis selbst an. Antworte nur mit [still]." : ""))
             #endif
             default:
                 return .error("Unbekanntes Werkzeug \(name).")

@@ -67,7 +67,7 @@ final class LocalAgent {
         #if os(macOS)
         tools.append(SituationReminderTool())
         #endif
-        if !Personas.custom.isEmpty { tools.append(SwitchPersonaTool()) }
+        // Kein switch_persona fürs kleine lokale Modell – es ruft das Werkzeug sonst ohne Anlass (Wechsel per Name geht trotzdem)
         #if os(macOS)
         tools.append(RewindAgentTool())
         tools.append(SendMessageAgentTool())
