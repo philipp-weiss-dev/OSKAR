@@ -145,6 +145,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
     static func remove(_ v: CloneVoice) {
         try? FileManager.default.removeItem(at: v.file)
         v.saveMoods([])
+        v.removeAllAccents()
         save(all().filter { $0.id != v.id })
     }
 
@@ -419,6 +420,8 @@ final class CloneVoiceServer {
         // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
         let windows = voice.moodWindows(for: emotion)
         if let emotion, !windows.isEmpty { body["mood"] = emotion.rawValue; body["windows"] = windows }
+        // Aussprache aus einer muttersprachlichen Vorlage dieser Sprache (falls eingerichtet), Klang bleibt die eigene Stimme
+        if let accent = await voice.accentReference(for: code == "nb" ? "no" : code) { body["accent_ref"] = accent.path }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let t0 = Date()
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -532,7 +535,8 @@ Läuft nur auf 127.0.0.1, verlangt das Token aus OSKAR_VOICE_TOKEN und beendet s
 (EOF auf stdin oder neuer Elternprozess). Gibt beim Start "[voice] ready on port N" aus.
 
 POST /speak  {"text": "...", "ref": "/pfad/stimme.wav", "lang": "de", "exaggeration": 0.5, "cfg": 0.5,
-              "mood": "traurig", "windows": [[12.5, 31.0], ...]}   (mood/windows optional: Vorlage aus diesen Abschnitten)
+              "mood": "traurig", "windows": [[12.5, 31.0], ...],   (mood/windows optional: Vorlage aus diesen Abschnitten)
+              "accent_ref": "/pfad/muttersprachlich.wav"}          (optional: Aussprache von dort, Klang von ref)
              → audio/wav (16 Bit, Mono, Abtastrate des Modells)
 """
 import io, json, os, stat, sys, threading, time, wave
@@ -665,6 +669,33 @@ def conditionals(ref, exaggeration, mood=None, windows=None):
     return c
 
 
+accent_cache = {}
+
+
+def with_accent(conds, accent_ref, exaggeration):
+    """Aussprache von einer muttersprachlichen Vorlage, Klang von der eigenen Stimme: T3 (Text → Sprach-Bausteine,
+    bestimmt Aussprache, Akzent, Satzmelodie) bekommt die Vorlage `accent_ref`, S3Gen (Bausteine → Klang) bleibt
+    bei der geklonten Stimme."""
+    import copy
+    from mlx_audio.utils import load_audio
+    key = (accent_ref, os.path.getmtime(accent_ref))
+    t3 = accent_cache.get(key)
+    if t3 is None:
+        accent_cache.clear()
+        wav = load_audio(accent_ref, sample_rate=RATE)
+        if wav.ndim == 2:
+            wav = wav.squeeze(0)
+        t3 = model.prepare_conditionals(wav[: 10 * RATE], RATE, exaggeration).t3
+        mx.eval(t3.speaker_emb)
+        accent_cache[key] = t3
+        print(f"[voice] Aussprache-Vorlage geladen ({wav.shape[0] / RATE:.0f} s)", flush=True)
+    merged = copy.copy(conds)
+    merged.t3 = copy.copy(t3)
+    if hasattr(conds.t3, "emotion_adv"):
+        merged.t3.emotion_adv = conds.t3.emotion_adv
+    return merged
+
+
 def tighten(a, max_gap=0.28):
     """Chatterbox lässt am Ende ~0,5 s Rauschen/Atem stehen und macht zwischen Sätzen lange Pausen.
     Ränder nach Lautheit (10-ms-Fenster) abschneiden, Pausen im Stück auf max_gap kürzen – die Satzpause
@@ -689,10 +720,12 @@ def tighten(a, max_gap=0.28):
     return out.astype(np.float32)
 
 
-def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None):
+def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None, accent_ref=None):
     with lock:
         model.s3gen.flow.n_timesteps = max(2, min(10, steps))
         conds = conditionals(ref, exaggeration, mood, windows) if ref else None
+        if conds is not None and accent_ref and os.path.exists(accent_ref):
+            conds = with_accent(conds, accent_ref, exaggeration)
         parts = [r.audio for r in model.generate(text, conds=conds, exaggeration=exaggeration, cfg_weight=cfg,
                                                  lang_code=lang, verbose=False)]
         audio = np.array(mx.concatenate(parts) if len(parts) > 1 else parts[0], dtype=np.float32)
@@ -729,7 +762,7 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             wav = synth(req["text"], req.get("ref") or None, req.get("lang", "de"),
                         float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)),
-                        req.get("mood"), req.get("windows"))
+                        req.get("mood"), req.get("windows"), req.get("accent_ref"))
             print(f"[voice] {len(req['text'])} Zeichen in {time.time() - t0:.2f} s", flush=True)
             self._reply(200, wav, "audio/wav")
         except Exception as e:  # Fehler an OSKAR melden, Server bleibt stehen

@@ -16,6 +16,9 @@ struct CloneVoiceSettingsView: View {
     @State private var recorded: URL?
     @State private var importing = false
     @State private var addingTo: CloneVoice?
+    /// Eigenes Sprachbeispiel für (Stimme, Sprache) wird gerade ausgewählt.
+    @State private var accentTarget: (voice: CloneVoice, lang: String)?
+    @State private var importingAccent = false
     @State private var addRecording: CloneVoice?
     @State private var error: String?
     @State private var tick = Date()
@@ -29,6 +32,40 @@ struct CloneVoiceSettingsView: View {
     /// Stimmungs-Abschnitte der letzten Aufnahme, bis daraus eine Stimme angelegt wird.
     @State private var recordedMoods: [CloneVoice.MoodMark] = []
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+
+    /// Aussprache je Sprache: vorhandene Sprachen (antippen zum Entfernen) und „Sprache +“ – automatisch oder eigenes Beispiel.
+    private func accentRow(_ v: CloneVoice) -> some View {
+        let _ = tick
+        let list = v.accents
+        return HStack(spacing: 6) {
+            Text("Aussprache:").font(.caption).foregroundStyle(.secondary)
+            ForEach(list) { a in
+                Menu {
+                    Button("Entfernen", role: .destructive) { v.removeAccent(a.lang); tick = Date() }
+                } label: {
+                    Text("\(NativeAccent.label(a.lang)) · \(a.own ? "eigenes Beispiel" : "auto")").font(.caption)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            Menu {
+                ForEach(NativeAccent.languages.filter { l in !list.contains { $0.lang == l.code } }, id: \.code) { l in
+                    Menu(l.label) {
+                        Button("Automatisch") {
+                            try? v.addAccent(l.code); tick = Date()
+                            Task { _ = await NativeAccent.reference(l.code); tick = Date() }
+                        }
+                        Button("Eigenes Sprachbeispiel hochladen …") { accentTarget = (v, l.code); importingAccent = true }
+                    }
+                }
+            } label: {
+                Text(list.isEmpty ? "Sprache +" : "+").font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Aussprache und Satzmelodie einer Sprache von einer muttersprachlichen Vorlage, der Klang bleibt diese Stimme. Automatisch: Thorsten bzw. die beste Apple-Stimme liest vor. Eigenes Beispiel: 10–30 s klare Aufnahme einer Person, die die Sprache als Muttersprache spricht (nur mit Einverständnis).")
+        }
+    }
 
     var body: some View {
         Form {
@@ -58,6 +95,7 @@ struct CloneVoiceSettingsView: View {
                             Text(v.name)
                             Text("\(Self.duration(v.seconds)) Material\(Self.moodSummary(v)) · Einverständnis bestätigt am \(v.consentAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.caption).foregroundStyle(.secondary)
+                            accentRow(v)
                         }
                         Spacer()
                         Menu("Material +") {
@@ -76,6 +114,14 @@ struct CloneVoiceSettingsView: View {
                 }
             }
 
+            .fileImporter(isPresented: $importingAccent, allowedContentTypes: [.audio]) { result in
+                guard case .success(let url) = result, let t = accentTarget else { accentTarget = nil; return }
+                accentTarget = nil
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do { try t.voice.addAccent(t.lang, sample: url) } catch { self.error = error.localizedDescription }
+                tick = Date()
+            }
             Section {
                 TextField("Name der Stimme", text: $name)
                 HStack {
