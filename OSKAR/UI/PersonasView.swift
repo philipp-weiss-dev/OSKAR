@@ -4,13 +4,16 @@ import SwiftUI
 struct PersonasView: View {
     @State private var personas = Personas.all
     @State private var activeID = Personas.active.id
-    @State private var path: [String] = []
+    /// Gerade angelegte Persona → direkt öffnen.
+    @State private var newID: String?
 
     var body: some View {
         Form {
             Section {
                 ForEach(personas) { p in
-                    NavigationLink(value: p.id) { row(p) }
+                    NavigationLink {
+                        PersonaEditView(id: p.id) { reload() }
+                    } label: { row(p) }
                         .contextMenu {
                             if !p.isDefault {
                                 Button("Löschen", role: .destructive) { delete(p.id) }
@@ -26,7 +29,7 @@ struct PersonasView: View {
                     let p = Persona(name: freeName(), color: color)
                     Personas.save(p)
                     reload()
-                    path.append(p.id)
+                    newID = p.id
                 } label: {
                     Label("Neue Persona", systemImage: "plus.circle.fill")
                 }
@@ -36,8 +39,8 @@ struct PersonasView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Personas")
-        .navigationDestination(for: String.self) { id in
-            PersonaEditView(id: id) { reload() }
+        .navigationDestination(isPresented: Binding(get: { newID != nil }, set: { if !$0 { newID = nil } })) {
+            if let id = newID { PersonaEditView(id: id) { reload() } }
         }
         .onAppear { reload() }
     }
