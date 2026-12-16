@@ -4,17 +4,36 @@ import SwiftUI
 struct PersonasView: View {
     @State private var personas = Personas.all
     @State private var activeID = Personas.active.id
+    @State private var startID = Personas.startID
     /// Gerade angelegte Persona → direkt öffnen.
     @State private var newID: String?
 
     var body: some View {
         Form {
             Section {
+                Picker("Beim Start", selection: $startID) {
+                    ForEach(personas) { Text($0.name).tag($0.id) }
+                }
+                .onChange(of: startID) { old, id in
+                    guard id != Personas.startID else { return }
+                    Personas.startID = id
+                    // Spricht gerade die bisherige Start-Persona, übernimmt die neue sofort
+                    if Personas.active.id == old { Personas.activate(id) }
+                    reload()
+                }
+            } footer: {
+                Text("Diese Persona meldet sich beim Programmstart und nach jedem Gespräch.")
+            }
+
+            Section {
                 ForEach(personas) { p in
                     NavigationLink {
                         PersonaEditView(id: p.id) { reload() }
                     } label: { row(p) }
                         .contextMenu {
+                            if p.id != startID {
+                                Button("Beim Start verwenden") { startID = p.id }
+                            }
                             if !p.isDefault {
                                 Button("Löschen", role: .destructive) { delete(p.id) }
                             }
@@ -34,7 +53,7 @@ struct PersonasView: View {
                     Label("Neue Persona", systemImage: "plus.circle.fill")
                 }
             } footer: {
-                Text("OSKAR ist der Standard und meldet sich immer zuerst. Andere Personas rufst du beim Namen: „Luna, …“, „Kann ich mit Luna reden?“ – zurück geht es mit „zurück zu OSKAR“. Nach einem Gespräch und beim nächsten Start spricht wieder OSKAR. Jede Persona hat ihr eigenes Modell, ihre Stimme, Persönlichkeit, Anweisungen und Wolkenfarbe; OSKARs Wolke bleibt blau.")
+                Text("OSKAR ist die Basis: Seine Einstellungen gelten überall, wo eine Persona „Wie OSKAR“ nutzt, und seine Wolke bleibt blau. Andere Personas rufst du beim Namen oder sagst einfach, mit wem du reden willst. Nach einem Gespräch und beim nächsten Start spricht wieder die Persona „Beim Start“.
             }
         }
         .formStyle(.grouped)
@@ -56,7 +75,8 @@ struct PersonasView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(p.name).font(.body.weight(.medium))
-                    if p.isDefault { badge("Standard") }
+                    if p.isDefault { badge("Basis") }
+                    if p.id == startID { badge("beim Start") }
                     if p.id == activeID && !p.isDefault { badge("spricht gerade") }
                 }
                 Text(p.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -75,6 +95,7 @@ struct PersonasView: View {
     private func reload() {
         personas = Personas.all
         activeID = Personas.active.id
+        startID = Personas.startID
     }
 
     private func delete(_ id: String) {
@@ -127,7 +148,7 @@ struct PersonaEditView: View {
                 }
                 colorRow
             } header: { Text("Name und Wolke") } footer: {
-                Text(p.isDefault ? "OSKAR ist die Standard-Persona – seine Wolke bleibt blau."
+                Text(p.isDefault ? "OSKAR ist die Basis-Persona – seine Wolke bleibt blau. Wer beim Start spricht, legst du in der Personas-Liste fest."
                                  : "Unter diesem Namen rufst du \(displayName) im Gespräch. Wähle am besten einen Namen, der nicht auch ein gewöhnliches Wort ist.")
             }
 

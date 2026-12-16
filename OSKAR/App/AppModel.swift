@@ -146,6 +146,8 @@ final class AppModel {
                 #endif
             }
         }
+        // Start-Persona (falls nicht OSKAR): Wolke, Titel und Stimme gleich passend
+        if !Personas.active.isDefault { Personas.onChange?(Personas.active) }
         agent.prewarm()
         #if os(macOS)
         // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher

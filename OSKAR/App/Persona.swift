@@ -102,7 +102,16 @@ enum Personas {
     static var all: [Persona] { [.oskar] + custom }
 
     /// Wer gerade spricht – nur im Speicher: nach dem Neustart und bei jedem neuen Gespräch wieder OSKAR.
-    private(set) static var activeID = Persona.defaultID
+    private(set) static var activeID = startID
+
+    /// Wer beim Programmstart (und nach jedem Gespräch) spricht – standardmäßig OSKAR.
+    static var startID: String {
+        get {
+            let id = UserDefaults.standard.string(forKey: "startPersona") ?? Persona.defaultID
+            return id == Persona.defaultID || custom.contains { $0.id == id } ? id : Persona.defaultID
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "startPersona") }
+    }
     /// Wird aufgerufen, wenn eine andere Persona übernimmt (Stimme vorbereiten, Wolke umfärben).
     nonisolated(unsafe) static var onChange: ((Persona) -> Void)?
 
@@ -130,7 +139,8 @@ enum Personas {
         onChange?(active)
     }
 
-    static func resetToDefault() { activate(Persona.defaultID) }
+    /// Zurück zur Start-Persona (nach einem Gespräch, bei „Neues Gespräch“).
+    static func resetToDefault() { activate(startID) }
 
     static func save(_ p: Persona) {
         if p.isDefault {
