@@ -6,6 +6,7 @@ struct ConversationFlowView: View {
     @State private var fastVoice = Prefs.fastVoice
     @State private var fastModel = Prefs.fastModel
     @State private var fillers = Prefs.fillers
+    @State private var listenLanguages = Prefs.listenLanguages
     @State private var backchannels = Prefs.backchannels
     @State private var mirrorTempo = Prefs.mirrorTempo
     @State private var echoCancel = Prefs.echoCancel
@@ -35,6 +36,19 @@ struct ConversationFlowView: View {
                 Text("Während du noch sprichst, holt OSKAR schon, was er vermutlich braucht (z. B. das Wetter). Es wird nur gelesen, nie etwas verändert.")
                     .font(.footnote).foregroundStyle(.secondary)
             } header: { Text("Schneller antworten") }
+
+            Section {
+                ForEach([("de-DE", "Deutsch"), ("en-US", "Englisch"), ("fr-FR", "Französisch"), ("es-ES", "Spanisch"), ("it-IT", "Italienisch"), ("nl-NL", "Niederländisch")], id: \.0) { code, label in
+                    Toggle(label, isOn: Binding(
+                        get: { listenLanguages.contains(code) },
+                        set: { on in
+                            listenLanguages = on ? listenLanguages + [code] : listenLanguages.filter { $0 != code }
+                            Prefs.listenLanguages = listenLanguages
+                        }))
+                }
+            } header: { Text("Sprachen beim Zuhören") } footer: {
+                Text("OSKAR hört in allen gewählten Sprachen gleichzeitig zu, erkennt selbst, welche du sprichst, und antwortet darin – auch mit Personas. Höchstens vier; jede weitere kostet etwas Rechenzeit. Beim ersten Mal lädt das System das Sprachmodell der Sprache (einmalig, von Apple).")
+            }
 
             Section {
                 Toggle("Leises „mhm“, wenn du länger erzählst", isOn: $backchannels)

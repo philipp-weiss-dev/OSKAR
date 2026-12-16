@@ -47,6 +47,8 @@ final class AnalyzerSession {
     }
 
     let feeder: Feeder
+    /// Sprache dieser Sitzung (z. B. "en-US") – beim mehrsprachigen Zuhören laufen mehrere Sitzungen parallel.
+    let language: String
     var onText: ((String) -> Void)?
     var onError: ((Error) -> Void)?
 
@@ -56,7 +58,25 @@ final class AnalyzerSession {
     private var resultsTask: Task<Void, Never>?
     private var finalized = ""
     private var volatile = ""
-    private var text: String { (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines) }
+    var text: String { (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Sicherheit der Erkennung (gewichtet nach Zeichen): (fertige Ergebnisse) + (laufendes Ergebnis).
+    private var confFinal = (sum: 0.0, chars: 0)
+    private var confVolatile = (sum: 0.0, chars: 0)
+    /// Mittlere Sicherheit 0…1, nil, solange nichts bewertet ist.
+    var confidence: Double? {
+        let n = confFinal.chars + confVolatile.chars
+        return n == 0 ? nil : (confFinal.sum + confVolatile.sum) / Double(n)
+    }
+
+    private static func score(_ t: AttributedString) -> (sum: Double, chars: Int) {
+        var sum = 0.0, chars = 0
+        for run in t.runs {
+            guard let c = run[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self] else { continue }
+            let n = t[run.range].characters.count
+            sum += c * Double(n); chars += n
+        }
+        return (sum, chars)
+    }
 
     private static var downloading = false
 
@@ -67,7 +87,7 @@ final class AnalyzerSession {
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language))
         else { return nil }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                            reportingOptions: [.volatileResults], attributeOptions: [])
+                                            reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
         switch await AssetInventory.status(forModules: [transcriber]) {
         case .installed:
             break
@@ -78,7 +98,7 @@ final class AnalyzerSession {
             return nil
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { return nil }
-        return AnalyzerSession(transcriber: transcriber, format: format)
+        return AnalyzerSession(transcriber: transcriber, format: format, language: language)
     }
 
     private static func download(for transcriber: SpeechTranscriber) {
@@ -98,7 +118,8 @@ final class AnalyzerSession {
         }
     }
 
-    private init(transcriber: SpeechTranscriber, format: AVAudioFormat) {
+    private init(transcriber: SpeechTranscriber, format: AVAudioFormat, language: String) {
+        self.language = language
         self.transcriber = transcriber
         self.analyzer = SpeechAnalyzer(modules: [transcriber])
         let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
@@ -113,11 +134,15 @@ final class AnalyzerSession {
                 for try await result in transcriber.results {
                     guard let self else { return }
                     let piece = String(result.text.characters)
+                    let sc = Self.score(result.text)
                     if result.isFinal {
                         self.finalized += piece
                         self.volatile = ""
+                        self.confFinal = (self.confFinal.sum + sc.sum, self.confFinal.chars + sc.chars)
+                        self.confVolatile = (0, 0)
                     } else {
                         self.volatile = piece
+                        self.confVolatile = sc
                     }
                     self.onText?(self.text)
                 }

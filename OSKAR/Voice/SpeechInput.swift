@@ -28,6 +28,9 @@ final class SpeechInput {
     private var pauseCheck: Task<Void, Never>?
     private var lastBackchannel = Date.distantPast
     private var silenceBase = 1.4
+    /// Kamera-Fernauslöser offen: Audio-Sitzung nicht umstellen und nach dem Zuhören nicht freigeben –
+    /// sie trägt gleichzeitig den Videoton.
+    var holdsAudioSession = false
     /// Zuhören, während OSKAR spricht (Gesprächsmodus): Schwarm bleibt im Sprechmodus, kein Aufgeben nach 8 s.
     private var bargeIn = false
     /// Wann der Nutzer angefangen hat zu sprechen (für „OSKAR übernimmt nach langem Monolog“).
@@ -65,12 +68,14 @@ final class SpeechInput {
         self.takeoverAfter = takeoverAfter
         utteranceStart = nil
         endedByTakeover = false
-        let analyzer: AnyObject?
+        // Mehrsprachig: je Sprache ein Erkenner, alle hören dasselbe – der sicherste gewinnt
+        var analyzers: [AnyObject] = []
         if #available(macOS 26.0, iOS 26.0, *) {
-            analyzer = await AnalyzerSession.make(language: language)
-        } else {
-            analyzer = nil
+            for lang in Self.listenLanguages(primary: language) {
+                if let s = await AnalyzerSession.make(language: lang) { analyzers.append(s) }
+            }
         }
+        let analyzer: AnyObject? = analyzers.first
         let recognizer: SFSpeechRecognizer?
         if analyzer == nil {
             guard let r = SFSpeechRecognizer(locale: Locale(identifier: language)), r.isAvailable else {
@@ -82,7 +87,9 @@ final class SpeechInput {
         }
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        if bargeIn || SpeechOutput.shared.conversationAudio {
+        if holdsAudioSession, session.category == .playAndRecord {
+            // Kamera hält die Sitzung (playAndRecord) – unverändert lassen, sonst reißt der Videoton ab
+        } else if bargeIn || SpeechOutput.shared.conversationAudio {
             // Gesprächsmodus: Sprechen und Zuhören gleichzeitig, mit Echounterdrückung (voiceChat)
             if session.category != .playAndRecord || session.mode != .voiceChat {
                 try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothA2DP])
@@ -105,9 +112,10 @@ final class SpeechInput {
         if Prefs.lipTurnCue, SpeechOutput.shared.conversationAudio { MouthWatch.shared.start() }
         #endif
 
-        if #available(macOS 26.0, iOS 26.0, *), let session = analyzer as? AnalyzerSession {
-            return try await listen(with: session, silence: silence)
+        if #available(macOS 26.0, iOS 26.0, *), !analyzers.isEmpty {
+            return try await listen(with: analyzers.compactMap { $0 as? AnalyzerSession }, silence: silence)
         }
+        detectedLanguage = language
         guard let recognizer else { throw CancellationError() }
         #if DEBUG
         print("[OSKAR.Sprache] SFSpeechRecognizer aktiv"); fflush(stdout)
@@ -138,29 +146,67 @@ final class SpeechInput {
         }
     }
 
+    /// In welcher Sprache zuletzt gesprochen wurde (z. B. "en-US") – beim mehrsprachigen Zuhören erkannt.
+    private(set) var detectedLanguage: String?
+    /// Zu welchem Text `detectedLanguage` gehört (damit getippte Fragen nicht die Sprache der letzten gesprochenen erben).
+    private(set) var detectedFor = ""
+
+    /// Sprachen, in denen gleichzeitig zugehört wird: die erwartete zuerst, dann die eingestellten weiteren.
+    static func listenLanguages(primary: String) -> [String] {
+        var out = [primary]
+        for l in Prefs.listenLanguages where !out.contains(where: { $0.prefix(2) == l.prefix(2) }) { out.append(l) }
+        return Array(out.prefix(4))
+    }
+
+    /// Welche Sitzung gilt? Die erwartete Sprache, außer eine andere ist deutlich sicherer.
     @available(macOS 26.0, iOS 26.0, *)
-    private func listen(with session: AnalyzerSession, silence: Double) async throws -> String {
-        session.onText = { [weak self] text in
-            guard let self, self.continuation != nil else { return }
-            self.heard(text)
+    private static func best(_ sessions: [AnalyzerSession]) -> AnalyzerSession? {
+        guard var best = sessions.first else { return nil }
+        for s in sessions.dropFirst() where !s.text.isEmpty {
+            guard let c = s.confidence else { continue }
+            let b = best.text.isEmpty ? -1 : (best.confidence ?? 0.5)
+            if c > b + 0.08 { best = s }
         }
-        session.onError = { [weak self] error in
+        return best
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private func listen(with sessions: [AnalyzerSession], silence: Double) async throws -> String {
+        for session in sessions {
+            session.onText = { [weak self] _ in
+                guard let self, self.continuation != nil, let b = Self.best(sessions) else { return }
+                self.heard(b.text)
+            }
+            session.onError = { [weak self] error in
+                #if DEBUG
+                print("[OSKAR.Sprache] SpeechAnalyzer-Fehler (\(session.language)): \(error)")
+                #endif
+                // Fällt eine Nebensprache aus, weiter mit den anderen
+                guard session === sessions.first else { return }
+                self?.complete(self?.transcript.isEmpty == false ? nil : error)
+            }
+        }
+        analyzerFinish = { [weak self] in
+            for s in sessions { _ = await s.finish() }
+            let b = Self.best(sessions)
+            self?.detectedLanguage = b?.language
+            self?.detectedFor = b?.text ?? ""
             #if DEBUG
-            print("[OSKAR.Sprache] SpeechAnalyzer-Fehler: \(error)")
+            print("[OSKAR.Sprache] " + sessions.map { "\($0.language) \(String(format: "%.2f", $0.confidence ?? -1)) „\($0.text.prefix(40))“" }.joined(separator: " · ")
+                  + " → \(b?.language ?? "-")")
             #endif
-            self?.complete(self?.transcript.isEmpty == false ? nil : error)
+            return b?.text ?? ""
         }
-        analyzerFinish = { await session.finish() }
-        analyzerCancel = { session.cancel() }
+        analyzerCancel = { for s in sessions { s.cancel() } }
         // Mikrofon zuerst starten: Puffer landen im Stream, bis der Analyzer sie abholt.
         // `start` darf nicht vorher abgewartet werden – es kann auf die erste Eingabe warten.
-        let feeder = session.feeder
+        let feeders = sessions.map(\.feeder)
         do {
-            try startEngine { buffer in feeder.append(buffer) }
+            try startEngine { buffer in for f in feeders { f.append(buffer) } }
         } catch {
             analyzerFinish = nil
             analyzerCancel = nil
-            session.cancel()
+            for s in sessions { s.cancel() }
             teardown()
             throw error
         }
@@ -170,7 +216,7 @@ final class SpeechInput {
         return try await withCheckedThrowingContinuation { cont in
             continuation = cont
             armSilenceTimer(bargeIn ? 600 : 8)
-            session.start()
+            for s in sessions { s.start() }
         }
     }
 
@@ -375,7 +421,7 @@ final class SpeechInput {
         if SwarmSignal.shared.mode == .listening { SwarmSignal.shared.mode = .idle }
         #if os(iOS)
         // Audio wieder freigeben (andere Apps bekommen ihre normale Lautstärke zurück)
-        if !SpeechOutput.shared.isSpeaking {
+        if !SpeechOutput.shared.isSpeaking && !holdsAudioSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         #endif

@@ -1125,6 +1125,13 @@ final class AppModel {
             // Abkürzungen ausschreiben („WA“ → WhatsApp), damit das Modell Empfänger und Kanal nicht verwechselt
             let text = Self.expandAbbreviations(text)
             var task = text
+            // Gesprochen in einer anderen Sprache als eingestellt → ausdrücklich in dieser antworten
+            if let det = SpeechInput.shared.detectedLanguage, !SpeechInput.shared.detectedFor.isEmpty,
+               text.lowercased().hasPrefix(SpeechInput.shared.detectedFor.lowercased().prefix(20)),
+               det.prefix(2) != Prefs.language.prefix(2) {
+                let name = Locale(identifier: "de").localizedString(forLanguageCode: String(det.prefix(2))) ?? det
+                task += "\n[Der Nutzer hat eben auf \(name) gesprochen – antworte auf \(name).]"
+            }
             #if os(macOS)
             // „Schick hinterher …“ ohne Empfänger → an wen zuletzt geschrieben wurde
             if let last = MacMessages.lastRecipient, Date().timeIntervalSince(last.at) < 1800,
@@ -1485,7 +1492,7 @@ final class AppModel {
                 isListening = true
                 hearing = true
                 defer { isListening = false; hearing = false }
-                let heard = try await SpeechInput.shared.listen()
+                let heard = try await SpeechInput.shared.listen(language: listenLanguage)
                 hearing = false
                 #if os(macOS)
                 // Stimme erzeugt keine Eingabe – wer redet, während man weg ist, muss sich vor der Kamera ausweisen.

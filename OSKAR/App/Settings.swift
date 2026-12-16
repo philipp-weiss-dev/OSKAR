@@ -105,6 +105,11 @@ enum Prefs {
         get { d.string(forKey: "language") ?? (Locale.current.language.languageCode?.identifier == "en" ? "en-US" : "de-DE") }
         set { d.set(newValue, forKey: "language") }
     }
+    /// Sprachen, in denen OSKAR zusätzlich gleichzeitig zuhört (erkennt selbst, welche gesprochen wird).
+    static var listenLanguages: [String] {
+        get { d.stringArray(forKey: "listenLanguages") ?? ["de-DE", "en-US"] }
+        set { d.set(newValue, forKey: "listenLanguages") }
+    }
     /// Optional – an diesem Tag gibt es ein Geburtstags-Briefing samt Song.
     static var birthday: Date? {
         get { d.object(forKey: "birthday") as? Date }
