@@ -53,7 +53,7 @@ struct PersonasView: View {
                     Label("Neue Persona", systemImage: "plus.circle.fill")
                 }
             } footer: {
-                Text("OSKAR ist die Basis: Seine Einstellungen gelten überall, wo eine Persona „Wie OSKAR“ nutzt, und seine Wolke bleibt blau. Andere Personas rufst du beim Namen oder sagst einfach, mit wem du reden willst. Nach einem Gespräch und beim nächsten Start spricht wieder die Persona „Beim Start“.
+                Text("OSKAR ist die Basis: Seine Einstellungen gelten überall, wo eine Persona „Wie OSKAR“ nutzt, und seine Wolke bleibt blau. Andere Personas rufst du beim Namen oder sagst einfach, mit wem du reden willst. Nach einem Gespräch und beim nächsten Start spricht wieder die Persona „Beim Start“.")
             }
         }
         .formStyle(.grouped)
