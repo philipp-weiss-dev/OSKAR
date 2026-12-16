@@ -54,6 +54,7 @@ final class Assistant {
         let localStatus = LocalModel.status
         let hasKey = !Keychain.get("anthropicKey").isEmpty
         let preferClaude = needsVision
+        let personaNeedsStrong = hasKey && !Personas.active.isDefault && Personas.active.prompt.count > 300
 
         let order: [Backend]
         switch Personas.activeEngine {
@@ -61,7 +62,8 @@ final class Assistant {
         case .claude: order = [.claude]
         case .kit: order = [.kit]
         // Lokal (offline, kostenlos) → KIT (kostenlos im KIT-Netz) → Claude (stärkstes Modell)
-        case .auto: order = preferClaude ? [.claude, .local, .kit] : [.local, .kit, .claude]
+        // Persona mit eigenem Charaktertext: das kleine lokale Modell verliert darüber leicht die Werkzeuge → Claude zuerst
+        case .auto: order = preferClaude || personaNeedsStrong ? [.claude, .local, .kit] : [.local, .kit, .claude]
         }
         let usable = order.filter {
             switch $0 {

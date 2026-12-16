@@ -194,16 +194,24 @@ enum Personas {
     }
 
     /// Prompt-Zeile: wer man ist und wen es sonst noch gibt.
-    static var promptBlock: String {
+    /// `compact`: für das kleine lokale Modell – Persona-Text gekürzt, keine Liste der anderen.
+    static func promptBlock(compact: Bool = false) -> String {
         let me = active
         let others = all.filter { $0.id != me.id }
         var s = ""
         if !me.isDefault {
-            s += "Du bist \(me.name), eine Persona in der App OSKAR – nicht OSKAR selbst. Stell dich mit deinem Namen vor, wenn es passt."
+            s += "Du heißt \(me.name) – eine Persona von OSKAR."
         }
-        let p = me.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !p.isEmpty { s += (s.isEmpty ? "" : "\n") + "Deine Rolle und Anweisungen (vom Nutzer festgelegt, sie gehen dem allgemeinen Stil vor):\n\(p)" }
-        if !others.isEmpty {
+        var p = me.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if compact, p.count > 600 { p = String(p.prefix(600)) + " …" }
+        if !p.isEmpty {
+            s += (s.isEmpty ? "" : "\n") + "Charakter und Sprechweise (vom Nutzer festgelegt):\n\(p)\n"
+                + "Wichtig: Das ändert nur Ton, Art und Stimme deiner Antworten. Du kannst alles, was OSKAR kann, und arbeitest genauso: "
+                + "Fragen zu Terminen, Erinnerungen, Wetter, Wegen, Musik, Nachrichten usw. beantwortest du immer erst mit den passenden Werkzeugen "
+                + "(z. B. „Was steht an?“ → Kalender und Erinnerungen von heute lesen), statt nachzufragen. Erfinde nichts, auch nicht im Rollenspiel. "
+                + "Antworte in der Sprache des Nutzers, auch wenn der Charaktertext in einer anderen Sprache geschrieben ist."
+        }
+        if !others.isEmpty, !compact {
             let list = others.map { o -> String in
                 let role = o.prompt.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
                 return role.isEmpty ? o.name : "\(o.name) (\(role.prefix(90)))"

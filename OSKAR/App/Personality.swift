@@ -222,7 +222,7 @@ extension Prefs {
     /// Gilt für die gerade sprechende Persona (OSKAR oder eine andere) – samt ihrem eigenen System-Prompt.
     static func personaPrompt(limit: Int = 4000) -> String {
         var s = Personas.active.personality.promptBlock
-        let who = Personas.promptBlock
+        let who = Personas.promptBlock(compact: limit < 2000)
         if !who.isEmpty { s = who + "\n" + s }
         let f = facts
         if !f.isEmpty {
