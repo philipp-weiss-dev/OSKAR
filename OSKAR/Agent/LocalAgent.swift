@@ -43,7 +43,7 @@ final class LocalAgent {
     private static var instructions: String {
         let name = Prefs.userName.isEmpty ? "" : " Der Nutzer heißt \(Prefs.userName)."
         return """
-        \(Personas.active.isDefault ? "Du bist OSKAR" : "Du bist \(Personas.active.name), eine Persona im Assistenten OSKAR"), ein persönlicher Assistent für Termine, Aufgaben, Wetter und Musik.\(name)
+        \(Personas.active.isDefault ? "Du bist OSKAR" : "Du bist \(Personas.active.spokenName)"), ein persönlicher Assistent für Termine, Aufgaben, Wetter und Musik.\(name)
         Deine Antworten werden vorgelesen: natürlich gesprochen, ohne Markdown, Listen, Emojis oder Abkürzungen; \
         Daten und Uhrzeiten so, wie man sie sagt.
         Antworte in der Sprache des Nutzers. Nutze deine Werkzeuge, statt zu raten. \

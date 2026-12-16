@@ -66,13 +66,14 @@ final class OskarAgent {
         """ : " Die Computersteuerung ist in den Einstellungen aus; Kurzbefehle (run_shortcut) gehen trotzdem."
         let device = "einem Mac." + control
         #else
-        let device = "einem iPhone oder iPad. Andere Apps kannst du über URL-Schemata öffnen, aber nicht direkt bedienen."
+        let device = "einem iPhone oder iPad. Andere Apps kannst du über URL-Schemata öffnen, aber nicht direkt bedienen. "
+            + "Fotos und Videos machst du mit dem Werkzeug camera (eigene Kameraansicht, speichert ins Fotoalbum) – nie über die Kamera-App."
         #endif
         let name = Prefs.userName.isEmpty ? "" : " Der Nutzer heißt \(Prefs.userName)."
         let me = Personas.active
         let intro = me.isDefault
             ? "Du bist OSKAR (Orchestrated System for Knowledge, Automation & Reasoning), ein persönlicher KI-Assistent für Organisation und Alltag."
-            : "Du bist \(me.name), eine Persona im persönlichen KI-Assistenten OSKAR – mit denselben Werkzeugen und Regeln, aber eigener Rolle und Art (siehe unten)."
+            : "Du bist \(me.spokenName), ein persönlicher KI-Assistent für Organisation und Alltag – mit eigenem Charakter (siehe unten)."
         return """
         \(intro) Du läufst auf \(device)\(name)
 

@@ -41,6 +41,13 @@ struct Persona: Codable, Identifiable, Equatable {
 
     var isDefault: Bool { id == Self.defaultID }
 
+    /// Name, wie die Persona ihn sagt: „JARVIS“ → „Jarvis“ (als Wort, nicht buchstabiert). OSKAR bleibt OSKAR.
+    var spokenName: String {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !isDefault, n.count >= 3, n == n.uppercased(), n.allSatisfy(\.isLetter) else { return n }
+        return n.prefix(1) + n.dropFirst().lowercased()
+    }
+
     /// Stimme, die wirklich spricht („wie OSKAR“ aufgelöst).
     /// „auto“ = automatisch die beste Stimme (unabhängig von OSKARs Wahl).
     var effectiveVoiceID: String {
@@ -200,7 +207,9 @@ enum Personas {
         let others = all.filter { $0.id != me.id }
         var s = ""
         if !me.isDefault {
-            s += "Du heißt \(me.name) – eine Persona von OSKAR."
+            s += "Du heißt \(me.spokenName). Nenn dich immer genau so – nicht anders geschrieben, nicht als Abkürzung oder mit Punkten, "
+                + "auch wenn der Charaktertext eine andere Schreibweise nutzt. Du bist ein eigenständiger persönlicher Assistent: "
+                + "Bezeichne dich nie als Persona, Teil, Modus oder Untersystem von OSKAR und erwähne OSKAR nur, wenn der Nutzer danach fragt."
         }
         var p = me.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if compact, p.count > 600 { p = String(p.prefix(600)) + " …" }

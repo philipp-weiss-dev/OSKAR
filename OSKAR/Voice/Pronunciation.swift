@@ -74,7 +74,24 @@ enum Pronunciation {
 
     /// `german`: Wörterbuch und deutsche Datumsform nur für deutsche Sätze – englische Texte liest die englische Stimme selbst.
     /// Lautschrift-Einträge („[ˈʃɪvoːn]“) werden für Thorsten in eine deutsch lesbare Schreibung umgesetzt.
+    /// Persona-Namen als Wort sprechen: „J.A.R.V.I.S.“ und „JARVIS“ → „Jarvis“.
+    static func personaNames(_ text: String) -> String {
+        var t = text
+        for p in Personas.custom {
+            let letters = Array(p.name.filter(\.isLetter))
+            guard letters.count >= 3 else { continue }
+            let dotted = letters.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: #"\.\s?"#) + #"\.?"#
+            let caps = NSRegularExpression.escapedPattern(for: p.name.uppercased())
+            for pat in [#"(?<![\p{L}\d])"# + dotted + #"(?![\p{L}\d])"#, #"(?<![\p{L}\d])"# + caps + #"(?![\p{L}\d])"#] {
+                let opts: String.CompareOptions = pat.contains(#"\."#) ? [.regularExpression, .caseInsensitive] : .regularExpression
+                t = t.replacingOccurrences(of: pat, with: p.spokenName, options: opts)
+            }
+        }
+        return t
+    }
+
     static func prepare(_ text: String, german: Bool = true) -> String {
+        let text = personaNames(text)
         guard german else {
             return text.replacingOccurrences(of: #"[*_#`~|]"#, with: "", options: .regularExpression)
         }
@@ -121,7 +138,7 @@ enum Pronunciation {
             if mixedAcronyms.contains(core + plural) {
                 spoken = spell(core + plural)
             } else if allCaps || (core.count == 1 && !digits.isEmpty) {
-                if acronymWords.contains(core) {
+                if acronymWords.contains(core) || Personas.all.contains(where: { $0.name.uppercased() == core && !$0.isDefault }) {
                     spoken = core.prefix(1) + core.dropFirst().lowercased() + plural
                 } else if core.count >= 4, isGermanWord(core.lowercased()) {
                     spoken = core.prefix(1) + core.dropFirst().lowercased() + plural
