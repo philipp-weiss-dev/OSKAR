@@ -82,6 +82,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
         try file.write(from: out)
         _ = try FileManager.default.replaceItemAt(v.file, withItemAt: merged)
         if !added.isEmpty { v.saveMoods(v.moods + added) }
+        v.materialChanged()
     }
 
     // MARK: - Stimmungs-Abschnitte
@@ -414,8 +415,13 @@ final class CloneVoiceServer {
         req.setValue(token, forHTTPHeaderField: "X-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let code = String(language.prefix(2))
+        // Akzent-Bremse: Spricht die Stimme eine andere Sprache als ihr Material, übernimmt Chatterbox sonst dessen
+        // Aussprache – mit cfg 0 deutlich weniger (Empfehlung der Chatterbox-Entwickler).
+        let material = voice.materialLanguage
+        if material == nil { MaterialLanguageDetector.ensure(voice) }
+        let cfg = material.map { $0.code != code } == true ? 0.0 : 0.5
         var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": code == "nb" ? "no" : code,
-                                   "exaggeration": Self.exaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
+                                   "exaggeration": Self.exaggeration(emotion), "cfg": cfg, "steps": Prefs.cloneVoiceSteps]
         // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
         let windows = voice.moodWindows(for: emotion)
         if let emotion, !windows.isEmpty { body["mood"] = emotion.rawValue; body["windows"] = windows }

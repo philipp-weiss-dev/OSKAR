@@ -30,6 +30,26 @@ struct CloneVoiceSettingsView: View {
     @State private var recordedMoods: [CloneVoice.MoodMark] = []
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
+    /// Sprache des Materials: erkannt oder selbst gesetzt. Spricht die Stimme eine andere Sprache, bremst OSKAR den Akzent.
+    private func languageMenu(_ v: CloneVoice) -> some View {
+        let _ = tick
+        let l = v.materialLanguage
+        let label = l.map { m in (CloneVoice.materialLanguages.first { $0.code == m.code }?.label ?? m.code) + (m.manual ? "" : " (erkannt)") } ?? "wird erkannt …"
+        return Menu {
+            ForEach(CloneVoice.materialLanguages, id: \.code) { lang in
+                Button(lang.label) { v.setMaterialLanguage(.init(code: lang.code, manual: true)); tick = Date() }
+            }
+            Divider()
+            Button("Automatisch erkennen") { v.setMaterialLanguage(nil); MaterialLanguageDetector.ensure(v); tick = Date() }
+        } label: {
+            Text("Sprache des Materials: \(label)").font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("In anderen Sprachen spricht die Stimme mit gebremstem Akzent. Am besten klingt sie in der Sprache ihres Materials.")
+        .onAppear { MaterialLanguageDetector.ensure(v) }
+    }
+
     var body: some View {
         Form {
             Section {
@@ -58,6 +78,7 @@ struct CloneVoiceSettingsView: View {
                             Text(v.name)
                             Text("\(Self.duration(v.seconds)) Material\(Self.moodSummary(v)) · Einverständnis bestätigt am \(v.consentAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.caption).foregroundStyle(.secondary)
+                            languageMenu(v)
                         }
                         Spacer()
                         Menu("Material +") {
