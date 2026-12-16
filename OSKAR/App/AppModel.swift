@@ -60,6 +60,8 @@ final class AppModel {
     var backendLabel = ""
     /// Name der gerade sprechenden Persona (Titel oben).
     var personaName = "OSKAR"
+    /// Wolkenfarbe der sprechenden Persona – auch Akzentfarbe der Schrift.
+    var personaColor = Persona.RGB.oskar
     /// Lautlos sprechen (Lippenlesen über die Frontkamera)
     @ObservationIgnored let silent = SilentSpeech()
 
@@ -137,6 +139,7 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 SwarmSignal.shared.color = p.color
                 self?.personaName = p.name
+                self?.personaColor = p.color
                 Fillers.prepare()
                 #if os(macOS)
                 CloneVoiceServer.shared.prepareIfSelected()
@@ -1002,6 +1005,7 @@ final class AppModel {
             let old = Personas.active.name
             Personas.activate(p.id)
             personaName = p.name
+            personaColor = p.color
             SwarmSignal.shared.color = p.color
             agent.personaSwitched(from: old, to: p.name)
             lines.append(.init(role: .system, text: "\(p.name) übernimmt."))

@@ -25,7 +25,13 @@ struct RootView: View {
     @AppStorage("chatFontDesign") private var chatFontDesign = "default"
     private var chatStyle: ChatStyle { ChatStyle(size: chatFontSize, design: ChatStyle.design(chatFontDesign)) }
 
-    private let accent = Color(red: 0.35, green: 0.65, blue: 1)
+    /// Akzentfarbe folgt der Wolke der sprechenden Persona (OSKAR: unverändert hellblau).
+    private var accent: Color {
+        let c = model.personaColor
+        guard c != .oskar else { return Color(red: 0.35, green: 0.65, blue: 1) }
+        let a = c.mix(.white, 0.2)
+        return Color(red: a.r, green: a.g, blue: a.b)
+    }
 
     var body: some View {
         ZStack {
