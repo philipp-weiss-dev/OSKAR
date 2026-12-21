@@ -94,6 +94,58 @@ final class SwarmSignal: @unchecked Sendable {
         if Date() < emotionUntil { emotionUntil = Date().addingTimeInterval(hold) }
     }
     var currentEmotion: Emotion { Date() < emotionUntil ? emotion : .neutral }
+
+    /// Grundstimmung (über Stunden, siehe `MoodState`) – so sieht „neutral“ gerade aus. Sehr dezent.
+    var baseline = Emotion.Feel()
+
+    // MARK: Körpersprache
+
+    /// Einmalige Gesten, die der Renderer beim nächsten Bild abholt.
+    enum Gesture: Equatable {
+        /// Luft holen vor dem Antworten – Tiefe 0…1 (länger erwartete Antwort = tiefer). Gehalten, bis danach gesprochen
+        /// wird, höchstens `hold` Sekunden.
+        case inhale(Float, hold: Float = 2.5)
+        /// Kleines Nicken beim Zuhören.
+        case nod
+        /// Erster Gedanke ist da („Aha“): kurzes Aufleuchten.
+        case aha
+        /// Aufmerken: jemand fängt an zu sprechen, jemand kommt zurück.
+        case perk
+        /// Lachen: ein paar leichte, schnelle Hüpfer.
+        case laugh
+    }
+    private var gestures: [Gesture] = []
+    func gesture(_ g: Gesture) {
+        gestures.append(g)
+        if gestures.count > 12 { gestures.removeFirst(gestures.count - 12) }
+    }
+    /// Vom Renderer pro Bild: alle seit dem letzten Bild angefallenen Gesten.
+    func takeGestures() -> [Gesture] {
+        defer { gestures.removeAll() }
+        return gestures
+    }
+
+    /// Wohin der Schwarm schauen soll (Bildschirmrichtung: x nach rechts, y nach oben, je etwa −1…1) und bis wann.
+    /// Z. B. zum Mauszeiger oder kurz nach unten zum Eingabefeld. Sonst schaut er je nach Modus.
+    private(set) var lookTarget: (point: SIMD2<Float>, until: Date)?
+    func look(at p: SIMD2<Float>, hold: TimeInterval = 0.8) {
+        lookTarget = (SIMD2(max(-1, min(1, p.x)), max(-1, min(1, p.y))), Date().addingTimeInterval(hold))
+    }
+    var currentLook: SIMD2<Float>? {
+        guard let l = lookTarget, Date() < l.until else { return nil }
+        return l.point
+    }
+    /// Wo das Gesicht des Nutzers gerade ist (gleiches Koordinatensystem; aus der Kamera, nur wenn sie ohnehin läuft).
+    var face: (point: SIMD2<Float>, at: Date)?
+    var currentFace: SIMD2<Float>? {
+        guard let f = face, Date().timeIntervalSince(f.at) < 1.5 else { return nil }
+        return f.point
+    }
+
+    /// Satzmelodie beim Sprechen: Tonhöhe relativ zum Stück (−1 tief … 1 hoch) und Betonung (0…1).
+    /// Der Schwarm hebt und senkt sich mit der Stimme, wie ein Kopf beim Reden.
+    var pitch: Float = 0
+    var stress: Float = 0
 }
 
 /// Simuliert einen dreidimensionalen Partikelschwarm.
@@ -174,6 +226,52 @@ final class SwarmEngine {
     private var swayPhase: Float = 0
     private var swirlPhase: Float = 0
 
+    // MARK: Körper (Federn statt Überblenden – kleines Ausholen und Nachschwingen wie bei Lebewesen)
+
+    /// Gedämpfte Feder: folgt dem Ziel mit leichtem Überschwingen, Stöße (`v`) wirken wie kurze Gesten.
+    struct Spring {
+        var x: Float = 0
+        var v: Float = 0
+        mutating func step(to target: Float, dt: Float, omega: Float, zeta: Float) {
+            v += (omega * omega * (target - x) - 2 * zeta * omega * v) * dt
+            x += v * dt
+        }
+    }
+    /// Größe (relative Abweichung), Höhe (Nicken, Satzmelodie), Leuchten (Aha, Einatmen).
+    private var bodyScale = Spring(), bodyY = Spring(), glow = Spring()
+    private var lastMode: SwarmMode = .idle
+    /// Luft holen: Hüllkurve 0…1, Tiefe, und ob noch auf den ersten Ton gewartet wird.
+    private var breath: Float = 0
+    private var breathDepth: Float = 0
+    private var breathAge: Float = 99
+    /// Lachen: Zeit seit Beginn (Sekunden), < 0 = lacht gerade nicht.
+    private var laughAge: Float = -1
+    private var lastStress: Float = 0
+
+    /// Blickrichtung in Bildschirm-Koordinaten (x rechts, y oben, z zum Betrachter) – federnd wie ein Kopf.
+    private var gaze = SIMD3<Float>(0, 0, 1)
+    private var gazeVel = SIMD3<Float>(repeating: 0)
+    /// Wie deutlich die „Vorderseite“ gerade ist (Zuhören/Sprechen klar, Ruhe kaum).
+    private var focus = Spring()
+    /// Beim Nachdenken schaut der Schwarm zur Seite – jedes Mal mal links, mal rechts.
+    private var thinkSide: Float = 1
+    /// Aufsummierte Phase der Denk-Ringe (Tempo schwankt – nie „Zeit × Tempo“ rechnen).
+    private var thinkPhase: Float = 0
+    /// Blickrichtung in Schwarm-Koordinaten (für dieses Bild).
+    private var gazeWorld = SIMD3<Float>(0, 0, 1)
+
+    /// Kamerawinkel (Gieren, Nicken), aus denen der Renderer projiziert.
+    var cameraAngles: (yaw: Float, pitch: Float) {
+        let t = Float(cameraTime)
+        return (t * 0.07, 0.28 * sin(t * 0.05))
+    }
+    /// Blickrichtung auf dem Bildschirm (für den Lichtkern) und wie deutlich sie ist.
+    var gazeOnScreen: SIMD2<Float> { SIMD2(gaze.x, gaze.y) * max(0, focus.x) }
+    /// Größe und Höhe des Körpers (für den Lichtkern).
+    var bodyScaleFactor: Float { 1 + bodyScale.x }
+    var bodyLift: Float { bodyY.x }
+    var glowBoost: Float { max(-0.3, glow.x) }
+
     init(count: Int = 560) {
         let golden = Float.pi * (3 - sqrt(5))
         particles = (0..<count).map { i in
@@ -201,19 +299,34 @@ final class SwarmEngine {
         return options.min { abs(log2(beatHz * $0 / wanted)) < abs(log2(beatHz * $1 / wanted)) } ?? 1
     }
 
+    /// Körpersprache für ein Bild: Gesten, Blickziele und Satzmelodie (siehe `SwarmSignal`).
+    struct Cues {
+        var gestures: [SwarmSignal.Gesture] = []
+        /// Ausdrückliches Blickziel (Mauszeiger, Eingabefeld).
+        var look: SIMD2<Float>?
+        /// Gesicht des Nutzers (Kamera).
+        var face: SIMD2<Float>?
+        var pitch: Float = 0
+        var stress: Float = 0
+        /// So sieht „neutral“ in der aktuellen Grundstimmung aus.
+        var baseline = Emotion.Feel()
+    }
+
     /// `musicCut`: gerade über eine harte Song-Grenze (Drop, Break) gesprungen → Stimmung kurz schnell überblenden.
     func step(dt rawDt: Double, mode: SwarmMode, level: Float, emotion: Emotion = .neutral, music: MoodMix? = nil,
-              musicCut: Bool = false, beat: (hz: Float, position: Double)? = nil) {
+              musicCut: Bool = false, beat: (hz: Float, position: Double)? = nil, cues: Cues = Cues()) {
         let dt = Float(min(rawDt, 1.0 / 20.0))
         time += Double(dt)
 
-        // Emotion weich überblenden; beim Wechsel kurz aufblähen (Überraschung am stärksten)
+        // Emotion weich überblenden; beim Wechsel kurz aufblähen (Überraschung am stärksten).
+        // Ohne ausdrückliches Gefühl gilt die Grundstimmung (ändert sich über Stunden, kaum sichtbar).
         if emotion != lastEmotion {
             burst = max(burst, emotion.feel.burst)
             lastEmotion = emotion
         }
-        feel.approach(emotion.feel, 1 - exp(-dt * 1.8))
+        feel.approach(emotion == .neutral ? cues.baseline : emotion.feel, 1 - exp(-dt * 1.8))
         burst *= exp(-dt * 2.2)
+        stepBody(dt: dt, mode: mode, cues: cues)
         if let beat {
             // Emotions-Rhythmus (Hüpfen, Herzschlag, Wogen) auf den Songtakt legen: passendes Vielfaches des Takts
             // wählen und die Phase sanft auf die Songposition ziehen – so fallen Impulse auf die Schläge.
@@ -224,7 +337,11 @@ final class SwarmEngine {
             err -= err.rounded()            // auf −0,5…0,5 Zyklen
             beatPhase += err * min(1, dt * 3)
         } else {
-            beatPhase = (beatPhase + dt * feel.rate).truncatingRemainder(dividingBy: 1000)
+            // Kein Metronom: Lebendiges schwankt leicht im Takt (wie die Variabilität eines Herzschlags).
+            // Mehrere langsame, nicht im Verhältnis stehende Schwingungen – wiederholt sich praktisch nie.
+            let tm = Float(time.truncatingRemainder(dividingBy: 100_000))
+            let drift = 0.5 * sin(tm * 0.37) + 0.3 * sin(tm * 0.91 + 1.3) + 0.2 * sin(tm * 2.3 + 0.4)
+            beatPhase = (beatPhase + dt * feel.rate * (1 + 0.08 * drift)).truncatingRemainder(dividingBy: 1000)
         }
         fieldTime += Double(dt * feel.speed)
         cameraTime += Double(dt * (0.6 + 0.4 * feel.speed))
@@ -271,6 +388,9 @@ final class SwarmEngine {
             swayPhase += dt * motion.swayRate * 2 * .pi * viz
         }
         swirlPhase += dt * motion.swirl * 0.8 * viz
+        // Denk-Ringe: langsamer als ein Ladekreisel und im Tempo unregelmäßig – mal stockend, mal flüssiger
+        let tm = Float(time.truncatingRemainder(dividingBy: 100_000))
+        thinkPhase += dt * feel.speed * (0.62 + 0.28 * (0.6 * sin(tm * 0.21) + 0.4 * sin(tm * 0.57 + 2)))
         let follow = 1 - exp(-dt * (5.5 + 10 * motion.chaos * viz))
         let lvl = smoothedLevel
 
@@ -292,9 +412,118 @@ final class SwarmEngine {
             var target = dirLen > 0.0001 ? sum / dirLen * (radius / total) : p.pos
             target = applyFeel(target, p, t, pulse)
             target = applyMusic(target, p, viz)
-            particles[i].pos += (target - p.pos) * follow
-            particles[i].brightness = bright / total * feel.bright
+            let (body, shine) = applyBody(target)
+            particles[i].pos += (body - p.pos) * follow
+            particles[i].brightness = bright / total * feel.bright * shine
         }
+    }
+
+    // MARK: - Körpersprache
+
+    /// Federn, Atem, Blick: alles, was der Schwarm als Ganzes „tut“.
+    private func stepBody(dt: Float, mode: SwarmMode, cues: Cues) {
+        // Moduswechsel: kleines Ausholen statt glattem Überblenden
+        if mode != lastMode {
+            switch mode {
+            case .listening: bodyScale.v += 0.30; bodyY.v += 0.12          // zuwenden, „lehnt sich vor“
+            case .thinking: bodyScale.v -= 0.22; thinkSide = Bool.random() ? 1 : -1
+            case .speaking: bodyScale.v += 0.35                             // ausatmen ins Sprechen
+            case .idle: bodyScale.v -= 0.12
+            }
+            lastMode = mode
+            modeAge = 0
+        }
+        modeAge += dt
+        for g in cues.gestures {
+            switch g {
+            case .inhale(let depth, let hold):
+                breathDepth = max(0.25, min(1, depth)); breathHold = hold; breathAge = 0
+            case .nod: bodyY.v -= 0.55
+            case .aha: glow.v += 2.6; bodyScale.v += 0.25
+            case .perk: bodyY.v += 0.35; bodyScale.v += 0.2; glow.v += 1.0
+            case .laugh: laughAge = 0
+            }
+        }
+        // Luft holen: in ~0,4 s einziehen, halten bis zum ersten Ton (der danach beginnt) oder bis die Zeit um ist, dann loslassen –
+        // die Feder schwingt beim Loslassen von selbst etwas über (Ausatmen ins Sprechen).
+        breathAge += dt
+        let spokeSince = mode == .speaking && modeAge < breathAge
+        let holding = breathAge < breathHold && !spokeSince
+        let breathTarget: Float = breathAge < 0.4 && holding ? breathAge / 0.4 : (holding ? 1 : 0)
+        breath += (breathTarget - breath) * (1 - exp(-dt * (breathTarget > breath ? 8 : 4)))
+
+        let speakW = weight(.speaking)
+        bodyScale.step(to: -0.035 * breathDepth * breath + (mode == .listening ? 0.015 : 0), dt: dt, omega: 7.5, zeta: 0.5)
+        // Höhe folgt beim Sprechen der Satzmelodie – wie ein Kopf, der mit der Stimme mitgeht
+        bodyY.step(to: speakW * max(-1, min(1, cues.pitch)) * 0.03, dt: dt, omega: 9, zeta: 0.42)
+        // Betonung: kleiner Impuls nach außen, wenn eine betonte Silbe einsetzt
+        if cues.stress > lastStress + 0.25 { bodyScale.v += 0.12 * cues.stress * speakW }
+        lastStress = cues.stress
+        glow.step(to: 0.18 * breath * breathDepth, dt: dt, omega: 6, zeta: 0.6)
+        // Lachen: ein paar leichte, schnelle Hüpfer, die abklingen (direkt, nicht über die Feder – die wäre zu träge)
+        if laughAge >= 0 {
+            laughAge += dt
+            if laughAge > 1.1 { laughAge = -1; laughOffset = 0; laughShine = 0 } else {
+                let fade = 1 - laughAge / 1.1
+                laughOffset = 0.026 * abs(sin(laughAge * .pi * 2 * 4.2)) * fade
+                laughShine = 0.22 * fade
+            }
+        }
+
+        // Blick: zuhören = zum Nutzer, nachdenken = zur Seite und leicht nach oben (wie Menschen beim Überlegen),
+        // sprechen = zum Nutzer, Ruhe = schweift langsam umher. Kurz vor dem Antworten (Einatmen) schaut er zurück.
+        let tm = Float(time.truncatingRemainder(dividingBy: 100_000))
+        let faceDir = cues.face.map { SIMD3<Float>($0.x * 0.5, $0.y * 0.4, 1) }
+        var target: SIMD3<Float>
+        var focusTarget: Float
+        switch mode {
+        case .listening:
+            target = faceDir ?? SIMD3(0, 0.04, 1); focusTarget = 1
+        case .thinking:
+            target = SIMD3(thinkSide * 0.8 + 0.1 * sin(tm * 0.7), 0.5 + 0.1 * sin(tm * 0.53), 0.35); focusTarget = 0.75
+        case .speaking:
+            target = faceDir ?? SIMD3(0.06 * sin(tm * 0.31), 0.03 * sin(tm * 0.43), 1); focusTarget = 0.85
+        case .idle:
+            target = SIMD3(0.45 * sin(tm * 0.071) + 0.2 * sin(tm * 0.23), 0.25 * sin(tm * 0.053 + 1), 1); focusTarget = 0.35
+        }
+        if breath > 0.3, mode != .speaking { target = faceDir ?? SIMD3(0, 0.03, 1); focusTarget = max(focusTarget, 0.9) }
+        if let look = cues.look, mode != .thinking {
+            target = SIMD3(look.x * 0.85, look.y * 0.85, 0.75); focusTarget = max(focusTarget, 0.8)
+        }
+        target = simd_normalize(target)
+        let omega: Float = 8, zeta: Float = 0.85
+        gazeVel += (omega * omega * (target - gaze) - 2 * zeta * omega * gazeVel) * dt
+        gaze = simd_normalize(gaze + gazeVel * dt)
+        focus.step(to: focusTarget, dt: dt, omega: 4, zeta: 0.9)
+        // Bildschirm- in Schwarm-Koordinaten (Kameradrehung des Renderers rückwärts)
+        let (yaw, pitch) = cameraAngles
+        let cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
+        let y = gaze.y * cp + gaze.z * sp
+        let z1 = -gaze.y * sp + gaze.z * cp
+        gazeWorld = SIMD3(gaze.x * cy + z1 * sy, y, -gaze.x * sy + z1 * cy)
+    }
+
+    private var modeAge: Float = 0
+    private var breathHold: Float = 2.5
+    private var laughOffset: Float = 0
+    private var laughShine: Float = 0
+
+    /// Körper auf einen Punkt anwenden: Vorderseite in Blickrichtung (vorgewölbt, dichter, heller), Größe, Höhe.
+    /// Liefert die Position und einen Helligkeitsfaktor.
+    private func applyBody(_ v: SIMD3<Float>) -> (SIMD3<Float>, Float) {
+        let len = max(0.001, simd_length(v))
+        let dir = v / len
+        let f = max(0, focus.x)
+        let a = simd_dot(dir, gazeWorld)
+        let cx = max(0, min(1, (a - 0.45) / 0.55))
+        let cap: Float = cx * cx * (3 - 2 * cx)
+        var out = v
+        if f > 0.01, cap > 0 {
+            out = simd_normalize(dir + gazeWorld * (0.18 * f * cap)) * len * (1 + 0.05 * f * cap * cap)
+        }
+        out *= bodyScaleFactor
+        out.y += bodyY.x + laughOffset
+        return (out, (1 + 0.5 * f * cap * cap) * (1 + glowBoost + laughShine))
     }
 
     // MARK: - Emotion
@@ -393,14 +622,15 @@ final class SwarmEngine {
         let u = simd_normalize(simd_cross(axis, SIMD3(0.31, 0.12, 0.94)))
         let v = simd_cross(axis, u)
         let dirSign: Float = p.ring % 2 == 0 ? 1 : -1
-        let angle = p.seed * .pi * 2 + t * (1.3 + 0.35 * k) * dirSign * p.speed
+        let angle = p.seed * .pi * 2 + thinkPhase * (1.3 + 0.35 * k) * dirSign * p.speed
         let ringDir = u * cos(angle) + v * sin(angle)
         // Ringe leicht unrund und atmend statt perfekte Kreise
         let radius = (0.55 + 0.15 * k + 0.04 * sin(angle * mood.lobes + t * 2)) * shape(ringDir, t)
         // Ringe als dicke Bänder statt dünner Linien – bleiben auch von der Seite gesehen voluminös
         let thickness = (p.speed - 1) * 0.35 + sin(angle * mood.lobes + t * 2.4 + k) * 0.08
         let pos = ringDir * (radius + (p.shell - 1) * 0.3) + axis * thickness
-        let flicker = 0.55 + 0.45 * sin(t * 9 + p.seed * 40)
+        // Ruhiges Glimmen statt schnellem Flackern – konzentriert, nicht hektisch
+        let flicker = 0.7 + 0.3 * sin(t * 3.5 + p.seed * 40)
         return (pos, 0.6 + 0.5 * flicker)
     }
 

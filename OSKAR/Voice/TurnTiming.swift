@@ -92,7 +92,44 @@ enum TurnTiming {
         utteranceWords = text.split(whereSeparator: { $0.isWhitespace }).count
     }
 
+    // MARK: Lautstärke des Nutzers (für leises Mitgehen: flüstert er, wird OSKAR leiser)
+    private static var loudSum: Double = 0, loudCount = 0
+    /// Üblicher Abstand der Stimme zum Grundrauschen (dB), langsam gelernt.
+    private static var loudBase: Double = UserDefaults.standard.object(forKey: "turn.loud") as? Double ?? 0
+    /// Wie viel lauter (+) oder leiser (−) als gewohnt der Nutzer zuletzt sprach (dB).
+    private(set) static var lastLoudness: Double = 0
+
+    /// Pegel über dem Rauschen, während der Nutzer spricht.
+    static func noteLoudness(_ db: Double) {
+        loudSum += db
+        loudCount += 1
+    }
+
+    private static func finishLoudness() {
+        defer { loudSum = 0; loudCount = 0 }
+        guard loudCount >= 20 else { return }
+        let avg = loudSum / Double(loudCount)
+        if loudBase == 0 { loudBase = avg }
+        lastLoudness = max(-15, min(15, avg - loudBase))
+        loudBase = loudBase * 0.9 + avg * 0.1
+        UserDefaults.standard.set(loudBase, forKey: "turn.loud")
+    }
+
+    /// Lautstärke der eigenen Stimme: leise angesprochen → leiser antworten (bis −28 %), laut → etwas lauter (+8 %).
+    static var volumeFactor: Double {
+        guard Prefs.mirrorVoice else { return 1 }
+        return min(1.08, max(0.72, 1 + lastLoudness * 0.022))
+    }
+
+    /// Ausdruck der eigenen Stimme: aufgeregt (laut, schnell) → lebhafter, ruhig → gedämpfter (Chatterbox ±0,07).
+    static var energyOffset: Double {
+        guard Prefs.mirrorVoice else { return 0 }
+        return max(-0.07, min(0.07, lastLoudness / 6 * 0.04 + (lastRate > 0 && userRate > 0 ? (lastRate / userRate - 1) * 0.12 : 0)))
+    }
+    private static var lastRate: Double = 0
+
     private static func finishUtterance() {
+        finishLoudness()
         defer { utteranceStart = nil; utteranceWords = 0 }
         guard let start = utteranceStart, let end = lastSpeech, utteranceWords >= 6 else { return }
         let seconds = end.timeIntervalSince(start)
@@ -100,6 +137,7 @@ enum TurnTiming {
         // Erste Erkennung kommt erst nach dem ersten Wort – grob ausgleichen
         let rate = Double(utteranceWords) / (seconds + 0.4)
         guard rate > 0.8, rate < 6 else { return }
+        lastRate = rate
         userRate = userRate == 0 ? rate : userRate * 0.8 + rate * 0.2
         UserDefaults.standard.set(userRate, forKey: "turn.rate")
     }

@@ -82,6 +82,11 @@ final class MouthWatch: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         samples.append((now, Double(height / width)))
         if samples.count > 30 { samples.removeFirst(samples.count - 30) }
         lock.unlock()
+        // Wo sitzt der Nutzer? Der Schwarm schaut dorthin. Das Kamerabild ist nicht gespiegelt: Wer sich (aus seiner Sicht)
+        // nach rechts bewegt, wandert im Bild nach links. Die Kamera sitzt über dem Bildschirm → Gesicht meist leicht oben.
+        let box = face.boundingBox
+        let point = SIMD2<Float>(Float(0.5 - box.midX) * 2, Float(box.midY - 0.6) * 2)
+        DispatchQueue.main.async { SwarmSignal.shared.face = (point, now) }
     }
 }
 #endif

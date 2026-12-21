@@ -19,6 +19,9 @@ final class SpeechInput {
     var onPartial: ((String) -> Void)?
     /// Kurze Denkpause mitten in einem längeren Redezug – Gelegenheit für ein leises „mhm“ (Gesprächsmodus).
     var onBackchannelMoment: (() -> Void)?
+    /// Nutzer sucht nach einem Wort und stockt („wie heißt das nochmal …“) – mit dem bisher Gesagten.
+    var onWordSearch: ((String) -> Void)?
+    private var wordSearchFor: String?
     /// Satz klingt fertig und ist kurz stabil – Gelegenheit, schon nachzuschlagen (Vorausdenken).
     var onLikelyComplete: ((String) -> Void)?
     /// Mikrofon hängt an der gemeinsamen Engine (Echounterdrückung im Gesprächsmodus).
@@ -27,10 +30,15 @@ final class SpeechInput {
     private var acousticCheck: Task<Void, Never>?
     private var pauseCheck: Task<Void, Never>?
     private var lastBackchannel = Date.distantPast
+    private var nodCheck: Task<Void, Never>?
+    private var lastNod = Date.distantPast
+    private var nodSpacing = 4.0
     private var silenceBase = 1.4
     /// Kamera-Fernauslöser offen: Audio-Sitzung nicht umstellen und nach dem Zuhören nicht freigeben –
     /// sie trägt gleichzeitig den Videoton.
     var holdsAudioSession = false
+    /// Läuft gerade eine Erkennung (jemand könnte sprechen)?
+    var isHearing: Bool { continuation != nil }
     /// Zuhören, während OSKAR spricht (Gesprächsmodus): Schwarm bleibt im Sprechmodus, kein Aufgeben nach 8 s.
     private var bargeIn = false
     /// Wann der Nutzer angefangen hat zu sprechen (für „OSKAR übernimmt nach langem Monolog“).
@@ -104,6 +112,7 @@ final class SpeechInput {
         #endif
 
         transcript = ""
+        if !bargeIn { Listener.reset() }
         silenceBase = silence
         noiseFloor = -60; peak = -35; levelLog = 0
         TurnAudio.shared.reset()
@@ -265,6 +274,7 @@ final class SpeechInput {
         silenceTimer?.cancel()
         acousticCheck?.cancel()
         pauseCheck?.cancel()
+        nodCheck?.cancel()
         task?.cancel()
         analyzerCancel?()
         analyzerCancel = nil
@@ -301,7 +311,14 @@ final class SpeechInput {
         transcript = text
         onPartial?(text)
         guard changed else { return }
-        if utteranceStart == nil, !text.isEmpty { ClaudeClient.preconnect() }   // TLS steht, bevor die Frage fertig ist
+        if utteranceStart == nil, !text.isEmpty {
+            ClaudeClient.preconnect()   // TLS steht, bevor die Frage fertig ist
+            if !bargeIn { SwarmSignal.shared.gesture(.perk) }   // jemand spricht – aufmerken
+            #if os(macOS)
+            CloneVoiceServer.shared.warmIfIdle()   // Stimme ins RAM holen, solange noch gesprochen wird
+            #endif
+        }
+        if !bargeIn { Listener.heard(text) }
         TurnTiming.userSpoke(text)
         lastHeardAt = Date()
         let delay = endpointDelay(text, base: silenceBase)
@@ -332,6 +349,28 @@ final class SpeechInput {
                 self.armSilenceTimer(0.05)            // klingt eindeutig fertig → sofort
             } else if p < 0.3 {
                 self.armSilenceTimer(max(delay, 1.5)) // klingt nach „geht noch weiter“ → Zeit lassen
+            }
+        }
+        // Wort auf der Zunge: nach kurzem Stocken einmal je Stelle anbieten
+        if shape != .complete, !bargeIn, onWordSearch != nil, Humanity.isSearchingWord(text), wordSearchFor != text {
+            let said = text
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(700))
+                guard let self, self.lastHeardAt == heardAt, self.continuation != nil else { return }
+                self.wordSearchFor = said
+                self.onWordSearch?(said)
+            }
+        }
+        // Kurze Pause mitten im Erzählen → sichtbar nicken (häufiger und früher als das hörbare „mhm“)
+        nodCheck?.cancel()
+        if shape != .complete, !bargeIn, let start = utteranceStart, Date().timeIntervalSince(start) > 2.5,
+           Date().timeIntervalSince(lastNod) > nodSpacing {
+            nodCheck = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(380))
+                guard let self, !Task.isCancelled, self.lastHeardAt == heardAt, self.continuation != nil else { return }
+                self.lastNod = Date()
+                self.nodSpacing = .random(in: 3.5...6)
+                SwarmSignal.shared.gesture(.nod)
             }
         }
         // Längerer Redezug, Denkpause mitten im Satz → ab und zu ein leises „mhm“
@@ -391,7 +430,12 @@ final class SpeechInput {
         silenceTimer?.cancel()
         acousticCheck?.cancel()
         pauseCheck?.cancel()
-        if error == nil, !transcript.isEmpty, !bargeIn { TurnTiming.turnEnded() }
+        nodCheck?.cancel()
+        if error == nil, !transcript.isEmpty, !bargeIn {
+            TurnTiming.turnEnded()
+            // Kurz nach dem Ende der Frage Luft holen – tiefer, wenn eine längere Antwort zu erwarten ist
+            SwarmSignal.shared.gesture(.inhale(Listener.breathDepth(for: transcript)))
+        }
         request?.endAudio()
         task?.finish()
         let finish = analyzerFinish
@@ -444,6 +488,7 @@ final class SpeechInput {
         let range = max(14, peak - noiseFloor)
         let level = max(0, min(1, (db - noiseFloor - 4) / range))
         SwarmSignal.shared.level = max(SwarmSignal.shared.level, level)
+        if level > 0.2, !bargeIn, utteranceStart != nil { TurnTiming.noteLoudness(Double(db - noiseFloor)) }
         #if DEBUG
         levelLog += 1
         if levelLog % 25 == 0 { print("[OSKAR.Pegel] dB \(Int(db)) Rauschen \(Int(noiseFloor)) Spitze \(Int(peak)) → \(String(format: "%.2f", level))"); fflush(stdout) }

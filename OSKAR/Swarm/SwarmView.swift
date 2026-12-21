@@ -6,7 +6,6 @@ import simd
 struct SwarmView: View {
     var signal: SwarmSignal = .shared
     @State private var engine = SwarmEngine()
-
     var body: some View {
         TimelineView(.animation) { timeline in
             Canvas(rendersAsynchronously: false) { ctx, size in
@@ -23,8 +22,10 @@ struct SwarmView: View {
                 signal.level *= Float(exp(-dt * 3))
                 // Abschnitt des laufenden Songs (kann an einem Drop kurz einen Gefühls-Akzent setzen → vor der Emotion lesen)
                 let music = signal.musicFrame()
+                let cues = SwarmEngine.Cues(gestures: signal.takeGestures(), look: signal.currentLook, face: signal.currentFace,
+                                            pitch: signal.pitch, stress: signal.stress, baseline: signal.baseline)
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
-                            music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat)
+                            music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat, cues: cues)
                 draw(&ctx, size: size)
             } symbols: {
                 GlowSprite(palette: palette).tag(0)
@@ -38,26 +39,27 @@ struct SwarmView: View {
     private func draw(_ ctx: inout GraphicsContext, size: CGSize) {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let scale = Float(min(size.width, size.height)) * 0.30
-        let t = Float(engine.cameraTime)
         let feel = engine.feel
         let pal = palette
         // Bei anderen Farben färbt die Emotion nur noch leicht um – sonst würde etwa Gold durch den blauen Filter grünlich
         let ft = pal.isOskar ? feel.tint : SIMD3<Float>(repeating: 1) - (SIMD3<Float>(repeating: 1) - feel.tint) * 0.4
         let tint = Color(red: Double(ft.x), green: Double(ft.y), blue: Double(ft.z))
-        let yaw = t * 0.07
-        let pitch = 0.28 * sin(t * 0.05)
+        let (yaw, pitch) = engine.cameraAngles
         let cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
         let focal: Float = 3.0
         let think = engine.weight(.thinking)
         let speak = engine.weight(.speaking)
 
-        // Zentraler Lichtkern
-        let coreR = CGFloat(scale) * CGFloat(0.9 + engine.level * 0.4)
-        let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright)
+        // Zentraler Lichtkern – rückt leicht in Blickrichtung, atmet mit dem Körper
+        let look = engine.gazeOnScreen
+        let coreCenter = CGPoint(x: center.x + CGFloat(look.x * scale * 0.14),
+                                 y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift) * scale))
+        let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor)
+        let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost)
         let coreTint = Color(red: pal.core.r * Double(ft.x), green: pal.core.g * Double(ft.y), blue: pal.core.b * Double(ft.z))
-        ctx.fill(Path(ellipseIn: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)),
+        ctx.fill(Path(ellipseIn: CGRect(x: coreCenter.x - coreR, y: coreCenter.y - coreR, width: coreR * 2, height: coreR * 2)),
                  with: .radialGradient(Gradient(colors: [coreTint.opacity(coreAlpha), .clear]),
-                                       center: center, startRadius: 0, endRadius: coreR))
+                                       center: coreCenter, startRadius: 0, endRadius: coreR))
 
         guard let sprite = ctx.resolveSymbol(id: 0) else { return }
 

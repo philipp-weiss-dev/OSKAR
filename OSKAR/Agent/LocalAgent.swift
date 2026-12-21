@@ -56,6 +56,7 @@ final class LocalAgent {
         Fehlt Wesentliches (woran erinnert werden soll, worum es beim Termin geht), frag erst nach, statt etwas anzulegen. \
         Datumsangaben für Werkzeuge im Format yyyy-MM-dd'T'HH:mm in lokaler Zeit.
         \(Prefs.personaPrompt(limit: 1200))
+        \(Humanity.systemBlock)
         \(Emotion.silentHint)
         \(Emotion.promptHint)
         """
@@ -63,7 +64,7 @@ final class LocalAgent {
 
     private func makeSession() -> LanguageModelSession {
         var tools: [any Tool] = [CalendarTool(), CreateEventTool(), RemindersTool(), CreateReminderTool(), EditReminderTool(),
-                                 WeatherTool(), TravelTool(), MusicTool(), MusicControlTool(), RememberTool(), ForgetTool(), AlarmTool(), BrowserTool(), PlacesTool(), ShowPlacesTool(), NavigateTool(), OpenAppTool()]
+                                 WeatherTool(), TravelTool(), MusicTool(), MusicControlTool(), RememberTool(), ForgetTool(), NoteThreadTool(), RememberSelfTool(), AlarmTool(), BrowserTool(), PlacesTool(), ShowPlacesTool(), NavigateTool(), OpenAppTool()]
         #if os(macOS)
         tools.append(SituationReminderTool())
         #endif
@@ -84,7 +85,7 @@ final class LocalAgent {
     /// `voice`: Antwort wird vorgelesen (kurz, fürs Ohr). `onSpeech`: Text Stück für Stück, sobald er entsteht.
     func ask(_ text: String, voice: Bool = false, onSpeech: ((String) -> Void)? = nil) async throws -> String {
         let style = voice ? " Gesprochene Runde: kurz und fürs Ohr, meist ein bis drei Sätze, das Wichtigste zuerst." : ""
-        let prompt = "[Jetzt: \(Self.now()); \(DayContext.line()).\(style)]\n\(text)"
+        let prompt = "[Jetzt: \(Self.now()); \(DayContext.line()).\(style)\(Humanity.turnNote())]\n\(text)"
         // Persönlichkeit oder Kontext geändert → Sitzung mit neuen Anweisungen aufsetzen
         if sessionPersona != Prefs.personaVersion { session = nil }
         let s = session ?? makeSession()
@@ -272,6 +273,31 @@ struct RememberTool: Tool {
     let description = "Merkt sich dauerhaft etwas über den Nutzer (Menschen, Arbeit, Vorlieben, Gewohnheiten). Nicht für einmalige Termine."
     @Generable struct Arguments {
         @Guide(description: "Kurzer Satz aus Sicht des Nutzers, z. B. 'Ich bin Vegetarier'") var text: String
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        await runTool(name, ["text": .string(a.text)])
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+struct NoteThreadTool: Tool {
+    let name = "note_thread"
+    let description = "Merkt still ein bevorstehendes Ereignis des Nutzers (Arzttermin, Prüfung, Gespräch), um später nachzufragen, wie es war."
+    @Generable struct Arguments {
+        @Guide(description: "Kurz, z. B. 'Zahnarzttermin'") var text: String
+        @Guide(description: "Wann es stattfindet, yyyy-MM-dd'T'HH:mm, oder leer") var date: String
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        await runTool(name, ["text": .string(a.text), "date": .string(a.date)])
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+struct RememberSelfTool: Tool {
+    let name = "remember_self"
+    let description = "Merkt still eine eigene Vorliebe oder Meinung von dir (nicht vom Nutzer), damit du dabei bleibst."
+    @Generable struct Arguments {
+        @Guide(description: "Ich-Form, z. B. 'Ich mag Herbst lieber als Sommer'") var text: String
     }
     func call(arguments a: Arguments) async throws -> String {
         await runTool(name, ["text": .string(a.text)])

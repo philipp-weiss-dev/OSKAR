@@ -387,6 +387,9 @@ final class CloneVoiceServer {
                 port = Int(line[r].filter(\.isNumber))
                 phase = .ready
                 resolve()
+                lastUse = Date()
+                // Feste Sätze („Läuft.“ …) im Hintergrund fertig machen – danach kommen sie ohne Wartezeit
+                if Prefs.language.hasPrefix("de") { prefillPhrases(AppModel.allConfirmations) }
             }
         }
     }
@@ -404,10 +407,129 @@ final class CloneVoiceServer {
         w.forEach { $0.resume() }
     }
 
+    // MARK: Vorwärmen
+
+    /// Letzte Anfrage an den Server. Länger ungenutzt lagert macOS das Modell aus (gemessen: erster Satz 10 s statt 2 s).
+    @ObservationIgnored private var lastUse = Date.distantPast
+    @ObservationIgnored private var warming: Task<Void, Never>?
+
+    /// Modell zurück in den Arbeitsspeicher holen, während der Nutzer noch spricht oder tippt – dann ist die Antwort
+    /// nicht ausgebremst. Ein winziger Satz („Hm.“) berührt alle Gewichte und die Stimm-Vorlage; das Ergebnis wird verworfen.
+    func warmIfIdle() {
+        guard phase == .ready, warming == nil, Date().timeIntervalSince(lastUse) > 40,
+              let v = CloneVoice.voice(for: Personas.activeVoiceID) else { return }
+        lastUse = Date()
+        warming = Task { [weak self] in
+            let t0 = Date()
+            _ = await self?.request("Hm.", voice: v, emotion: nil, language: Prefs.language)
+            #if DEBUG
+            print("[OSKAR.Voice] vorgewärmt in \(String(format: "%.2f", Date().timeIntervalSince(t0))) s")
+            #endif
+            self?.warming = nil
+        }
+    }
+
+    // MARK: Feste Sätze
+
+    /// Kurze, oft gebrauchte Sätze („Läuft.“, „Ist gemacht.“) liegen je Stimme fertig auf der Platte – sofort hörbar.
+    /// Je Satz zwei Aufnahmen, abwechselnd benutzt, damit es nicht wie eine Ansage klingt.
+    @ObservationIgnored private var phraseMemory: [String: [AVAudioPCMBuffer]] = [:]
+    @ObservationIgnored private var phraseTurn: [String: Int] = [:]
+    @ObservationIgnored private var prefilling: Task<Void, Never>?
+    static let phraseTakes = 2
+
+    private static func phraseFolder(_ v: CloneVoice) -> URL {
+        v.file.deletingLastPathComponent().appendingPathComponent("\(v.id)-saetze", isDirectory: true)
+    }
+
+    /// Schlüssel: Stimme (mit Änderungsdatum der Aufnahme), Sprache, Text.
+    private static func phraseKey(_ text: String, _ v: CloneVoice, _ lang: String) -> String {
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: v.file.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let raw = "\(Int(mtime))|\(lang.prefix(2))|\(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+        // stabiler, dateinamentauglicher Hash (FNV-1a)
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in raw.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        return String(h, radix: 16)
+    }
+
+    private func phraseTakes(_ key: String, _ v: CloneVoice) -> [AVAudioPCMBuffer] {
+        if let m = phraseMemory[key] { return m }
+        let dir = Self.phraseFolder(v)
+        let list = (0..<Self.phraseTakes).compactMap { i -> AVAudioPCMBuffer? in
+            (try? Data(contentsOf: dir.appendingPathComponent("\(key)-\(i).wav"))).flatMap { Self.decodeWAV($0) }
+        }
+        if !list.isEmpty { phraseMemory[key] = list }
+        return list
+    }
+
+    /// Fertige Aufnahme dieses Satzes (abwechselnd), falls vorhanden.
+    private func cachedPhrase(_ text: String, _ v: CloneVoice, _ lang: String) -> AVAudioPCMBuffer? {
+        guard text.count <= 40 else { return nil }
+        let key = Self.phraseKey(text, v, lang)
+        let takes = phraseTakes(key, v)
+        guard !takes.isEmpty else { return nil }
+        let i = (phraseTurn[key] ?? Int.random(in: 0..<takes.count)) % takes.count
+        phraseTurn[key] = i + 1
+        return takes[i]
+    }
+
+    /// Feste Sätze der aktiven Stimme im Hintergrund erzeugen – nur in Ruhephasen, ein Satz nach dem anderen.
+    func prefillPhrases(_ texts: [String]) {
+        guard prefilling == nil, phase == .ready, let v = CloneVoice.voice(for: Personas.activeVoiceID) else { return }
+        let lang = Prefs.language
+        prefilling = Task { [weak self] in
+            defer { self?.prefilling = nil }
+            let dir = Self.phraseFolder(v)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for text in texts {
+                let spoken = Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(text) : text, language: lang)
+                let key = Self.phraseKey(spoken, v, lang)
+                for i in 0..<Self.phraseTakes {
+                    let file = dir.appendingPathComponent("\(key)-\(i).wav")
+                    guard !FileManager.default.fileExists(atPath: file.path) else { continue }
+                    // Nur, wenn OSKAR gerade weder spricht noch zuhört und der Server eine Weile Ruhe hatte
+                    while !Task.isCancelled {
+                        guard let self, self.phase == .ready, CloneVoice.voice(for: Personas.activeVoiceID)?.id == v.id else { return }
+                        if !SpeechOutput.shared.isSpeaking, !SpeechInput.shared.isHearing, Date().timeIntervalSince(self.lastUse) > 8 { break }
+                        try? await Task.sleep(for: .seconds(3))
+                    }
+                    guard let self, !Task.isCancelled,
+                          let data = await self.requestData(spoken, voice: v, emotion: nil, language: lang) else { return }
+                    try? data.write(to: file)
+                    self.phraseMemory[key] = nil
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+        }
+    }
+
     /// Satz in der Stimme erzeugen. nil, wenn der Server (noch) nicht bereit ist – dann spricht die normale Stimme.
     func synthesize(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String) async -> AVAudioPCMBuffer? {
         if process == nil { start() }
+        guard phase == .ready else { return nil }
+        // Vorab erzeugter fester Satz? Dann sofort (kurze Bestätigungen klingen in jeder Stimmung gleich passend)
+        if let hit = cachedPhrase(text, voice, language) { return hit }
+        // War der Server lange still, ist das Modell vermutlich ausgelagert – diese Messung nicht mitlernen
+        let cold = Date().timeIntervalSince(lastUse) > 120 && warming == nil
+        // Läuft gerade das Vorwärmen, kurz darauf warten (es holt genau das ins RAM, was jetzt gebraucht wird)
+        if let w = warming { await w.value }
+        return await request(text, voice: voice, emotion: emotion, language: language, learn: !cold)
+    }
+
+    private func request(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, learn: Bool = false) async -> AVAudioPCMBuffer? {
+        let t0 = Date()
+        guard let data = await requestData(text, voice: voice, emotion: emotion, language: language) else { return nil }
+        let took = Date().timeIntervalSince(t0)
+        lastMs = Int(took * 1000)
+        let buf = Self.decodeWAV(data)
+        guard learn else { return buf }
+        return learnSpeed(text, buf, took)
+    }
+
+    private func requestData(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String) async -> Data? {
         guard phase == .ready, let port else { return nil }
+        lastUse = Date()
+        defer { lastUse = Date() }
         guard let url = URL(string: "http://127.0.0.1:\(port)/speak") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -416,19 +538,19 @@ final class CloneVoiceServer {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let code = String(language.prefix(2))
         var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": code == "nb" ? "no" : code,
-                                   "exaggeration": Self.exaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
+                                   "exaggeration": Self.livelyExaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
         // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
         let windows = voice.moodWindows(for: emotion)
         if let emotion, !windows.isEmpty { body["mood"] = emotion.rawValue; body["windows"] = windows }
         // Aussprache aus einer muttersprachlichen Vorlage dieser Sprache (falls eingerichtet), Klang bleibt die eigene Stimme
         if let accent = await voice.accentReference(for: code == "nb" ? "no" : code) { body["accent_ref"] = accent.path }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let t0 = Date()
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        let took = Date().timeIntervalSince(t0)
-        lastMs = Int(took * 1000)
-        let buf = Self.decodeWAV(data)
+        return data
+    }
+
+    private func learnSpeed(_ text: String, _ buf: AVAudioPCMBuffer?, _ took: Double) -> AVAudioPCMBuffer? {
         // Mitlernen, wie schnell dieser Mac ist und wie lang die Stimme spricht
         let chars = max(text.count, 1)
         // Langsamer werden sofort übernehmen, schneller nur vorsichtig
@@ -484,6 +606,13 @@ final class CloneVoiceServer {
         }
     }
     #endif
+
+    /// Ausdruck für ein echtes Stück Rede: Grundwert je Stimmung, plus Grundstimmung, plus Angleichung an den Nutzer,
+    /// plus eine Spur Zufall (±0,04) – so klingt kein Satz exakt wie der letzte.
+    @MainActor static func livelyExaggeration(_ e: Emotion?) -> Double {
+        let v = exaggeration(e) + MoodState.exaggerationOffset + TurnTiming.energyOffset + .random(in: -0.04...0.04)
+        return max(0.2, min(0.9, v))
+    }
 
     /// Ausdrucksstärke je Stimmung (Chatterbox: 0 = flach, 1 = sehr lebhaft).
     static func exaggeration(_ e: Emotion?) -> Double {
@@ -696,36 +825,80 @@ def with_accent(conds, accent_ref, exaggeration):
     return merged
 
 
-def tighten(a, max_gap=0.28):
-    """Chatterbox lässt am Ende ~0,5 s Rauschen/Atem stehen und macht zwischen Sätzen lange Pausen.
-    Ränder nach Lautheit (10-ms-Fenster) abschneiden, Pausen im Stück auf max_gap kürzen – die Satzpause
-    zwischen den Stücken setzt OSKAR selbst."""
+def _join(x, y, n):
+    """Zwei Stücke gleichmäßig (Equal-Power) überblenden – kein harter Schnitt."""
+    n = min(n, len(x), len(y))
+    if n <= 0:
+        return np.concatenate([x, y])
+    t = np.linspace(0, np.pi / 2, n, dtype=np.float32)
+    mid = x[-n:] * np.cos(t) + y[:n] * np.sin(t)
+    return np.concatenate([x[:-n], mid, y[n:]])
+
+
+def tighten(a, max_gap=0.34, xfade=0.03):
+    """Chatterbox macht zwischen Sätzen im Stück oft lange Pausen. Pausen über max_gap kürzen – aber weich überblendet
+    (30 ms), und nur in echter Stille; Ausklang und Atem davor/danach bleiben ganz. Ränder nur grob kürzen (0,25 s davor,
+    0,45 s danach) – den sanften Ausklang am Ende macht OSKAR selbst."""
     f = RATE // 100
     n = len(a) // f
     if n < 10:
         return a
     rms = np.sqrt((a[: n * f].reshape(n, f) ** 2).mean(axis=1))
-    loud = rms >= max(float(rms.max()) * 0.03, 10 ** (-48 / 20))
+    peak = float(np.percentile(rms, 95))
+    quiet = rms < max(peak * 0.01, 10 ** (-60 / 20))   # ~ -40 dB unter der Sprache: echte Stille, kein Atem
+    loud = ~quiet
     idx = np.where(loud)[0]
     if len(idx) == 0:
         return a
-    first, last = max(0, idx[0] - 3), min(n, idx[-1] + 1 + 6)  # 30 ms davor, 60 ms ausklingen
-    keep, run = [], 0
-    limit = int(max_gap * 100)
-    for i in range(first, last):
-        run = 0 if loud[i] else run + 1
-        if run <= limit:
-            keep.append(i)
-    out = np.concatenate([a[i * f:(i + 1) * f] for i in keep])
+    first, last = max(0, idx[0] - 25), min(n, idx[-1] + 1 + 45)
+    keep = int(max_gap * 100)
+    pieces, cur, i = [], first, first
+    while i < last:
+        if quiet[i]:
+            j = i
+            while j < last and quiet[j]:
+                j += 1
+            if j - i > keep and i > first and j < last:
+                # Mitte der Stille entfernen: je die Hälfte stehen lassen, an der Naht überblenden
+                cut_a, cut_b = i + keep // 2, j - keep // 2
+                pieces.append(a[cur * f: cut_a * f])
+                cur = cut_b
+            i = j
+        else:
+            i += 1
+    pieces.append(a[cur * f: min(len(a), last * f)])
+    out = pieces[0]
+    for p in pieces[1:]:
+        out = _join(out, p, int(xfade * RATE))
     return out.astype(np.float32)
 
 
-def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None, accent_ref=None):
+def shorter_gen(conds, secs):
+    """Klang-Vorlage des Vokoders auf `secs` Sekunden kürzen (25 Token/s, 50 Mel-Frames/s). Der Vokoder rechnet die Vorlage
+    bei jedem Satz mit: 6 statt 10 s sparen ~25 % Rechenzeit, im Blindvergleich ohne hörbaren Verlust."""
+    if secs >= 10 or conds is None or "prompt_token" not in conds.gen:
+        return conds
+    import copy
+    k = max(50, int(secs * 25))
+    g = dict(conds.gen)
+    if g["prompt_token"].shape[1] <= k:
+        return conds
+    g["prompt_token"] = g["prompt_token"][:, :k]
+    g["prompt_token_len"] = mx.array([k])
+    g["prompt_feat"] = g["prompt_feat"][:, : 2 * k, :]
+    g["prompt_feat_len"] = mx.array([2 * k])
+    c = copy.copy(conds)
+    c.gen = g
+    return c
+
+
+def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None, accent_ref=None, gen_secs=6):
     with lock:
         model.s3gen.flow.n_timesteps = max(2, min(10, steps))
         conds = conditionals(ref, exaggeration, mood, windows) if ref else None
         if conds is not None and accent_ref and os.path.exists(accent_ref):
             conds = with_accent(conds, accent_ref, exaggeration)
+        conds = shorter_gen(conds, gen_secs)
         parts = [r.audio for r in model.generate(text, conds=conds, exaggeration=exaggeration, cfg_weight=cfg,
                                                  lang_code=lang, verbose=False)]
         audio = np.array(mx.concatenate(parts) if len(parts) > 1 else parts[0], dtype=np.float32)

@@ -54,7 +54,7 @@ final class KitToolboxAgent {
         let checkpoint = history.count
         let f = DateFormatter(); f.locale = Locale(identifier: Prefs.language); f.dateFormat = "EEEE, d. MMMM yyyy, HH:mm"
         let focus = history.isEmpty ? "" : " Neue Anfrage – bearbeite nur diese; frühere Nachrichten sind bloß Kontext, frühere Aufgaben sind erledigt."
-        history.append(["role": "user", "content": .string("[Jetzt: \(f.string(from: Date())); \(DayContext.line()).\(focus)]\n\(text)")])
+        history.append(["role": "user", "content": .string("[Jetzt: \(f.string(from: Date())); \(DayContext.line()).\(focus)\(Humanity.turnNote())]\n\(text)")])
         do {
             var nudges = 0
             var planChecked = false

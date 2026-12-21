@@ -121,6 +121,8 @@ final class OskarAgent {
 
         \(Lessons.promptBlock)
 
+        \(Humanity.systemBlock)
+
         \(Emotion.silentHint)
 
         \(Emotion.promptHint)
@@ -152,7 +154,7 @@ final class OskarAgent {
         let f = DateFormatter()
         f.locale = Locale(identifier: Prefs.language)
         f.dateFormat = "EEEE, d. MMMM yyyy, HH:mm"
-        let context = "[Jetzt: \(f.string(from: Date())), Zeitzone \(TimeZone.current.identifier); \(DayContext.line(Date()))]"
+        let context = "[Jetzt: \(f.string(from: Date())), Zeitzone \(TimeZone.current.identifier); \(DayContext.line(Date()))\(Humanity.turnNote())]"
         let checkpoint = history.count
         history.append(["role": "user", "content": [["type": "text", "text": .string("\(context)\n\(text)")]]])
         let system = voiceTurn ? Self.systemPrompt + "\n\n" + Self.voiceStyle : Self.systemPrompt

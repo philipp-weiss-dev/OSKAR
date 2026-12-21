@@ -623,6 +623,10 @@ final class PresenceWatch {
             _ = await SpotifyService.control("resume")
         }
         onTrustedReturn?()
+        // Sichtbar bemerken, dass du wieder da bist: aufmerken und kurz herzlich
+        SwarmSignal.shared.gesture(.perk)
+        SwarmSignal.shared.feel(.zuneigung, hold: 3)
+        CloneVoiceServer.shared.warmIfIdle()
         let (text, photos) = await welcome(since: since, name: name)
         PresenceLog.add("\(text)")
         if let f = onWelcomePhotos { f(text, Prefs.presenceSpeak, photos) } else { onWelcome?(text, Prefs.presenceSpeak) }

@@ -84,17 +84,17 @@ enum Emotion: String, CaseIterable, Sendable {
     """
 
     /// Kurze Anleitung für die System-Prompts.
-    static let promptHint = """
+    static var promptHint: String { """
     Emotionen: Du kannst deine Stimmung im Text markieren, indem du an der passenden Stelle ein Emotions-Tag \
     in eckigen Klammern einfügst, z. B. „[freude] Das klingt nach einem tollen Tag!“. \
     Erlaubt sind nur: [freude], [begeistert], [ruhe], [zuneigung], [neugierig], [überrascht], [besorgt], [traurig], [neutral]. \
     Tags werden nicht vorgelesen, sondern lassen deinen Partikelschwarm entsprechend reagieren. \
     Setze meist eins ganz am Anfang und bei einem echten Stimmungswechsel ein weiteres an dieser Stelle, \
     höchstens drei pro Antwort, und nur, wenn die Emotion wirklich passt.
-    Sprechpausen: Mit „[pause 400]“ machst du an dieser Stelle eine Pause von 400 Millisekunden (erlaubt 50 bis 3000). \
-    Nutze sie sparsam für Wirkung – vor einer Pointe, einer Überraschung oder nach einer wichtigen Aussage, \
-    z. B. „Und der Gewinner ist … [pause 800] Thomas!“. Normale Satzpausen macht die Stimme von selbst.
-    """
+    \(SpeechPause.promptLine)
+    Lachen: Ist etwas wirklich witzig, darfst du am Satzanfang [lachen] oder (leiser) [schmunzeln] setzen – \
+    selten, höchstens einmal pro Antwort, nie bei ernsten Themen und nie als Ersatz für eine Antwort.
+    """ }
 
     /// Wie die Emotion den Schwarm verändert. Alle Werte werden weich überblendet.
     struct Feel {
@@ -216,6 +216,54 @@ struct EmotionText {
 /// Sprechpause mit Millisekunden-Angabe: „[pause 400]“, „[Pause 400 ms]“, „[stille: 1200]“.
 enum SpeechPause {
     static let range = 50...3000
+
+    /// Wie die aktive Persona Pausen setzt – aus Energie, Länge und Haltung der Persönlichkeit sowie Wörtern im
+    /// Charaktertext („ruhig“, „bedächtig“ → länger; „hektisch“, „schnell“ → kürzer).
+    struct Style {
+        /// Faktor für die normalen Satzpausen (0,75 … 1,4).
+        let scale: Double
+        /// Sinnvoller Bereich für gesetzte Pausen in ms.
+        let range: ClosedRange<Int>
+        /// Höchstens so viele gesetzte Pausen pro Antwort.
+        let maxPerAnswer: Int
+        let label: String
+    }
+
+    static var style: Style {
+        let p = Personas.active
+        let text = (p.prompt + " " + p.personality.note).lowercased()
+        var calm = 0.5 - p.personality.energy          // ruhig +, lebhaft −
+        calm += (p.personality.verbosity - 0.4) * 0.25   // ausführlich erzählt gemächlicher
+        calm -= (p.personality.directness - 0.5) * 0.2   // direkt = weniger Zögern
+        let slow = ["ruhig", "bedächtig", "gelassen", "weise", "nachdenklich", "philosoph", "meditat", "sanft",
+                    "geheimnisvoll", "mysteriös", "dramatisch", "erzähler", "butler", "würdevoll", "calm", "wise", "dramatic"]
+        let fast = ["hektisch", "schnell", "energisch", "aufgedreht", "quirlig", "ungeduldig", "knapp", "sachlich",
+                    "militär", "effizient", "präzise", "fast", "energetic", "efficient"]
+        calm += Double(slow.filter { text.contains($0) }.count) * 0.15
+        calm -= Double(fast.filter { text.contains($0) }.count) * 0.15
+        calm = max(-0.5, min(0.6, calm))
+        let scale = 1 + calm * (calm > 0 ? 0.65 : 0.5)   // 0,75 … 1,4
+        switch calm {
+        case 0.25...:
+            return Style(scale: scale, range: 300...1600, maxPerAnswer: 3,
+                         label: "bedächtig – du lässt Gesagtes gern kurz wirken; Pausen eher 500 bis 1200 ms")
+        case ..<(-0.2):
+            return Style(scale: scale, range: 150...700, maxPerAnswer: 1,
+                         label: "zügig – du sprichst ohne Zögern; wenn überhaupt, kurze Pausen von 200 bis 500 ms")
+        default:
+            return Style(scale: scale, range: 200...1200, maxPerAnswer: 2,
+                         label: "natürlich – Pausen meist 300 bis 800 ms")
+        }
+    }
+
+    static var promptLine: String {
+        let s = style
+        return "Sprechpausen: Mit „[pause 600]“ machst du an dieser Stelle eine Pause von 600 Millisekunden. "
+            + "Dein Sprechstil ist \(s.label). Setze eine Pause nur, wo auch ein Mensch innehalten würde – vor einer Pointe "
+            + "oder Überraschung, nach einer gewichtigen oder traurigen Aussage, wenn du kurz nachdenkst. "
+            + "Höchstens \(s.maxPerAnswer) pro Antwort, nie nach jedem Satz, nie bei kurzen Bestätigungen oder Fakten. "
+            + "Normale Satzpausen macht die Stimme von selbst – dafür nie ein Tag."
+    }
     private static let anchored = try! NSRegularExpression(
         pattern: #"^\[\s*(?:pause|stille|break)\s*:?\s*(\d{1,5})\s*(?:ms)?\s*\]"#, options: [.caseInsensitive])
     private static let trailing = try! NSRegularExpression(

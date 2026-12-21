@@ -96,6 +96,7 @@ struct CloneVoiceSettingsView: View {
                             Text("\(Self.duration(v.seconds)) Material\(Self.moodSummary(v)) · Einverständnis bestätigt am \(v.consentAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.caption).foregroundStyle(.secondary)
                             accentRow(v)
+                            LaughterRow(voice: v)
                         }
                         Spacer()
                         Menu("Material +") {
@@ -346,3 +347,72 @@ struct CloneVoiceSettingsView: View {
     }
 }
 #endif
+
+#if os(macOS)
+/// Lach-Clips einer eigenen Stimme: erzeugen (lädt einmalig Chatterbox Turbo – erst nach Bestätigung), anhören, löschen.
+struct LaughterRow: View {
+    let voice: CloneVoice
+    @State private var clips: [URL] = []
+    @State private var busy: String?
+    @State private var askSize: Int64?
+    @State private var error: String?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Lachen:").font(.caption).foregroundStyle(.secondary)
+            if let busy {
+                ProgressView().controlSize(.mini)
+                Text(busy).font(.caption).foregroundStyle(.secondary)
+            } else if clips.isEmpty {
+                Button("Lach-Clips erzeugen …") { checkSize() }.font(.caption).buttonStyle(.borderless)
+            } else {
+                ForEach(clips, id: \.self) { url in
+                    Menu {
+                        Button("Anhören") { NSSound(contentsOf: url, byReference: true)?.play() }
+                        Button("Löschen", role: .destructive) { Laughter.remove(url); reload() }
+                    } label: {
+                        Text(url.lastPathComponent.hasPrefix("chuckle") ? "😏" : "😄").font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                Button("Alle löschen", role: .destructive) { Laughter.removeAll(for: voice); reload() }
+                    .font(.caption).buttonStyle(.borderless)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red).lineLimit(2) }
+        }
+        .onAppear(perform: reload)
+        .alert("Lach-Clips erzeugen?", isPresented: Binding(get: { askSize != nil }, set: { if !$0 { askSize = nil } })) {
+            Button("Laden, erzeugen, Modell danach löschen") { generate(keep: false) }
+            Button("Laden, erzeugen, Modell behalten") { generate(keep: true) }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            let size = askSize ?? 0
+            Text(size == 0
+                 ? "Chatterbox Turbo ist schon vorhanden. OSKAR erzeugt damit aus „\(voice.name)“ sechs kurze Lacher (läuft lokal, etwa eine Minute)."
+                 : "Dafür lädt OSKAR einmalig Chatterbox Turbo (ResembleAI/chatterbox-turbo, \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) von Hugging Face und erzeugt daraus mit „\(voice.name)“ sechs kurze Lacher. Alles lokal. Danach kannst du das Modell wieder löschen – die Lacher bleiben. Einzelne Lacher, die nicht passen, kannst du anhören und löschen.")
+        }
+    }
+
+    private func reload() { clips = Laughter.clips(for: voice) }
+
+    private func checkSize() {
+        error = nil
+        busy = "Prüfe Größe …"
+        Task {
+            do { askSize = try await Laughter.downloadSize() } catch { self.error = error.localizedDescription }
+            busy = nil
+        }
+    }
+
+    private func generate(keep: Bool) {
+        busy = "Lädt und erzeugt … (kann einige Minuten dauern)"
+        Task {
+            do { _ = try await Laughter.generate(for: voice, removeModelAfter: !keep) } catch { self.error = error.localizedDescription }
+            busy = nil
+            reload()
+        }
+    }
+}
+#endif
+

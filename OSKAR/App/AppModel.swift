@@ -42,6 +42,8 @@ final class AppModel {
     var lines: [ChatLine] = []
     /// Letzte echte Aufgabe (für „nochmal“).
     @ObservationIgnored private var lastTask: String?
+    /// Letzter Direktbefehl (ohne Modell ausgeführt) – „nochmal“ wiederholt ihn.
+    @ObservationIgnored private var lastDirect: (text: String, at: Date)?
     var status = ""
     var partial = ""
     var isBusy = false
@@ -134,6 +136,14 @@ final class AppModel {
         #endif
         guard !launched else { return }
         launched = true
+        // Grundstimmung klingt über die Zeit ab – Ruhe-Schwarm ab und zu nachziehen
+        MoodState.refreshSwarm()
+        Task { @MainActor in
+            while true {
+                try? await Task.sleep(for: .seconds(120))
+                MoodState.refreshSwarm()
+            }
+        }
         // Persona-Wechsel: Wolke umfärben, Titel und Stimme nachziehen
         Personas.onChange = { p in
             Task { @MainActor [weak self] in
@@ -143,6 +153,7 @@ final class AppModel {
                 Fillers.prepare()
                 #if os(macOS)
                 CloneVoiceServer.shared.prepareIfSelected()
+                if Prefs.language.hasPrefix("de") { CloneVoiceServer.shared.prefillPhrases(AppModel.allConfirmations) }
                 #endif
             }
         }
@@ -785,6 +796,19 @@ final class AppModel {
         return t
     }
 
+    /// Hinweis, in welcher Sprache geantwortet werden soll – in der Zielsprache selbst formuliert (wirkt stärker).
+    static func replyLanguageHint(_ lang: String) -> String {
+        let code = String(lang.prefix(2))
+        switch code {
+        case "de": return "[Der Nutzer spricht Deutsch – antworte auf Deutsch.]"
+        case "en": return "[The user is speaking English – reply in English.]"
+        default:
+            let name = Locale(identifier: code).localizedString(forLanguageCode: code) ?? code
+            let de = Locale(identifier: "de").localizedString(forLanguageCode: code) ?? code
+            return "[Der Nutzer spricht \(de) (\(name)) – antworte auf \(de).]"
+        }
+    }
+
     /// „nochmal“, „versuch es neu“, „fast, versuche neu“, „probier nochmal“, „try again“ …
     static func isRetry(_ text: String) -> Bool {
         let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
@@ -805,7 +829,47 @@ final class AppModel {
     }
 
     /// Sehr knappe Bestätigung einer ausgeführten Aktion.
+    /// Knappe Bestätigung – nie zweimal hintereinander gleich (ein identisches „Läuft.“ verrät die Maschine).
     static func shortConfirmation(_ tool: String, _ input: JSON) -> String {
+        Self.varied(baseConfirmation(tool, input))
+    }
+
+    private static let confirmationVariants: [String: [String]] = [
+        "Läuft.": ["Läuft.", "Kommt.", "Ist an.", "Spielt jetzt.", "Bitte schön."],
+        "Erledigt.": ["Erledigt.", "Ist gemacht.", "Fertig.", "Gemacht."],
+        "Gemerkt.": ["Gemerkt.", "Hab ich mir gemerkt.", "Notiert."],
+        "Erinnerung gesetzt.": ["Erinnerung gesetzt.", "Ich erinnere dich.", "Steht drin."],
+        "Termin eingetragen.": ["Termin eingetragen.", "Steht im Kalender.", "Eingetragen."],
+        "Pausiert.": ["Pausiert.", "Pause.", "Angehalten."],
+        "Läuft weiter.": ["Läuft weiter.", "Geht weiter."],
+        "Nächster Song.": ["Nächster Song.", "Weiter.", "Nächster."],
+        "Geöffnet.": ["Geöffnet.", "Ist offen.", "Bitte."],
+        "Wecker gestellt.": ["Wecker gestellt.", "Wecker steht."],
+        "Gesendet.": ["Gesendet.", "Ist raus.", "Abgeschickt."],
+    ]
+    private static var recentConfirmations: [String] = []
+    /// Alle festen Bestätigungen (für die vorab erzeugten Sätze der eigenen Stimme).
+    static var allConfirmations: [String] {
+        var all = Set(confirmationVariants.values.flatMap { $0 })
+        all.formUnion(["Gemerkt.", "Vergessen.", "Hier ist es.", "Verschoben.", "Abgehakt.", "Gelöscht.", "Geändert.",
+                       "Lautstärke angepasst.", "Vorheriger Song.", "Wecker gelöscht.", "Navigation gestartet.", "Auf der Karte.",
+                       "Kurzbefehl ausgeführt.", "Ich melde mich dann.", "Ich bin da, wenn du mich brauchst."])
+        // Häufigste zuerst – die sind dann als Erstes fertig
+        let first = ["Läuft.", "Erledigt.", "Ist gemacht.", "Kommt.", "Pausiert.", "Gemerkt.", "Erinnerung gesetzt."]
+        return first + all.subtracting(first).sorted()
+    }
+
+    /// Eine Variante wählen, die zuletzt nicht vorkam.
+    static func varied(_ base: String) -> String {
+        guard let options = confirmationVariants[base] else { return base }
+        let fresh = options.filter { !recentConfirmations.suffix(2).contains($0) }
+        let pick = (fresh.isEmpty ? options : fresh).randomElement() ?? base
+        recentConfirmations.append(pick)
+        if recentConfirmations.count > 6 { recentConfirmations.removeFirst() }
+        return pick
+    }
+
+    private static func baseConfirmation(_ tool: String, _ input: JSON) -> String {
         let action = input["action"]?.string ?? ""
         switch tool {
         case "create_reminder": return "Erinnerung gesetzt."
@@ -836,6 +900,15 @@ final class AppModel {
     }
 
     /// Direktweg ausführen und als Arbeitsschritt im Verlauf zeigen.
+    /// Ist der Kamera-Fernauslöser offen? Dann spricht OSKAR nicht und das Gespräch pausiert.
+    static var cameraOpen: Bool {
+        #if os(iOS)
+        return CameraRemote.shared.isOpen
+        #else
+        return false
+        #endif
+    }
+
     private static func direct(_ tool: String, _ input: JSON, _ work: () async -> String) async -> String {
         var text = ""
         await ToolBox.report(tool, input) {
@@ -989,9 +1062,15 @@ final class AppModel {
 
     @discardableResult
     func send(_ text: String, speak: Bool = true) async -> String? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         lines.append(.init(role: .user, text: text))
+        // „Nochmal“ nach einem Direktbefehl („Spiele …“, Timer, Wecker): denselben Befehl erneut ausführen.
+        // Direktbefehle laufen ohne Modell – das Modell wüsste sonst nicht, was gemeint ist.
+        // Nur bei bloßem „nochmal“ (höchstens drei Wörter) – „nochmal, aber lauter“ geht ans Modell.
+        if Self.isRetry(text), text.split(separator: " ").count <= 3, let prev = lastDirect, Date().timeIntervalSince(prev.at) < 1800 {
+            text = prev.text
+        }
         // Simulation läuft: alles geht an die Rolle – keine Werkzeuge, nichts wird ausgeführt
         if let sim = simulation {
             return await simulationTurn(sim, text, speak: speak)
@@ -1021,6 +1100,8 @@ final class AppModel {
             await startSimulation(title: m.title, scenario: m.scenario, language: m.language, speak: speak)
             return nil
         }
+        // Ab hier: Direktbefehle ohne Modell – merken, damit „nochmal“ sie wiederholen kann
+        lastDirect = (text, Date())
         // „Stopp die Nachwecker“ direkt ausführen
         if AlarmControl.matchesStop(text) {
             let reply = await Self.direct("manage_alarms", ["action": "stop_followups"]) { AlarmControl.stopFollowUps() }
@@ -1064,6 +1145,17 @@ final class AppModel {
             }
             return reply
         }
+        #if os(iOS)
+        // Kamera-Fernauslöser: „mach ein Foto“, „Selbstauslöser in 5 Sekunden“, „Video starten“ … direkt ausführen.
+        // Steht vor den Musikbefehlen, damit „Stopp“ bei laufendem Video das Video beendet.
+        let camera = CameraRemote.shared
+        if let cmd = CameraCommand.match(text, cameraOpen: camera.isOpen, recording: camera.isRecording) {
+            let reply = await Self.direct("camera", cmd.toolInput) { await camera.run(cmd) }
+            lines.append(.init(role: .oskar, text: reply))
+            if speak && !camera.isOpen { await SpeechOutput.shared.speak(reply) }
+            return reply
+        }
+        #endif
         // Eindeutige Musikbefehle direkt ausführen – ohne Modell und ohne Kommentar
         if let cmd = MusicCommand.match(text) {
             isBusy = true
@@ -1096,6 +1188,8 @@ final class AppModel {
         if CopilotSession.shared.active, CopilotSession.isLookRequest(text) {
             return await copilotAsk(text, speak: speak, echo: false)
         }
+        // Kein Direktbefehl → „nochmal“ meint ab jetzt die Modell-Aufgabe (lastTask)
+        lastDirect = nil
         isBusy = true
         status = "Denke nach …"
         SwarmSignal.shared.mode = .thinking
@@ -1125,13 +1219,16 @@ final class AppModel {
             // Abkürzungen ausschreiben („WA“ → WhatsApp), damit das Modell Empfänger und Kanal nicht verwechselt
             let text = Self.expandAbbreviations(text)
             var task = text
-            // Gesprochen in einer anderen Sprache als eingestellt → ausdrücklich in dieser antworten
-            if let det = SpeechInput.shared.detectedLanguage, !SpeechInput.shared.detectedFor.isEmpty,
-               text.lowercased().hasPrefix(SpeechInput.shared.detectedFor.lowercased().prefix(20)),
-               det.prefix(2) != Prefs.language.prefix(2) {
-                let name = Locale(identifier: "de").localizedString(forLanguageCode: String(det.prefix(2))) ?? det
-                task += "\n[Der Nutzer hat eben auf \(name) gesprochen – antworte auf \(name).]"
+            // Sprache des Nutzers immer ausdrücklich nennen – die Anweisungen sind deutsch, ohne Hinweis antwortet das
+            // Modell sonst auf Deutsch, auch wenn man es auf Englisch anspricht. Gesprochen: was die Erkennung gehört hat;
+            // getippt: am Text erkannt.
+            let spoken = SpeechInput.shared.detectedLanguage.flatMap { det -> String? in
+                guard !SpeechInput.shared.detectedFor.isEmpty,
+                      text.lowercased().hasPrefix(SpeechInput.shared.detectedFor.lowercased().prefix(20)) else { return nil }
+                return det
             }
+            let userLang = spoken ?? (text.count >= 8 ? SpeechOutput.detectLanguage(text, fallback: Prefs.language) : nil)
+            if let lang = userLang { task += "\n" + Self.replyLanguageHint(lang) }
             #if os(macOS)
             // „Schick hinterher …“ ohne Empfänger → an wen zuletzt geschrieben wurde
             if let last = MacMessages.lastRecipient, Date().timeIntervalSince(last.at) < 1800,
@@ -1151,7 +1248,7 @@ final class AppModel {
             let assistant = agent
             ToolBox.pendingPersona = nil
             // Hat das Modell switch_persona gerufen, wird ab da nichts mehr von der alten Persona vorgelesen
-            let speech: ((String) -> Void)? = streaming ? { t in if ToolBox.pendingPersona == nil { SpeechOutput.shared.appendStream(t) } } : nil
+            let speech: ((String) -> Void)? = streaming ? { t in if ToolBox.pendingPersona == nil, !Self.cameraOpen { SpeechOutput.shared.appendStream(t) } } : nil
             let run = Task { @MainActor in
                 var a = try await assistant.ask(task, voice: spokenRequest, onSpeech: speech)
                 // Andere Persona gewünscht → sofort und kommentarlos wechseln, sie beantwortet dieselbe Anfrage
@@ -1205,6 +1302,7 @@ final class AppModel {
                 answer = last.map { Self.shortConfirmation($0.name, $0.input) } ?? "Erledigt."
             }
             finalAnswer = answer
+            Humanity.noteAnswer(answer)
             // Bestätigter Erfolg an einer App → merken, wofür diese App genutzt wird (z. B. SSH → Termius).
             if let result = ToolBox.taskResult, result.success, let app = ToolBox.lastActedApp {
                 let task = text
@@ -1212,7 +1310,10 @@ final class AppModel {
             }
             lines.append(.init(role: .oskar, text: answer))
             if speak {
-                if streaming {
+                if Self.cameraOpen {
+                    // Kamera-Fernauslöser offen: nichts vorlesen (landete im Video und in der Befehlserkennung)
+                    SpeechOutput.shared.stop()
+                } else if streaming {
                     // Schon (teilweise) vorgelesen? Nur ergänzen, was die Nachbearbeitung geändert oder angehängt hat.
                     if !Self.covers(SpeechOutput.shared.streamedText, answer) {
                         SpeechOutput.shared.appendStream((SpeechOutput.shared.hasText ? " " : "") + answer)
@@ -1488,6 +1589,7 @@ final class AppModel {
                 SpeechInput.shared.onPartial = { [weak self] in if self?.hearing == true { self?.partial = $0 } }
                 SpeechInput.shared.onLikelyComplete = { Speculation.prefetch($0) }
                 SpeechInput.shared.onBackchannelMoment = nil
+        SpeechInput.shared.onWordSearch = nil
                 Fillers.prepare()
                 isListening = true
                 hearing = true
@@ -1576,6 +1678,7 @@ final class AppModel {
         MouthWatch.shared.stop()
         #endif
         SpeechInput.shared.onBackchannelMoment = nil
+        SpeechInput.shared.onWordSearch = nil
         voiceTask?.cancel()
         voiceTask = nil
         SpeechInput.shared.cancel()
@@ -1652,7 +1755,8 @@ final class AppModel {
         let english = { (self.simulation?.language ?? Prefs.language).hasPrefix("en") }
         while voiceMode && !Task.isCancelled {
             // Warten, bis OSKAR frei ist (z. B. noch spricht oder denkt)
-            while voiceMode && (isBusy || SpeechOutput.shared.isSpeaking || isListening) && !Task.isCancelled {
+            // Kamera-Fernauslöser offen: der hört selbst zu – Gespräch pausiert, bis die Kamera zu ist
+            while voiceMode && (isBusy || SpeechOutput.shared.isSpeaking || isListening || Self.cameraOpen) && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }
             guard voiceMode, !Task.isCancelled else { break }
@@ -1669,6 +1773,16 @@ final class AppModel {
                         guard let self, self.voiceMode, self.simulation == nil, Prefs.backchannels,
                               AudioHub.shared.voiceProcessing, let clip = Fillers.clip(.backchannel) else { return }
                         SpeechOutput.shared.playBackchannel(clip)
+                    }
+                    // Wort auf der Zunge: leise das gesuchte Wort anbieten (nur mit Echounterdrückung – sonst hört OSKAR sich selbst)
+                    SpeechInput.shared.onWordSearch = { [weak self] said in
+                        guard let self, self.voiceMode, self.simulation == nil, Prefs.wordFinder, AudioHub.shared.voiceProcessing else { return }
+                        Task { @MainActor in
+                            guard let word = await Humanity.guessWord(said), self.isListening,
+                                  let buf = await SpeechOutput.shared.synthesize(word + "?", emotion: .neugierig, language: self.listenLanguage)
+                            else { return }
+                            SpeechOutput.shared.playBackchannel(buf, volume: 0.6)
+                        }
                     }
                     hearing = true; isListening = true
                     heard = try await SpeechInput.shared.listen(language: simulation?.language ?? listenLanguage, silence: 1.2,
@@ -1759,6 +1873,7 @@ final class AppModel {
         var ducked = false
         var undoDuck: Task<Void, Never>?
         SpeechInput.shared.onBackchannelMoment = nil
+        SpeechInput.shared.onWordSearch = nil
         SpeechInput.shared.onPartial = { [weak self] p in
             guard let self else { return }
             // Erste eigene Worte des Nutzers: sofort leiser werden – wie jemand, der merkt, dass der andere ansetzt

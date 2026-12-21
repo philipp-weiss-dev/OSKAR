@@ -20,7 +20,9 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Für „Lautlos sprechen“, die Anwesenheit und „Mitschauen“. Beim Mitschauen schickt OSKAR an wichtigen Momenten einzelne Bilder (Gesichter verpixelt) an Claude, um dich bei einer Tätigkeit zu begleiten; gespeichert wird nichts.</string>
+	<string>Für den Kamera-Fernauslöser (Fotos und Videos per Sprachbefehl, gespeichert in deinem Fotoalbum), „Lautlos sprechen“, die Anwesenheit und „Mitschauen“. Beim Mitschauen schickt OSKAR an wichtigen Momenten einzelne Bilder (Gesichter verpixelt) an Claude, um dich bei einer Tätigkeit zu begleiten; dabei wird nichts gespeichert.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>OSKAR speichert Fotos und Videos, die du per Sprachbefehl mit dem Kamera-Fernauslöser aufnimmst, in deinem Fotoalbum.</string>
 	<key>NSCameraUseContinuityCameraDeviceType</key>
 	<true/>
 	<key>NSMotionUsageDescription</key>

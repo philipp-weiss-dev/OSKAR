@@ -47,6 +47,11 @@ enum ToolBox {
                   "topic": str("Optional: alltag, arbeit, menschen, zuhause, vorlieben oder gesundheit")], required: ["text"]),
             tool("forget_fact", "Löscht eine gemerkte Notiz über den Nutzer.",
                  ["text": str("Worum es ging, z. B. 'Vegetarier'")], required: ["text"]),
+            tool("note_thread", "Merkt still ein bevorstehendes Ereignis des Nutzers, um später beiläufig nachzufragen, wie es war (Arzttermin, Prüfung, Gespräch, Reise). Nicht ankündigen.",
+                 ["text": str("Kurz, aus Sicht des Nutzers, z. B. 'Zahnarzttermin wegen Weisheitszahn'"),
+                  "date": str("Optional: wann es stattfindet, yyyy-MM-dd'T'HH:mm (lokal)")], required: ["text"]),
+            tool("remember_self", "Merkt still eine eigene, beständige Vorliebe oder Meinung von dir (nicht vom Nutzer), damit du später dabei bleibst.",
+                 ["text": str("Kurz in Ich-Form, z. B. 'Ich mag Herbst lieber als Sommer'")], required: ["text"]),
             tool("manage_alarms", "Verwaltet OSKARs Wecker: auflisten, stellen, ein-/ausschalten, löschen, SafeWake an/aus, Morning Briefing an/aus, laufende Nachwecker stoppen. 'change' ändert einzeln nur die übergebenen Felder (Uhrzeit, Wiederholung, Datum, Bezeichnung, Briefing). Vor Änderungen ohne Uhrzeitangabe erst 'list'. Timer/Dauern rechnet die App selbst – nenne in der Antwort nur die Uhrzeit aus dem Werkzeug-Ergebnis.",
                  ["action": str("Eins von: list, set, change, enable, disable, delete, safewake_on, safewake_off, briefing_on, briefing_off, stop_followups"),
                   "time": str("Uhrzeit des Weckers HH:mm (bei set die neue Weckzeit, sonst zum Finden des Weckers)"),
@@ -279,7 +284,7 @@ enum ToolBox {
         let input = normalized(name, input)
         let id = UUID()
         // Persona-Wechsel geschieht still – kein Schritt im Verlauf
-        let quiet = name == "switch_persona"
+        let quiet = ["switch_persona", "note_thread", "remember_self"].contains(name)
         if !quiet { onEvent?(.started(id: id, name: name, input: input)) }
         var out = await perform(name, input: input)
         // Zugangsdaten nie ans Modell, in den Verlauf oder ins Lernen geben
@@ -733,6 +738,12 @@ enum ToolBox {
                 guard let text = input["text"]?.string, !text.isEmpty else { return .error("Kein Text.") }
                 let f = Memory.remember(text, topic: input["topic"]?.string.flatMap { Fact.Topic(rawValue: $0.lowercased()) })
                 return .text("Gemerkt unter \(f.topic.label): \(f.text)")
+            case "note_thread":
+                let f = DateFormatter()
+                f.dateFormat = "yyyy-MM-dd'T'HH:mm"
+                return .text(Humanity.noteThread(input["text"]?.string ?? "", due: input["date"]?.string.flatMap { f.date(from: $0) }))
+            case "remember_self":
+                return .text(Humanity.rememberSelf(input["text"]?.string ?? ""))
             case "forget_fact":
                 return Memory.forget(input["text"]?.string ?? "").map { .text("Vergessen: \($0.text)") } ?? .error("Keine passende Notiz gefunden.")
             case "find_places":

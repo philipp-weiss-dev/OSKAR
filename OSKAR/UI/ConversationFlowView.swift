@@ -14,6 +14,16 @@ struct ConversationFlowView: View {
     @State private var speculate = Prefs.speculate
     @State private var timing = TurnTiming.summary
     @State private var smartTurn = SmartTurn.shared.status
+    @State private var mirrorVoice = Prefs.mirrorVoice
+    @State private var breaths = Prefs.breaths
+    @State private var laughter = Prefs.laughter
+    @State private var roomSound = Prefs.roomSound
+    @State private var roomAmount = Prefs.roomAmount
+    @State private var previewing = false
+    @State private var openThreads = Prefs.openThreads
+    @State private var selfFacts = Prefs.selfFacts
+    @State private var wordFinder = Prefs.wordFinder
+    @State private var noticeHabits = Prefs.noticeHabits
 
     var body: some View {
         Form {
@@ -57,7 +67,57 @@ struct ConversationFlowView: View {
                     .onChange(of: mirrorTempo) { _, v in Prefs.mirrorTempo = v }
                 Text("Im Gesprächsmodus spricht OSKAR etwas schneller, wenn du schnell sprichst, und ruhiger, wenn du ruhig sprichst (höchstens ± 7 %).")
                     .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Lautstärke und Lebhaftigkeit angleichen", isOn: $mirrorVoice)
+                    .onChange(of: mirrorVoice) { _, v in Prefs.mirrorVoice = v }
+                Text("Sprichst du leise, antwortet OSKAR leiser; klingst du aufgeregt, wird die eigene Stimme etwas lebhafter.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Atmen (eigene Stimme)", isOn: $breaths)
+                    .onChange(of: breaths) { _, v in Prefs.breaths = v }
+                Text("Vor längeren Sätzen ein leiser, echter Atemzug – ausgeschnitten aus deiner Stimmprobe, nicht künstlich erzeugt.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Lachen und Schmunzeln", isOn: $laughter)
+                    .onChange(of: laughter) { _, v in Prefs.laughter = v }
+                Text("Selten, nur wenn etwas wirklich witzig ist. Hörbar mit eigener Stimme, wenn dort Lach-Clips erzeugt wurden (Eigene Stimmen), sonst lacht nur der Schwarm.")
+                    .font(.footnote).foregroundStyle(.secondary)
             } header: { Text("Natürlicher klingen") }
+
+            Section {
+                Toggle("Raumklang", isOn: $roomSound)
+                    .onChange(of: roomSound) { _, v in Prefs.roomSound = v; SpeechOutput.shared.applyRoom() }
+                HStack {
+                    Text("Stärke")
+                    Slider(value: $roomAmount, in: 2...10, step: 1)
+                        .onChange(of: roomAmount) { _, v in Prefs.roomAmount = v; SpeechOutput.shared.applyRoom() }
+                    Text("\(Int(roomAmount)) %").monospacedDigit().frame(width: 40, alignment: .trailing)
+                }
+                Button(previewing ? "Spielt …" : "Probehören (ohne, dann mit)") {
+                    previewing = true
+                    Task { await SpeechOutput.shared.previewRoom(amount: roomAmount); previewing = false }
+                }
+                .disabled(previewing)
+            } header: { Text("Zum Testen") } footer: {
+                Text("Ein Hauch Hall wie in einem kleinen Zimmer – die Stimme klingt dann eher „bei dir im Raum“ als direkt im Ohr. Aus, bis du es einschaltest. Probehören spielt denselben Satz erst trocken, dann mit Raum.")
+            }
+
+            Section {
+                Toggle("Später nachfragen", isOn: $openThreads)
+                    .onChange(of: openThreads) { _, v in Prefs.openThreads = v }
+                Text("Erzählst du von etwas, das noch aussteht (Arzttermin, Prüfung, Gespräch), fragt OSKAR danach, wie es war – höchstens einmal am Tag.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Eigene Vorlieben", isOn: $selfFacts)
+                    .onChange(of: selfFacts) { _, v in Prefs.selfFacts = v; Prefs.personaVersion += 1 }
+                Text("OSKAR merkt sich, was er selbst mag oder findet, und bleibt dabei. Ansehen und löschen unter „Was OSKAR über sich weiß“.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Wort auf der Zunge", isOn: $wordFinder)
+                    .onChange(of: wordFinder) { _, v in Prefs.wordFinder = v }
+                Text("Suchst du nach einem Wort („wie heißt das nochmal …“), bietet OSKAR es leise an, ohne dir ins Wort zu fallen.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("Bemerken, wenn etwas anders ist", isOn: $noticeHabits)
+                    .onChange(of: noticeHabits) { _, v in Prefs.noticeHabits = v }
+                Text("Zum Beispiel, wenn du viel früher als sonst da bist. Selten, höchstens einmal am Tag.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                NavigationLink("Was OSKAR über sich weiß") { SelfFactsView() }
+            } header: { Text("Wie ein Gegenüber") }
 
             Section {
                 #if os(macOS)
@@ -85,5 +145,51 @@ struct ConversationFlowView: View {
         .formStyle(.grouped)
         .navigationTitle("Gesprächsfluss")
         .onAppear { SmartTurn.shared.load() }
+    }
+}
+
+/// Was OSKAR (bzw. die aktive Persona) sich über sich selbst gemerkt hat – ansehen und löschen; dazu offene Fäden.
+struct SelfFactsView: View {
+    @State private var facts = Humanity.selfFacts
+    @State private var threads = Humanity.threads
+
+    var body: some View {
+        Form {
+            Section {
+                if facts.isEmpty { Text("Noch nichts – entsteht, wenn du nach seiner Meinung fragst.").foregroundStyle(.secondary) }
+                ForEach(facts) { f in
+                    HStack {
+                        Text(f.text)
+                        Spacer()
+                        Button(role: .destructive) {
+                            Humanity.selfFacts.removeAll { $0.id == f.id }
+                            facts = Humanity.selfFacts
+                        } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            } header: { Text("Eigene Vorlieben (\(Personas.active.name))") }
+
+            Section {
+                let open = threads.filter { !$0.asked }
+                if open.isEmpty { Text("Nichts offen.").foregroundStyle(.secondary) }
+                ForEach(open) { t in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(t.text)
+                            Text("nachfragen ab \(t.due.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            Humanity.threads.removeAll { $0.id == t.id }
+                            threads = Humanity.threads
+                        } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            } header: { Text("Offene Fäden") }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Was OSKAR über sich weiß")
     }
 }

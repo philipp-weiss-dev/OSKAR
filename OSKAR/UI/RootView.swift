@@ -16,6 +16,9 @@ struct RootView: View {
     @FocusState private var inputFocused: Bool
     @State private var browser = OskarBrowser.shared
     @State private var gate = ConfirmGate.shared
+    #if os(iOS)
+    @State private var camera = CameraRemote.shared
+    #endif
     #if os(macOS)
     @State private var demo = Demonstrator.shared
     #endif
@@ -89,6 +92,15 @@ struct RootView: View {
             }
         }
         .animation(.easeOut(duration: 0.3), value: browser.showSheet)
+        #if os(iOS)
+        // Kamera-Fernauslöser legt sich bildschirmfüllend über alles
+        .overlay {
+            if camera.isOpen {
+                CameraRemoteView().transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.25), value: camera.isOpen)
+        #endif
         .alert("Erlauben?", isPresented: Binding(get: { gate.pending != nil },
                                                 set: { if !$0, gate.pending != nil { gate.answer(false) } })) {
             Button("Erlauben", role: .destructive) { gate.answer(true) }
@@ -148,6 +160,9 @@ struct RootView: View {
                 iconButton("theatermasks", label: "Simulation") { showSimulation = true }
                 iconButton(copilot.active ? "eye.fill" : "eye", label: "Mitschauen") { showCopilot = true }
                 Spacer()
+                #if os(iOS)
+                iconButton("camera", label: "Kamera-Fernauslöser") { Task { _ = await camera.run(.open(nil)) } }
+                #endif
                 if browser.used {
                     iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
                 }
@@ -413,6 +428,13 @@ struct RootView: View {
                     .scrollContentBackground(.hidden)
                     .scrollIndicators(.automatic)
                     .focused($inputFocused)
+                    // Beim Tippen schaut der Schwarm kurz nach unten zum Eingabefeld – wie jemand, der mitliest
+                    .onChange(of: input) { _, _ in
+                        SwarmSignal.shared.look(at: SIMD2(0, -0.9), hold: 1.2)
+                        #if os(macOS)
+                        CloneVoiceServer.shared.warmIfIdle()   // Tippen → Stimme schon mal bereit machen
+                        #endif
+                    }
                     .frame(height: min(max(inputHeight, lineHeight), lineHeight * 8))
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) { return .ignored }

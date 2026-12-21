@@ -26,6 +26,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var streamStarted = Date()
     /// Nur für Selbsttests leiser stellbar.
     static var baseVolume: Float = 1
+    /// Normale Lautstärke: passt sich leise an, wenn der Nutzer leise spricht (abschaltbar).
+    private var normalVolume: Float { Self.baseVolume * Float(TurnTiming.volumeFactor) }
     private var connected = false
     /// Einheitliches Wiedergabeformat – alle Stimmen werden darauf umgerechnet, damit nie neu verkabelt werden muss.
     static let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -57,12 +59,18 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var soundAnnounced = false
     /// Wie viele Stücke dieser Ausgabe schon aufgeteilt wurden (das erste ist kurz).
     private var partsHanded = 0
+    /// Gesetzte Pausen („[pause …]“) in dieser Antwort – mehr als die Persona erlaubt, werden normale Satzpausen.
+    private var explicitPauses = 0
 
     /// Gespielte Stücke für „was wurde wirklich gesagt“: Text, Länge, Beginn der Wiedergabe.
     private var timeline: [(plain: String, seconds: Double, started: Date?)] = []
     private var queued: [(part: Part, buf: AVAudioPCMBuffer)] = []
     private var pulseTask: Task<Void, Never>?
     private var fadeTask: Task<Void, Never>?
+    /// Satzmelodie je gerendertem Puffer (abgeholt, wenn er zu klingen beginnt).
+    private var prosodyFor: [ObjectIdentifier: Prosody] = [:]
+    /// Vorlauf vor der Rede (Atemzug oder Lachen) je Puffer: Dauer, und ob es ein Lachen ist.
+    private var leadFor: [ObjectIdentifier: (seconds: Double, laugh: Bool)] = [:]
 
     /// Ein zu sprechendes Stück.
     struct Part {
@@ -76,6 +84,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var pauseAfter: Int? = nil
         /// Sprache dieses Stücks (BCP 47) – je Stück erkannt, damit OSKAR mitten in der Antwort wechseln kann.
         var language: String? = nil
+        /// [lachen]/[schmunzeln] im Stück: davor lachen (eigene Stimme mit Clips) bzw. sichtbar lachen.
+        var laugh: Laughter.Kind? = nil
+        /// Erstes Stück der Antwort (für Atemzüge).
+        var first = false
     }
 
     /// Sprache der zuletzt gesprochenen Antwort – der Gesprächsmodus hört danach in dieser Sprache zu.
@@ -85,6 +97,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         super.init()
         synth.delegate = self
         engine.attach(player)
+        engine.attach(roomMix)
+        engine.attach(room)
         if Self.useThorsten(for: "de-DE") { ThorstenVoice.shared.prewarm() }
     }
 
@@ -147,7 +161,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         timeline = []
         soundAnnounced = false
         partsHanded = 0
-        player.volume = Self.baseVolume
+        explicitPauses = 0
+        player.volume = normalVolume
         streamStarted = Date()
         let t = token
         loop = Task { [weak self] in await self?.run(t) }
@@ -156,7 +171,11 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Weiterer Text (z. B. ein gestreamtes Stück der Antwort).
     func appendStream(_ delta: String) {
         guard loop != nil, !streamFinished, !delta.isEmpty else { return }
-        if raw.isEmpty { TurnTiming.firstTokenArrived() }
+        if raw.isEmpty {
+            TurnTiming.firstTokenArrived()
+            // Der erste Gedanke ist da: kurzes „Aha“-Aufleuchten nach dem Nachdenken
+            if SwarmSignal.shared.mode == .thinking { SwarmSignal.shared.gesture(.aha) }
+        }
         raw += delta
         wakeText()
     }
@@ -197,7 +216,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Nutzer setzt an: sofort leiser (wie jemand, der merkt, dass der andere etwas sagen will) – oder wieder normal.
     func duck(_ on: Bool) {
         fadeTask?.cancel()
-        player.volume = on ? 0.3 : 1
+        player.volume = on ? 0.3 * normalVolume : normalVolume
     }
 
     /// Nutzer unterbricht: kurz ausklingen lassen statt mitten in der Silbe abzuschneiden, dann stoppen.
@@ -431,7 +450,14 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let lead = parsed.plain.prefix { $0.isWhitespace }.utf16.count
         let emotion = parsed.emotion(at: lead) ?? carryEmotion
         carryEmotion = parsed.last ?? carryEmotion
-        let pause = SpeechPause.atEnd(piece)
+        // Gesetzte Pausen in den Rahmen der Persona bringen; über das Kontingent hinaus zählt nur die normale Satzpause
+        var pause = SpeechPause.atEnd(piece)
+        if let ms = pause {
+            let style = SpeechPause.style
+            explicitPauses += 1
+            pause = explicitPauses <= style.maxPerAnswer
+                ? min(style.range.upperBound, max(style.range.lowerBound, ms)) : nil
+        }
         guard !plain.isEmpty else {
             // Nur eine Pause (z. B. zwei hintereinander oder ganz am Anfang): reine Stille einreihen
             if let pause { return Part(plain: "", emotion: nil, marks: [], isClip: true, pauseAfter: pause) }
@@ -444,7 +470,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         handedPlain += (handedPlain.isEmpty ? "" : " ") + plain
         lastPlain = handedPlain
         let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
-        return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause, language: partLanguage)
+        return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause, language: partLanguage,
+                    laugh: Prefs.laughter ? Laughter.tag(in: piece) : nil, first: partsHanded == 1)
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
@@ -497,8 +524,31 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let lang = part.language ?? language ?? Prefs.language
         return Task { @MainActor in
             if part.plain.isEmpty, let ms = part.pauseAfter { return Self.silence(ms) }
-            let buf = await self.synthesize(part.plain, emotion: part.emotion, language: lang)
-            return buf.map { Self.polish($0, endingWith: part.plain, pauseMs: part.pauseAfter) }
+            guard let raw = await self.synthesize(part.plain, emotion: part.emotion, language: lang) else { return nil }
+            var buf = Self.polish(raw, endingWith: part.plain, pauseMs: part.pauseAfter)
+            Breaths.spoke(Double(buf.frameLength) / buf.format.sampleRate)
+            #if os(macOS)
+            // Eigene Stimme: Lachen bzw. echten Atemzug aus der Stimmprobe davorsetzen
+            if !part.isClip, let voice = CloneVoice.voice(for: Personas.activeVoiceID), CloneVoiceServer.shared.isActive {
+                if let kind = part.laugh, let clip = Laughter.buffer(kind, voice: voice),
+                   let (joined, lead) = Laughter.prepend(clip, to: buf) {
+                    buf = joined
+                    self.leadFor[ObjectIdentifier(buf)] = (lead, true)
+                } else if let clip = Breaths.breathBefore(part.plain, voice: voice, firstOfAnswer: part.first),
+                          let (joined, lead) = Breaths.prepend(clip, to: buf) {
+                    buf = joined
+                    self.leadFor[ObjectIdentifier(buf)] = (lead, false)
+                }
+            }
+            #endif
+            Self.addRoomTone(buf)
+            // Satzmelodie fürs Mitgehen des Schwarms (außerhalb des Haupt-Threads berechnet)
+            if let p = buf.floatChannelData?[0] {
+                let samples = Array(UnsafeBufferPointer(start: p, count: Int(buf.frameLength)))
+                let rate = buf.format.sampleRate
+                self.prosodyFor[ObjectIdentifier(buf)] = await Task.detached { Prosody.analyze(samples, rate: rate) }.value
+            }
+            return buf
         }
     }
 
@@ -526,8 +576,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
         u.voice = Self.bestVoice(for: lang)
         let v = (emotion ?? .neutral).voice
-        u.pitchMultiplier = Float(pow(2, Double(v.pitchCents) / 1200))
-        u.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate))
+        // Minimal streuen (±15 Cent, ±2 % Tempo) – nie zweimal exakt gleich
+        u.pitchMultiplier = Float(pow(2, (Double(v.pitchCents) + .random(in: -15...15)) / 1200))
+        u.rate = min(AVSpeechUtteranceMaximumSpeechRate,
+                     AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate) * Float(MoodState.tempoFactor) * .random(in: 0.98...1.02))
         let collector = BufferCollector()
         let ok: Bool = await withCheckedContinuation { cont in
             let once = OnceFlag()
@@ -565,17 +617,62 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     // MARK: Wiedergabe
 
+    /// Raumklang (Testschalter): ein Hauch Hall in einem kleinen Raum – Stimme klingt „im Zimmer“ statt direkt im Ohr.
+    private let room = AVAudioUnitReverb()
+    /// Wandelt die Stimme (24 kHz mono) ins Stereo-Format, das der Hall verlangt. Direkt verbunden wirft
+    /// AVAudioEngine eine Objective-C-Ausnahme – AppKit verschluckt sie, und kurz darauf stürzt die App ab.
+    private let roomMix = AVAudioMixerNode()
+
     private func connectIfNeeded() {
         guard !connected else { return }
-        engine.connect(player, to: engine.mainMixerNode, format: Self.playFormat)
+        room.loadFactoryPreset(.smallRoom)
+        let hw = engine.mainMixerNode.outputFormat(forBus: 0)
+        let stereo = AVAudioFormat(standardFormatWithSampleRate: hw.sampleRate > 0 ? hw.sampleRate : 48_000, channels: 2)
+            ?? Self.playFormat
+        engine.connect(player, to: roomMix, format: Self.playFormat)
+        engine.connect(roomMix, to: room, format: stereo)
+        engine.connect(room, to: engine.mainMixerNode, format: stereo)
         connected = true
+        applyRoom()
+    }
+
+    /// Raumklang nach den Einstellungen setzen (aus = komplett umgangen).
+    func applyRoom(on: Bool = Prefs.roomSound, amount: Double = Prefs.roomAmount) {
+        room.wetDryMix = Float(max(0, min(15, amount)))
+        room.bypass = !on
+    }
+
+    /// Probehören: derselbe Satz einmal trocken, einmal mit Raumklang.
+    func previewRoom(amount: Double) async {
+        connectIfNeeded()
+        let text = Prefs.language.hasPrefix("de") ? "So klinge ich ohne Raum. Und so klinge ich im Raum." : "This is me without the room. And this is me in the room."
+        let lang = Prefs.language
+        guard let buf = await synthesize(text, emotion: nil, language: lang) else { return }
+        for on in [false, true] {
+            applyRoom(on: on, amount: amount)
+            do { try AudioHub.shared.use("speech") } catch { return }
+            player.volume = normalVolume
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { _ in c.resume() }
+                if !player.isPlaying { player.play() }
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        applyRoom()
+        if loop == nil { AudioHub.shared.release("speech") }
     }
 
     private func enqueue(_ part: Part, _ buf: AVAudioPCMBuffer, token t: UUID) {
         connectIfNeeded()
-        do { try AudioHub.shared.use("speech") } catch {
+        let freshStart: Bool
+        do { freshStart = try AudioHub.shared.use("speech") } catch {
             SpotifyService.log("Audio: \(error.localizedDescription)")
             return
+        }
+        // Gerade gestartete Ausgabe (v. a. die eingebauten Lautsprecher) schluckt die ersten ~100 ms – dann wäre der
+        // Anlaut des ersten Worts weg. Darum vorher kurz Raumrauschen abspielen, in das die Stimme hineinläuft.
+        if freshStart || !player.isPlaying, buf.format == Self.playFormat, let lead = Self.silence(freshStart ? 180 : 80) {
+            player.scheduleBuffer(lead, completionHandler: nil)
         }
         let index = timeline.count
         #if DEBUG
@@ -618,7 +715,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         SwarmSignal.shared.mode = .speaking
         announceSound()
         if let i = timelineIndex, i < timeline.count { timeline[i].started = Date() }
-        if let e = part.emotion, e != SwarmSignal.shared.currentEmotion { SwarmSignal.shared.feel(e, hold: 600) }
+        if let e = part.emotion, e != SwarmSignal.shared.currentEmotion {
+            SwarmSignal.shared.feel(e, hold: 600)
+            MoodState.felt(e, weight: 0.6)   // färbt die Grundstimmung der nächsten Stunde ein wenig
+        }
         // Stimmungswechsel mitten im Stück: Schwarm zeitlich passend nachziehen (Position im Text ≈ Position im Audio).
         let length = max(1, (part.plain as NSString).length)
         let seconds = Double(buf.frameLength) / buf.format.sampleRate
@@ -634,11 +734,27 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
         pulseTask?.cancel()
         let env = ThorstenVoice.envelope(buf)
+        let prosody = prosodyFor.removeValue(forKey: ObjectIdentifier(buf))
+        if prosodyFor.count > 32 { prosodyFor.removeAll() }
+        // Atemzug bzw. Lachen vorn im Puffer – der Schwarm atmet sichtbar mit bzw. lacht
+        let lead = leadFor.removeValue(forKey: ObjectIdentifier(buf))
+        if leadFor.count > 32 { leadFor.removeAll() }
+        if let lead {
+            SwarmSignal.shared.gesture(lead.laugh ? .laugh : .inhale(0.7, hold: Float(lead.seconds)))
+        } else if part.laugh != nil {
+            SwarmSignal.shared.gesture(.laugh)   // ohne Clip (andere Stimme): nur sichtbar lachen
+        }
+        let started = Date()
+        // An der Uhr statt an Schlafpausen ausgerichtet – bleibt über lange Stücke synchron zum Ton
         pulseTask = Task { @MainActor in
-            for v in env {
-                if Task.isCancelled { break }
-                if v > 0.2 { SwarmSignal.shared.pulse(0.3 + 0.6 * v) }
-                try? await Task.sleep(for: .milliseconds(50))
+            let sig = SwarmSignal.shared
+            defer { sig.pitch = 0; sig.stress = 0 }
+            while !Task.isCancelled {
+                let i = Int(Date().timeIntervalSince(started) / Prosody.frame)
+                guard i < env.count else { break }
+                if env[i] > 0.2 { sig.pulse(0.3 + 0.6 * env[i]) }
+                if let p = prosody, i < p.pitch.count { sig.pitch = p.pitch[i]; sig.stress = p.stress[i] }
+                try? await Task.sleep(for: .milliseconds(33))
             }
         }
     }
@@ -672,7 +788,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Tempo für Thorsten: Grundtempo × leichte Emotions-Variation (direkt im Modell – klingt natürlich,
     /// im Gegensatz zu nachträglichem Zeitstrecken) × leichte Angleichung ans Tempo des Nutzers.
     static func thorstenSpeed(_ e: Emotion?) -> Float {
+        // Minimal streuen (±2 %) – nie zweimal exakt gleich; Grundstimmung färbt das Tempo
         1.03 * Float(Prefs.speechRate) * Float(tempo) * (e ?? .neutral).thorstenStyle.speed
+            * Float(MoodState.tempoFactor) * Float.random(in: 0.98...1.02)
     }
 
     /// Text in Sätze teilen (für Haru, das Sätze einzeln nachspricht).
@@ -726,6 +844,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
               let dst = out.floatChannelData?[0] else { return nil }
         dst.update(repeating: 0, count: Int(max(1, frames)))
         out.frameLength = max(1, frames)
+        addRoomTone(out)
         return out
     }
 
@@ -738,43 +857,62 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         guard let data = buf.floatChannelData?[0], buf.frameLength > 0 else { return buf }
         let n = Int(buf.frameLength)
         let rate = buf.format.sampleRate
-        var peak: Float = 0
-        for i in 0..<n { peak = max(peak, abs(data[i])) }
-        guard peak > 0.001 else { return buf }
-        let threshold = peak * 0.02   // ~ -34 dB unter der Spitze
-        var first = 0
-        while first < n, abs(data[first]) < threshold { first += 1 }
-        var last = n - 1
-        while last > first, abs(data[last]) < threshold { last -= 1 }
-        // Etwas Luft lassen, damit Anlaute und ausklingende Silben nicht abgehackt klingen
-        first = max(0, first - Int(rate * 0.015))
-        last = min(n - 1, last + Int(rate * 0.06))
+        // Lautheit je 10 ms – nach Fenstern statt nach Einzelwerten, sonst gilt jeder leise Nulldurchgang als „Stille“
+        let w = max(1, Int(rate / 100)), frames = n / w
+        guard frames > 2 else { return buf }
+        var rms = [Float](repeating: 0, count: frames)
+        for j in 0..<frames {
+            var e: Float = 0
+            for k in (j * w)..<((j + 1) * w) { e += data[k] * data[k] }
+            rms[j] = sqrt(e / Float(w))
+        }
+        let level = rms.sorted()[frames * 95 / 100]
+        guard level > 0.001 else { return buf }
+        let threshold = level * 0.01   // -40 dB unter der Sprache: Ausklang und Atem zählen noch dazu
+        guard let firstLoud = rms.firstIndex(where: { $0 >= threshold }),
+              let lastLoud = rms.lastIndex(where: { $0 >= threshold }) else { return buf }
+        // Vorne knapp, hinten großzügig: Silben und Atem klingen aus, statt abzureißen
+        let first = max(0, firstLoud * w - Int(rate * 0.03))
+        let last = min(n - 1, (lastLoud + 1) * w + Int(rate * 0.12))
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let pause: Double
         switch trimmed.last {
-        case "?": pause = 0.30
-        case ".", "!", "…": pause = 0.26
-        case ",", ";": pause = 0.14
-        case ":", "–", "—": pause = 0.20
-        default: pause = 0.12
+        case "?": pause = 0.26
+        case ".", "!", "…": pause = 0.22
+        case ",", ";": pause = 0.10
+        case ":", "–", "—": pause = 0.16
+        default: pause = 0.08
         }
-        let padding = Int(rate * (pauseMs.map { Double($0) / 1000 } ?? pause))
+        // Satzpausen nach dem Sprechstil der Persona, leicht schwankend – Menschen machen nie zweimal gleich lange Pausen
+        let natural = pause * SpeechPause.style.scale * Double.random(in: 0.85...1.15)
+        let padding = Int(rate * (pauseMs.map { Double($0) / 1000 } ?? natural))
         let length = last - first + 1
         guard let out = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: AVAudioFrameCount(length + padding)),
               let dst = out.floatChannelData?[0] else { return buf }
         dst.update(from: data + first, count: length)
-        // Kurze Blenden gegen Knackser an den Schnittkanten
-        let fade = min(length / 4, Int(rate * 0.004))
-        for i in 0..<fade {
-            let g = Float(i) / Float(max(1, fade))
-            dst[i] *= g
-            dst[length - 1 - i] *= g
-        }
+        // Weich ein- (15 ms) und ausblenden (100 ms, Kosinus) – klingt wie natürliches Verklingen, nicht wie ein Schnitt
+        let fadeIn = min(length / 4, Int(rate * 0.015))
+        for i in 0..<fadeIn { dst[i] *= 0.5 - 0.5 * cos(Float.pi * Float(i) / Float(max(1, fadeIn))) }
+        let fadeOut = min(length / 3, Int(rate * 0.10))
+        for i in 0..<fadeOut { dst[length - 1 - i] *= 0.5 - 0.5 * cos(Float.pi * Float(i) / Float(max(1, fadeOut))) }
         (dst + length).update(repeating: 0, count: padding)
         out.frameLength = AVAudioFrameCount(length + padding)
         return out
     }
 
+    /// Ganz leises Raumrauschen (~ -64 dBFS, weich gefiltert) über den ganzen Puffer: Pausen klingen dann nach einem Raum,
+    /// in dem jemand kurz schweigt, statt nach einem digitalen Loch. Unter der Sprache unhörbar; jedes Stück hat
+    /// denselben Pegel, also gehen Stücke nahtlos ineinander über.
+    static func addRoomTone(_ buf: AVAudioPCMBuffer) {
+        guard let d = buf.floatChannelData?[0] else { return }
+        var lp: Float = 0, rng = SystemRandomNumberGenerator()
+        let amp: Float = 0.0011
+        for i in 0..<Int(buf.frameLength) {
+            let white = Float(Int32(truncatingIfNeeded: rng.next() as UInt64)) / Float(Int32.max)
+            lp += 0.12 * (white - lp)   // Tiefpass: weiches Rauschen statt Zischen
+            d[i] += lp * amp * 2.5
+        }
+    }
 
     /// Sprachen, die OSKAR beim Sprechen erkennt (die eigene Stimme kann alle; Apple-Stimmen, soweit installiert).
     static let languages: [NLLanguage: String] = [

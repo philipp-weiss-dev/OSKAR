@@ -51,12 +51,16 @@ final class AudioHub {
     }
 
     /// Engine läuft, solange mindestens ein Nutzer (Stimme, Mikrofon) sie braucht.
-    func use(_ who: String) throws {
+    /// - Returns: true, wenn die Engine gerade erst gestartet wurde (die Ausgabe braucht dann einen Moment).
+    @discardableResult
+    func use(_ who: String) throws -> Bool {
         users.insert(who)
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
+            return true
         }
+        return false
     }
 
     func release(_ who: String) {

@@ -85,6 +85,51 @@ enum Prefs {
         get { d.object(forKey: "mirrorTempo") as? Bool ?? true }
         set { d.set(newValue, forKey: "mirrorTempo") }
     }
+    /// Lautstärke und Lebhaftigkeit der Stimme an den Nutzer angleichen (leise gefragt → leiser geantwortet).
+    static var mirrorVoice: Bool {
+        get { d.object(forKey: "mirrorVoice") as? Bool ?? true }
+        set { d.set(newValue, forKey: "mirrorVoice") }
+    }
+    /// Eigene Stimme: vor längeren Sätzen leise atmen (Atemzüge aus der Stimmprobe).
+    static var breaths: Bool {
+        get { d.object(forKey: "breaths") as? Bool ?? true }
+        set { d.set(newValue, forKey: "breaths") }
+    }
+    /// Raumklang: ein Hauch Hall, damit die Stimme im Raum statt im Kopfhörer klingt. Zum Testen – aus, bis eingeschaltet.
+    static var roomSound: Bool {
+        get { d.object(forKey: "roomSound") as? Bool ?? false }
+        set { d.set(newValue, forKey: "roomSound") }
+    }
+    /// Stärke des Raumklangs in Prozent Hall (2–10).
+    static var roomAmount: Double {
+        get { d.object(forKey: "roomAmount") as? Double ?? 4 }
+        set { d.set(newValue, forKey: "roomAmount") }
+    }
+    /// Lachen: bei [lachen]/[schmunzeln] kurz lachen (eigene Stimme mit erzeugten Lach-Clips, sonst nur sichtbar).
+    static var laughter: Bool {
+        get { d.object(forKey: "laughter") as? Bool ?? true }
+        set { d.set(newValue, forKey: "laughter") }
+    }
+    /// Offene Fäden: später nachfragen, wie etwas ausgegangen ist (höchstens einmal am Tag).
+    static var openThreads: Bool {
+        get { d.object(forKey: "openThreads") as? Bool ?? true }
+        set { d.set(newValue, forKey: "openThreads") }
+    }
+    /// Eigene Vorlieben und Meinungen merken und dabei bleiben.
+    static var selfFacts: Bool {
+        get { d.object(forKey: "selfFacts") as? Bool ?? true }
+        set { d.set(newValue, forKey: "selfFacts") }
+    }
+    /// Wortfindungshilfe: hängt der Nutzer an einem Wort, leise das gesuchte Wort anbieten.
+    static var wordFinder: Bool {
+        get { d.object(forKey: "wordFinder") as? Bool ?? true }
+        set { d.set(newValue, forKey: "wordFinder") }
+    }
+    /// Gewohnheiten: selten bemerken, wenn etwas anders ist als sonst (z. B. ungewöhnlich früh wach).
+    static var noticeHabits: Bool {
+        get { d.object(forKey: "noticeHabits") as? Bool ?? true }
+        set { d.set(newValue, forKey: "noticeHabits") }
+    }
     /// Gesprächsmodus am Mac: Echounterdrückung, damit OSKAR sich über die Lautsprecher nicht selbst hört.
     static var echoCancel: Bool {
         get { d.object(forKey: "echoCancel") as? Bool ?? true }
