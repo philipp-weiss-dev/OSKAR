@@ -175,29 +175,95 @@ enum Personas {
     /// Erkennt „Kann ich mit Luna reden?“, „Gib mir mal den Coach“, „Luna, was meinst du …“, „zurück zu OSKAR“.
     /// Liefert die gewünschte Persona – nur, wenn sie nicht ohnehin schon spricht.
     static func requested(in text: String) -> Persona? {
-        let t = text.lowercased()
+        let t = canonicalNames(in: text).lowercased()
         for p in all where p.id != activeID {
             let name = NSRegularExpression.escapedPattern(for: p.name.lowercased().trimmingCharacters(in: .whitespaces))
             guard !name.isEmpty else { continue }
             let n = #"(?:de[nmr] |die |das )?"# + name + #"(?![\p{L}\d])"#
+            // Füllwörter zwischen Verb und Name: „gib mir bitte wieder mal Oskar“
+            let fill = #"(?:(?:mir|mich|mal|bitte|wieder|jetzt|doch|nochmal|gerne?|lieber|schnell)\s+)*"#
+            let tail = #"\s*(?:[,!?.]|$|\s+(?:bitte|mal|ran|dran|her|zurück|wieder|back|um)\b)"#
             let patterns = [
-                // Anrede am Anfang: „Luna, …“ / „Hey Luna …“ / „Hallo Luna“
-                #"^\s*(?:hey |hallo |hi |hello |ok |okay )?"# + name + #"\s*(?:[,!?:.]|$)"#,
+                // Anrede am Anfang: „Luna, …“ / „Hey Luna …“ / „Hallo Luna“ / nur der Name
+                #"^\s*(?:hey |hallo |hi |hello |ok |okay |jo |yo )?"# + name + #"\s*(?:[,!?:.]|$)"#,
                 // Deutsch
-                #"\b(?:mit|zu|an)\s+"# + n + #"\s+(?:reden|sprechen|quatschen|unterhalten|wechseln|schalten|gehen)"#,
-                // „gib mir Max 3 Tipps“ ist kein Wechsel → nach dem Namen muss der Satz enden (oder „bitte“, „mal“ …)
-                #"\b(?:gib|hol|reich|schalt)\w*\s+(?:mir\s+|mich\s+)?(?:mal\s+|bitte\s+)*(?:zu\s+|an\s+)?"# + n + #"\s*(?:[,!?.]|$|\s+(?:bitte|mal|ran|dran|her)\b)"#,
-                #"\b(?:wechsel\w*|zurück)\s+(?:bitte\s+|mal\s+)*(?:zu|an)\s+"# + n,
-                #"\b(?:ich\s+(?:will|möchte|würde\s+gern\w*)|kann\s+ich)\s+(?:mal\s+|bitte\s+|jetzt\s+|gerne?\s+|wieder\s+)*(?:mit\s+"# + n + #"|"# + n + #"\s+(?:reden|sprechen|haben|hören))"#,
-                #"^\s*"# + n + #"\s+(?:bitte|übernimm\w*|ran|du bist dran)"#,
+                #"\b(?:mit|zu|an)\s+"# + fill + n + #"\s+(?:\S+\s+){0,3}(?:reden|sprechen|quatschen|unterhalten|wechseln|schalten|gehen)"#,
+                // „gib mir Max 3 Tipps“ ist kein Wechsel → nach dem Namen muss der Satz enden (oder „bitte“, „zurück“ …)
+                #"\b(?:gib|hol|reich|schalt|bring|stell)\w*\s+"# + fill + #"(?:zu\s+|an\s+|auf\s+)?"# + n + tail,
+                #"\b(?:wechs[e]?l\w*|zurück|wieder|back)\s+"# + fill + #"(?:zu|an|auf|to)\s+"# + n,
+                #"\b(?:ich\s+(?:will|möchte|hätte\s+gern\w*|würde\s+gern\w*)|kann\s+ich|darf\s+ich|lass\s+mich)\s+"# + fill
+                    + #"(?:mit\s+"# + n + #"|"# + n + #"(?:\s+(?:reden|sprechen|haben|hören|zurück|wieder)|\s*(?:[,!?.]|$)))"#,
+                #"^\s*"# + n + #"\s+(?:bitte|übernimm\w*|ran|du bist dran|komm\w*|zurück|wieder|bist du da|wo bist du)"#,
+                #"\bwo\s+(?:ist|bist)\s+(?:du\s+)?"# + n + #"\s*(?:[,!?.]|$|\s+(?:hin|abgeblieben|geblieben)\b)"#,
+                #"\b"# + n + #"\s+(?:soll|muss|darf)\s+(?:\S+\s+){0,2}(?:übernehmen|zurück\w*|wieder\s+\S+|ran)"#,
                 // Englisch
-                #"\b(?:talk|speak|switch|go back|chat)\s+(?:to|with)\s+"# + name + #"\b"#,
+                #"\b(?:talk|speak|switch|go back|chat|change)\s+(?:back\s+)?(?:to|with)\s+"# + name + #"\b"#,
                 #"\b(?:put|get|bring)\s+"# + name + #"\s+(?:on|in|back)\b"#,
+                #"\b(?:i\s+want|give\s+me)\s+"# + name + #"(?:\s+back)?\s*(?:[,!?.]|$)"#,
                 #"\bback\s+to\s+"# + name + #"\b"#,
             ]
             if patterns.contains(where: { t.range(of: $0, options: .regularExpression) != nil }) { return p }
         }
         return nil
+    }
+
+    /// Ersetzt Wörter, die wie ein Persona-Name klingen, durch den Namen – die Spracherkennung schreibt „Oskar“ gern
+    /// „Oscar“, „Jarvis“ als „Javis“ oder „Ultron“ als „Ultran“. Verglichen wird eine grobe Lautform; nur bei Namen ab
+    /// vier Buchstaben und nur, wenn die Lautform eindeutig zu einer Persona passt.
+    static func canonicalNames(in text: String) -> String {
+        let names = all.map { ($0.name, Self.soundKey($0.name)) }.filter { $0.0.count >= 4 && $0.1.count >= 3 }
+        guard !names.isEmpty else { return text }
+        var out = ""
+        var word = ""
+        func flush() {
+            if !word.isEmpty {
+                let key = Self.soundKey(word)
+                let hits = names.filter { $0.1 == key || (key.count >= 4 && Self.oneEditApart(key, $0.1)) }
+                out += hits.count == 1 && word.lowercased() != hits[0].0.lowercased() ? hits[0].0 : word
+                word = ""
+            }
+        }
+        for c in text {
+            if c.isLetter || c.isNumber { word.append(c) } else { flush(); out.append(c) }
+        }
+        flush()
+        return out
+    }
+
+    /// Grobe Lautform (ähnlich Kölner Phonetik): c/ck/k/q → k, ph/v → f, w → v, z/ß → s, th/dt → t, Dehnungs-h und
+    /// doppelte Buchstaben weg, Vokale außer dem ersten zusammengefasst.
+    static func soundKey(_ word: String) -> String {
+        var w = word.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+        for (a, b) in [("sch", "s"), ("ch", "k"), ("ck", "k"), ("ph", "f"), ("th", "t"), ("dt", "t"), ("qu", "kv"),
+                       ("c", "k"), ("q", "k"), ("v", "f"), ("w", "v"), ("z", "s"), ("ß", "s"), ("x", "ks"), ("y", "i"),
+                       ("ie", "i"), ("ei", "ai"), ("ey", "ai")] {
+            w = w.replacingOccurrences(of: a, with: b)
+        }
+        var out = ""
+        var prev: Character = " "
+        for (i, c) in w.enumerated() where c.isLetter {
+            if c == "h", i > 0 { continue }
+            let vowel = "aeiou".contains(c)
+            let k: Character = vowel && i > 0 ? "a" : c
+            if k != prev { out.append(k) }
+            prev = k
+        }
+        // Auslaut-Vokal und -r schwanken in der Erkennung („Oska“, „Oskar“, „Oscar“)
+        while let l = out.last, out.count > 3, "ar".contains(l) { out.removeLast() }
+        return out
+    }
+
+    private static func oneEditApart(_ a: String, _ b: String) -> Bool {
+        let x = Array(a), y = Array(b)
+        guard abs(x.count - y.count) <= 1 else { return false }
+        var i = 0, j = 0, edits = 0
+        while i < x.count && j < y.count {
+            if x[i] == y[j] { i += 1; j += 1; continue }
+            edits += 1
+            if edits > 1 { return false }
+            if x.count > y.count { i += 1 } else if y.count > x.count { j += 1 } else { i += 1; j += 1 }
+        }
+        return edits + (x.count - i) + (y.count - j) <= 1
     }
 
     /// Prompt-Zeile: wer man ist und wen es sonst noch gibt.

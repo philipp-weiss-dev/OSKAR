@@ -256,10 +256,10 @@ enum ToolBox {
 
     /// Nennt die Anfrage die Persona beim Namen oder will erkennbar jemand anderen sprechen?
     static func asksForPersona(_ request: String, _ p: Persona) -> Bool {
-        let t = request.lowercased()
+        let t = Personas.canonicalNames(in: request).lowercased()
         let name = NSRegularExpression.escapedPattern(for: p.name.lowercased())
         if !name.isEmpty, t.range(of: #"(?<![\p{L}\d])"# + name + #"(?![\p{L}\d])"#, options: .regularExpression) != nil { return true }
-        let intent = #"\b(mit|zu)\s+(?:\S+\s+){0,3}(reden|sprechen|quatschen|unterhalten|wechseln)\b|\bwechsel\w*\b|\bübergib\b|\bandere[nrm]?\s+(persona|stimme|assistent\w*)\b|\bzurück\s+zu\b|\b(talk|speak|switch)\s+(to|with)\b|\bsomeone else\b"#
+        let intent = #"\b(mit|zu)\s+(?:\S+\s+){0,3}(reden|sprechen|quatschen|unterhalten|wechseln)\b|\bwechsel\w*\b|\bübergib\b|\bandere[nrm]?\s+(persona|stimme|assistent\w*)\b|\bzurück\s+zu\b|\bzurück\b|\bwieder\b|\b(talk|speak|switch)\s+(to|with)\b|\bsomeone else\b"#
         return t.range(of: intent, options: .regularExpression) != nil
     }
 
