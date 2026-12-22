@@ -41,7 +41,7 @@ struct ControlInfo: Equatable {
 
     /// Werkzeuge, die etwas am Mac tun oder darin nachsehen. OSKARs eigener Browser, Kalender usw. zählen nicht.
     static func controls(_ tool: String) -> Bool {
-        tool.hasPrefix("mac_") || ["open_app", "run_shortcut", "send_message", "whatsapp_react", "replace_pointed_text"].contains(tool)
+        tool.hasPrefix("mac_") || ["open_app", "run_shortcut", "send_message", "whatsapp_react", "replace_pointed_text", "iphone"].contains(tool)
     }
 
     /// Stand der laufenden Anfrage aus dem Chat. nil = keine Computersteuerung.

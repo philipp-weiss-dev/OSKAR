@@ -1247,6 +1247,25 @@ final class AppModel {
             if speak { await SpeechOutput.shared.speak(reply) }
             return reply
         }
+        // „Öffne auf dem iPhone Karten und such nach …“ in einem Zug; klappt nur das Suchfeld nicht, übernimmt das Modell
+        if simulation == nil, !isBusy, PhoneHand.isAvailable, let wish = PhoneIntent.search(text) {
+            isBusy = true; status = "Suche auf dem iPhone …"
+            SwarmSignal.shared.mode = .thinking
+            ToolBox.currentRequest = text
+            var reply: String?
+            await ToolBox.report("iphone", ["action": "search", "app": .string(wish.app), "text": .string(wish.query)]) {
+                let r = await PhoneHand.shared.searchDirectly(app: wish.app, query: wish.query, english: PhoneIntent.english(text))
+                reply = r.reply
+                return r.output
+            }
+            isBusy = false; status = ""
+            SwarmSignal.shared.mode = .idle
+            if let reply {
+                lines.append(.init(role: .oskar, text: reply))
+                if speak { await SpeechOutput.shared.speak(reply) }
+                return reply
+            }
+        }
         #endif
         // „Nochmal“ nach einem Direktbefehl („Spiele …“, Timer, Wecker): denselben Befehl erneut ausführen.
         // Direktbefehle laufen ohne Modell – das Modell wüsste sonst nicht, was gemeint ist.

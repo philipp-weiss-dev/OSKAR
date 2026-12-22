@@ -33,7 +33,13 @@ enum PhoneLauncher {
     private static let tool = "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A/Resources/bin/devicectl"
     static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: tool) }
 
-    struct Device: Equatable { let id: String; let connected: Bool }
+    struct Device: Equatable {
+        let id: String
+        let connected: Bool
+        var udid = ""
+        /// Adresse des Geräts im verschlüsselten Entwickler-Tunnel, solange er steht.
+        var tunnel: String?
+    }
     struct App: Equatable { let name: String; let id: String }
 
     /// OSKAR auf dem Gerät nach vorn holen; danach ist er im WLAN zu finden.
@@ -52,6 +58,23 @@ enum PhoneLauncher {
         guard let json = await run(["device", "info", "apps", "--include-all-apps", "--device", device.id], timeout: 25).json else { return .notReachable }
         guard let app = pick(name, from: apps(json)) else { return .notInstalled(name) }
         return await launch(App(name: name, id: app.id), on: kind, device: device)
+    }
+
+    /// Gerät mit stehendem Tunnel, bereit zum Bedienen. Fragt nebenbei, ob es gesperrt ist.
+    static func ready(_ kind: DeviceKind = .phone) async -> (device: Device?, problem: Outcome?) {
+        let first: Device
+        switch await device(kind) { case .success(let d): first = d; case .failure(let e): return (nil, e.outcome) }
+        guard let lock = await run(["device", "info", "lockState", "--device", first.id], timeout: 15).json else { return (nil, .notReachable) }
+        if lock["result"]?["passcodeRequired"]?.bool == true { return (nil, .locked) }
+        guard case .success(let d) = await device(kind), d.id == first.id, d.tunnel != nil, !d.udid.isEmpty else { return (nil, .notReachable) }
+        return (d, nil)
+    }
+
+    /// Kennung einer installierten App zum gesprochenen Namen.
+    static func bundleID(_ name: String, on device: Device) async -> String? {
+        if norm(name) == "oskar" { return oskarID }
+        guard let json = await run(["device", "info", "apps", "--include-all-apps", "--device", device.id], timeout: 25).json else { return nil }
+        return pick(name, from: apps(json))?.id
     }
 
     private struct Failure: Error { let outcome: Outcome }
@@ -81,7 +104,7 @@ enum PhoneLauncher {
             let h = d["hardwareProperties"], c = d["connectionProperties"]
             guard h?["reality"]?.string == "physical", h?["deviceType"]?.string == kind.label, c?["pairingState"]?.string == "paired",
                   let id = d["identifier"]?.string else { return nil }
-            return Device(id: id, connected: c?["tunnelState"]?.string == "connected")
+            return Device(id: id, connected: c?["tunnelState"]?.string == "connected", udid: h?["udid"]?.string ?? "", tunnel: c?["tunnelIPAddress"]?.string)
         }
     }
 

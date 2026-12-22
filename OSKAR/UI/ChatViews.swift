@@ -70,6 +70,10 @@ struct ToolStepInfo {
         case "situation_reminder":
             let verb = ["list": "anzeigen", "delete": "löschen"][s("action")] ?? "merken"
             (icon, title, detail) = ("location.viewfinder", "Erinnerung an Situation", join(verb, q(s("text"))))
+        case "iphone":
+            let verb = ["open": "öffnen", "use": "bedienen", "see": "ansehen", "tap": "antippen", "type": "schreiben", "swipe": "wischen", "search": "suchen",
+                        "home": "Home-Bildschirm", "sync": "abgleichen"][action] ?? action
+            (icon, title, detail) = ("iphone", "iPhone", join(verb, q(s("app")), action == "search" ? q(s("text")) : ""))
         case "get_weather": (icon, title, detail) = ("cloud.sun", "Wetter", "abfragen")
         case "get_travel_time": (icon, title, detail) = ("car", "Fahrzeit", q(s("destination")))
         case "play_music": (icon, title, detail) = ("music.note", "Spotify", join("abspielen", q(s("query"))))
