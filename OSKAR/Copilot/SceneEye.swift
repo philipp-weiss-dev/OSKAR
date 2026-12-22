@@ -174,7 +174,7 @@ final class SceneEye: @unchecked Sendable {
 
     // MARK: Bild für den Upload
 
-    /// Gesichter verpixeln, verkleinern und als JPEG kodieren (Base64). `crisp` = mehr Auflösung (Handschrift).
+    /// Gesichter auf Wunsch verpixeln, verkleinern und als JPEG kodieren (Base64). `crisp` = mehr Auflösung (Handschrift).
     static func upload(_ image: CGImage, crisp: Bool, blurFaces: Bool) -> String? {
         let longSide: CGFloat = crisp ? 1568 : 1024
         var ci = CIImage(cgImage: image)

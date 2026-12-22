@@ -83,11 +83,14 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return await type(target ?? "", text: text ?? "", submit: submit)
         case "back":
             guard webView.canGoBack else { return "Fehler: Keine vorherige Seite." }
+            #if os(macOS)
+            if let f = stageFrame { SwarmOverlay.shared.swipe(from: CGPoint(x: f.minX + f.width * 0.35, y: f.midY), to: CGPoint(x: f.minX + f.width * 0.6, y: f.midY)) }
+            #endif
             webView.goBack()
             await waitForLoad()
             return await describe(maxText: 2000, maxElements: 30)
         case "show":
-            showSheet = true
+            keepOpen()
             return "Browser für den Nutzer geöffnet."
         default:
             return "Fehler: Unbekannte Aktion „\(action)“."
@@ -226,10 +229,24 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return "Fehler: Element „\(target)“ nicht gefunden. Erst 'read' ausführen und die Nummer verwenden."
         }
         if label.range(of: Self.risky, options: .regularExpression) != nil {
-            guard await confirm("OSKAR möchte im Browser auf „\(label)“ klicken (\(webView.url?.host() ?? "Webseite")).") else {
-                return "Abgebrochen: Der Nutzer hat den Klick auf „\(label)“ nicht erlaubt."
+            let question = "OSKAR möchte im Browser auf „\(label)“ klicken (\(webView.url?.host() ?? "Webseite"))."
+            guard await confirm(question) else {
+                return ConfirmGate.shared.denial(question) // samt „anders …“-Wunsch
             }
         }
+        #if os(macOS)
+        if let r = await spot(target) {
+            let c = CGPoint(x: r.midX, y: r.midY)
+            try? await SwarmOverlay.shared.reach(c)
+            // Während des Flugs kann die Seite umgebaut haben: Nie etwas Kritisches anklicken, das so nicht freigegeben war
+            let now = (try? await webView.evaluateJavaScript(probe) as? String) ?? ""
+            if now != label, now.isEmpty || now.range(of: Self.risky, options: .regularExpression) != nil {
+                return "Fehler: Die Seite hat sich gerade geändert, „\(label)“ ist dort nicht mehr. Erst 'read' ausführen."
+            }
+            if Task.isCancelled { return "Fehler: Abgebrochen – nicht geklickt." }
+            SwarmOverlay.shared.tap(at: c)
+        }
+        #endif
         _ = try? await webView.evaluateJavaScript("(() => { const e = \(element(target)); e.scrollIntoView({block:'center'}); e.click(); return true; })()")
         await waitForLoad(timeout: 10)
         return "Geklickt: „\(label)“.\n" + (await describe(maxText: 2500, maxElements: 35))
@@ -242,7 +259,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return "Fehler: Feld „\(target)“ nicht gefunden."
         }
         if type == "password" {
-            showSheet = true
+            keepOpen()
             return "Passwörter gibt OSKAR nie ein. Der Browser ist jetzt offen – bitte den Nutzer, sich selbst anzumelden."
         }
         let esc = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "`", with: "\\`").replacingOccurrences(of: "$", with: "\\$")
@@ -254,23 +271,102 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
           e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true}));
           return e.form ? 'form' : 'noform'; })()
         """
+        #if os(macOS)
+        if let r = await spot(target) {
+            let line = CGPoint(x: r.minX + 10, y: r.height < 60 ? r.midY : r.minY + 18)
+            try? await SwarmOverlay.shared.reach(CGPoint(x: line.x, y: line.y - 16))
+            if Task.isCancelled { return "Fehler: Abgebrochen – nichts eingetragen." }
+            SwarmOverlay.shared.typing(at: line, room: r.width - 20, characters: text.count, seconds: 0.45)
+        }
+        #endif
         let hasForm = (try? await webView.evaluateJavaScript(js) as? String) == "form"
         if submit {
             let host = webView.url?.host() ?? "Webseite"
             // Suchfelder harmlos, alles andere bestätigen lassen
             let isSearch = type == "search" || target.lowercased().contains("such") || (webView.url?.absoluteString.contains("duckduckgo") ?? false)
-            if !isSearch, !(await confirm("OSKAR möchte auf \(host) ein Formular mit „\(text.prefix(60))“ abschicken.")) {
-                return "Eingetragen, aber nicht abgeschickt – der Nutzer hat es nicht erlaubt."
+            let question = "OSKAR möchte auf \(host) ein Formular mit „\(text)“ abschicken."
+            if !isSearch, !(await confirm(question)) {
+                return "Der Text steht im Feld, das Formular ist nicht abgeschickt. " + ConfirmGate.shared.denial(question)
             }
             let sub = hasForm
                 ? "(() => { const e = \(element(target)); e.form.requestSubmit ? e.form.requestSubmit() : e.form.submit(); })()"
                 : "(() => { const e = \(element(target)); ['keydown','keypress','keyup'].forEach(t => e.dispatchEvent(new KeyboardEvent(t, {key:'Enter', code:'Enter', keyCode:13, bubbles:true}))); })()"
+            #if os(macOS)
+            SwarmOverlay.shared.pulse()
+            #endif
             _ = try? await webView.evaluateJavaScript(sub)
             await waitForLoad(timeout: 10)
             return "Eingetragen und abgeschickt.\n" + (await describe(maxText: 2500, maxElements: 35))
         }
         return "Eingetragen: „\(text)“."
     }
+
+    /// Offen lassen, bis der Nutzer selbst schließt.
+    private func keepOpen() {
+        showSheet = true
+        #if os(macOS)
+        openedForSwarm = false
+        #endif
+    }
+
+    #if os(macOS)
+    // MARK: Bühne für den Schwarm
+
+    static let watchKey = "browserWatch"
+    /// Nur zum Zusehen aufgeklappt – klappt nach der Aufgabe wieder zu.
+    @ObservationIgnored private var openedForSwarm = false
+
+    /// Sichtbare Fläche der Seite auf dem Bildschirm (Ursprung oben links); nil, wenn sie nicht zu sehen ist.
+    private var stageFrame: CGRect? {
+        guard showSheet, SwarmOverlay.enabled, let w = webView.window, w.isVisible, w.occlusionState.contains(.visible) else { return nil }
+        return flipped(w.convertToScreen(webView.convert(webView.visibleRect, to: nil)))
+    }
+
+    private func flipped(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: SwarmOverlay.top - r.maxY, width: r.width, height: r.height) }
+
+    /// Browser aufklappen, wenn OSKAR vorne ist und der Nutzer zusehen möchte. Arbeitet er woanders, bleibt alles im Hintergrund.
+    private func openStage() async {
+        guard !showSheet, SwarmOverlay.enabled, UserDefaults.standard.object(forKey: Self.watchKey) as? Bool ?? true,
+              NSApp.isActive, NSApp.windows.contains(where: { !($0 is NSPanel) && $0.canBecomeMain && $0.occlusionState.contains(.visible) }) else { return }
+        openedForSwarm = true
+        showSheet = true
+        try? await MacUI.wait(upTo: 400) { webView.window != nil }
+        try? await Task.sleep(for: .milliseconds(350)) // Aufklappen abwarten, sonst stimmen die Orte nicht
+    }
+
+    /// Element ins Bild holen und seinen Ort auf dem Bildschirm liefern. nil = nicht zu sehen, dann ohne Schwarm weiter.
+    func spot(_ target: String) async -> CGRect? {
+        await openStage()
+        guard let stage = stageFrame else { return nil }
+        let js = "(() => { const e = \(element(target)); if (!e) return null; e.scrollIntoView({block:'center', behavior:'instant'}); const r = e.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()"
+        guard let v = try? await webView.evaluateJavaScript(js) as? [NSNumber], v.count == 4 else { return nil }
+        let z = webView.pageZoom * webView.magnification
+        var r = CGRect(x: v[0].doubleValue * z, y: v[1].doubleValue * z, width: v[2].doubleValue * z, height: v[3].doubleValue * z)
+        if !webView.isFlipped { r.origin.y = webView.bounds.height - r.maxY }
+        guard let w = webView.window else { return nil }
+        let screen = w.convertToScreen(webView.convert(r, to: nil)), seen = flipped(screen).intersection(stage)
+        // Liegt an der Stelle ein anderes Fenster, sähe es aus, als klickte OSKAR dort
+        guard !seen.isEmpty, NSWindow.windowNumber(at: CGPoint(x: seen.midX, y: SwarmOverlay.top - seen.midY), belowWindowWithWindowNumber: 0) == w.windowNumber else { return nil }
+        return seen
+    }
+
+    /// Aufgabe zu Ende: Nur zum Zusehen aufgeklappt → Ergebnis kurz stehen lassen, dann schließen.
+    func leaveStage() {
+        guard openedForSwarm else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            // Neue Aufgabe läuft schon oder der Nutzer ist selbst in der Seite → offen lassen
+            guard openedForSwarm, !SwarmOverlay.shared.isWorking, !userIsInside else { return }
+            openedForSwarm = false
+            showSheet = false
+        }
+    }
+
+    private var userIsInside: Bool {
+        guard let w = webView.window, w.isKeyWindow, let r = w.firstResponder as? NSView else { return false }
+        return r.isDescendant(of: webView)
+    }
+    #endif
 
     // MARK: Rückfrage
 

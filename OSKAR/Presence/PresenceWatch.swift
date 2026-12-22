@@ -109,6 +109,9 @@ final class PresenceWatch {
     private(set) var state: State = .present
     /// Unbekannte Personen am Mac, werden der vertrauten Person beim nächsten Mal genannt (mit Foto).
     private(set) var strangerVisits: [StrangerVisit] = []
+    /// Wann zuletzt jemand Unbekanntes gesehen wurde – bei jeder Sichtung, auch innerhalb eines Besuchs. Das Willkommen
+    /// leert nur die Liste; ob noch jemand danebensitzt, fragen Nachtbericht und „Wo war ich?“ hier.
+    @ObservationIgnored private(set) var lastStrangerAt = Date.distantPast
     /// Letzte Meldung (für die Einstellungen).
     private(set) var lastEvent = ""
 
@@ -131,7 +134,6 @@ final class PresenceWatch {
     }
 
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var leftAt: (app: String, title: String)?
     @ObservationIgnored private var pausedMusic = false
     @ObservationIgnored private var lastCameraLook = Date.distantPast
     @ObservationIgnored private var faceSeenAt = Date.distantPast
@@ -224,7 +226,6 @@ final class PresenceWatch {
         let idle = inputIdle()
         switch state {
         case .present:
-            rememberPlace()
             if idle < 5 { watchWithCamera = false; loggedStillThere = false }
             let limit = TimeInterval(Prefs.presenceAwaySeconds)
             let look = min(60, limit) // Kamera-Blick höchstens einmal pro Minute, bei kurzer Einstellung öfter
@@ -284,13 +285,6 @@ final class PresenceWatch {
         case .checking:
             break
         }
-    }
-
-    /// Vorderste App und Fenstertitel festhalten, solange man da ist (beim Weggehen ist es der letzte Stand).
-    private func rememberPlace() {
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        leftAt = (front.localizedName ?? "", Self.windowTitle(front.processIdentifier) ?? "")
     }
 
     /// `confirmed`: sicher weg (z. B. Unbekannte Person vor der Kamera) – ohne vorläufiges Nachsehen.
@@ -461,6 +455,7 @@ final class PresenceWatch {
     /// Gesichert wird vor dem Sperren – die Fotos liegen mit Dateischutz, der greift bei gesperrtem Mac.
     private func strangerSeen(photo: CGImage?, _ what: String, lock: Bool) async {
         let now = Date()
+        lastStrangerAt = now
         if let last = strangerVisits.last, now.timeIntervalSince(last.date) <= 300 {
             // dieselbe Sitzung nicht mehrfach zählen
         } else {
@@ -646,7 +641,6 @@ final class PresenceWatch {
     #if DEBUG
     /// Test: weg und (entsperrt) zurück, ohne Minuten zu warten.
     func debugCycle(awayFor seconds: Double) async {
-        rememberPlace()
         leave(reason: "Test")
         if case .away(let since) = state { state = .away(since: since.addingTimeInterval(-seconds)) }
         try? await Task.sleep(for: .seconds(2))
@@ -666,10 +660,9 @@ final class PresenceWatch {
         parts.append(minutes < 1 ? "Du warst \(seconds) Sekunden weg."
                      : minutes < 60 ? "Du warst \(minutes == 1 ? "eine Minute" : "\(minutes) Minuten") weg."
                      : "Du warst gut \(minutes / 60 == 1 ? "eine Stunde" : "\(minutes / 60) Stunden") weg.")
-        if let l = leftAt, !l.app.isEmpty {
-            let title = l.title.trimmingCharacters(in: .whitespaces)
-            parts.append(title.isEmpty || title == l.app ? "Zuletzt warst du in \(l.app)." : "Zuletzt warst du in \(l.app) bei „\(title.prefix(60))“.")
-        }
+        // Lokal ermittelt und gefiltert (nichts Heikles, nichts Belangloses) – steckt im Willkommen, damit nichts durcheinanderredet.
+        // Ist „Faden wieder aufnehmen“ aus, kommt nil: Dann fällt kein Wort über Apps oder Fenster.
+        if let line = await ThreadResume.shared.offer(leftAt: since) { parts.append(line) }
         if let mail = await Self.newMail(since: since) { parts.append(mail) }
         if let next = await Self.nextEvent() { parts.append(next) }
         // Alle offenen Besuche – auch aus einer früheren Abwesenheit, die ohne Willkommen endete (nicht sicher
@@ -740,17 +733,6 @@ final class PresenceWatch {
 
     private static func day(_ d: Date) -> String {
         let f = DateFormatter(); f.dateFormat = "dd.MM."; return f.string(from: d)
-    }
-
-    private static func windowTitle(_ pid: pid_t) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        var w: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &w) == .success,
-              let window = w, CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
-        var t: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &t) == .success else { return nil }
-        return t as? String
     }
 
     /// Sperrt den Bildschirm sofort (wie Ctrl-Cmd-Q).

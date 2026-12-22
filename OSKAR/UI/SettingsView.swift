@@ -21,8 +21,14 @@ struct SettingsView: View {
     @State private var transferMessage = ""
     @State private var importDone = false
     @State private var language = Prefs.language
+    @AppStorage("blurFaces") private var blurFaces = false
     @State private var modelID = Prefs.model
     @State private var computerControl = Prefs.computerControl
+    #if os(macOS)
+    @AppStorage(SwarmStyle.key) private var swarmStyle = SwarmStyle.full
+    @AppStorage(OskarBrowser.watchKey) private var browserWatch = true
+    @AppStorage(ControlCorner.key) private var controlCorner = ControlCorner.bottomRight
+    #endif
     @AppStorage("speakTypedReplies") private var speakTypedReplies = true
     #if os(macOS)
     @AppStorage("duckMusic") private var duckMusic = true
@@ -107,6 +113,8 @@ struct SettingsView: View {
                     }
                 } header: { Text("OSKAR") }
 
+                ExperienceSection()
+
                 Section {
                     Picker("Modell", selection: $engine) {
                         ForEach(AIEngine.allCases) { Text($0.label).tag($0) }
@@ -115,8 +123,11 @@ struct SettingsView: View {
                     Label(local.reason, systemImage: local.available ? "checkmark.circle.fill" : "exclamationmark.triangle")
                         .font(.footnote)
                         .foregroundStyle(local.available ? .green : .orange)
+                    #if os(macOS)
+                    if LocalModelStore.isSupported { LocalBrainRow() }
+                    #endif
                 } header: { Text("Gehirn") } footer: {
-                    Text("Automatisch: zuerst Apple Intelligence auf dem Gerät (offline, kostenlos), dann KIT KI-Toolbox, dann Claude. Fällt eins aus, übernimmt das nächste.")
+                    Text("Automatisch: zuerst das Modell auf dem Gerät (offline, kostenlos), dann KIT KI-Toolbox, dann Claude. Fällt eins aus, übernimmt das nächste.")
                 }
 
                 Section {
@@ -253,7 +264,6 @@ struct SettingsView: View {
                     }
                 } header: { Text("Morning Briefing") }
 
-                #if os(iOS)
                 Section {
                     ringPicker("1. Klingeln", $ring1)
                     ringPicker("2. Klingeln", $ring2)
@@ -266,6 +276,7 @@ struct SettingsView: View {
                     Stepper(value: $safeWakeMinutes, in: 1...15) {
                         LabeledContent("Frist nach dem ersten Klingeln", value: safeWakeMinutes == 1 ? "1 Minute" : "\(safeWakeMinutes) Minuten")
                     }
+                    #if os(iOS)
                     signalToggle(.steps, $swSteps)
                     signalToggle(.unlock, $swUnlock)
                     signalToggle(.charger, $swCharger)
@@ -274,18 +285,38 @@ struct SettingsView: View {
                     Button("Mitteilung testen") {
                         if #available(iOS 26.0, *) { WakeCheck.requestNotificationPermission(); WakeCheck.postAwake(round: 0, walked: false) }
                     }
+                    #else
+                    NavigationLink("Protokoll der letzten Abläufe") { SafeWakeLogView() }
+                    #endif
                 } header: { Text("SafeWake") } footer: {
+                    #if os(macOS)
+                    Text("SafeWake schaltest du pro Wecker im Morning Briefing ein. Auf dem Mac giltst du als wach, sobald du nach dem Stoppen wirklich Tastatur oder Maus benutzt; der Klick auf „Stopp“ zählt nicht. Sonst klingelt ein Nachwecker, höchstens fünfmal.")
+                    #else
                     if !(swSteps || swUnlock || swCharger || swPosture) {
                         Text("Ohne Signale kann SafeWake nichts erkennen und ist aus.").foregroundStyle(.orange)
                     } else {
                         Text("SafeWake schaltest du pro Wecker im Morning Briefing ein. Es erkennt nach dem Wecker, ob du wirklich aufgestanden bist, und meldet sich dann mit einer Mitteilung. Schritte allein reichen; Entsperren, Ladekabel und Handylage zählen nur zusammen – wer im Bett am Handy hängt, gilt nicht als wach. Die ersten Sekunden nach dem Wecker werden ignoriert, weil die Vibration selbst Bewegung erzeugt. Alles bleibt auf dem Gerät.")
                     }
+                    #endif
                 }
-                #endif
 
                 #if os(macOS)
                 Section {
                     Toggle("OSKAR darf den Mac bedienen", isOn: $computerControl)
+                    Picker("Statusfenster in der Ecke", selection: $controlCorner) {
+                        ForEach(ControlCorner.allCases) { Text($0.label).tag($0) }
+                    }
+                    .onChange(of: controlCorner) { ControlPanel.shared.demonstrate() }
+                    .help("Zeigt, was OSKAR gerade tut, während eine andere App vorne ist. Von dort kannst du ihn auch stoppen.")
+                    Picker("Schwarm auf dem Bildschirm", selection: $swarmStyle) {
+                        ForEach(SwarmStyle.allCases) { Text($0.label).tag($0) }
+                    }
+                    .help("Der Schwarm zeigt, was OSKAR anklickt, tippt, scrollt und zieht. Bei „Bewegung reduzieren“ erscheint er am Ziel, statt zu fliegen.")
+                    Toggle("OSKARs Browser beim Bedienen zeigen", isOn: $browserWatch)
+                        .help("Ist OSKAR vorne, klappt sein Browser auf, sobald er auf einer Seite klickt oder schreibt, und danach wieder zu.")
+                        .disabled(swarmStyle == .off)
+                    Button("Schwarm vorführen") { SwarmOverlay.shared.demonstrate() }
+                        .disabled(swarmStyle == .off)
                     Button("Berechtigungen anfragen") { MacControl.requestPermissions() }
                     Label(MacControl.hasAccessibility ? "Bedienungshilfen erlaubt" : "Bedienungshilfen fehlen – ist OSKAR in den Systemeinstellungen schon an, dort mit „–“ entfernen und neu hinzufügen",
                           systemImage: MacControl.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -295,6 +326,12 @@ struct SettingsView: View {
                     Text("OSKAR bedient dann jede App selbstständig: Fenster lesen und bedienen (Bedienungshilfen), Menüs, Notizen durchsuchen und bearbeiten, AppleScript, Screenshots, Maus und Tastatur. Benötigt „Bedienungshilfen“ und „Bildschirmaufnahme“; beim ersten Zugriff auf eine App fragt macOS zusätzlich nach „Automation“.")
                 }
                 #endif
+
+                Section {
+                    Toggle("Gesichter verpixeln", isOn: $blurFaces)
+                } header: { Text("Privatsphäre") } footer: {
+                    Text("Macht beim Mitschauen Gesichter unkenntlich, bevor ein Bild ans KI-Modell geht. OSKAR kann dann nicht sehen, ob jemand zum Beispiel lächelt.")
+                }
 
                 Section {
                     LabeledContent("Höhe des Chats") {
@@ -422,6 +459,8 @@ struct SettingsView: View {
                 let f = DateFormatter(); f.locale = Locale(identifier: "de_DE"); f.dateStyle = .medium; f.timeStyle = .short
                 transferMessage = "\(s.settings) Einstellungen und \(s.secrets) Schlüssel übernommen"
                     + (s.device.isEmpty ? "" : " (von \(s.device)\(s.created.map { ", \(f.string(from: $0))" } ?? ""))") + "."
+                    + (s.alarmsOff == 0 ? "" : s.alarmsOff == 1 ? " Ein mitgebrachter Wecker ist auf dem Mac ausgeschaltet; einschalten kannst du ihn im Morning Briefing."
+                       : " \(s.alarmsOff) mitgebrachte Wecker sind auf dem Mac ausgeschaltet; einschalten kannst du sie im Morning Briefing.")
                 importDone = true
             } catch {
                 transferMessage = error.localizedDescription
@@ -478,6 +517,8 @@ struct SettingsView: View {
             // Wecker mit dem neuen Ton neu stellen
             #if os(iOS)
             if title.hasPrefix("1."), #available(iOS 26.0, *) { Task { await MorningAlarmScheduler.rescheduleAll() } }
+            #else
+            if title.hasPrefix("1.") { MacAlarms.shared.refreshNotices() }
             #endif
         }
     }
@@ -535,7 +576,6 @@ struct SettingsView: View {
     }
 }
 
-#if os(iOS)
 /// Was SafeWake zuletzt erkannt hat – Zeile für Zeile.
 private struct SafeWakeLogView: View {
     @State private var lines = SafeWakeLog.lines.reversed() as [String]
@@ -554,7 +594,6 @@ private struct SafeWakeLogView: View {
         }
     }
 }
-#endif
 
 /// Export: was mitkommt und mit welchem Passwort verschlüsselt wird.
 private struct ProfileExportSheet: View {
@@ -607,7 +646,12 @@ private struct ProfileExportSheet: View {
         let pw = password, opts = options
         Task {
             do {
-                let data = try await Task.detached { try ProfileTransfer.export(password: pw, options: opts) }.value
+                #if os(macOS)
+                let skip = PhoneAlarms.shared.waitingIDs
+                #else
+                let skip: Set<UUID> = []
+                #endif
+                let data = try await Task.detached { try ProfileTransfer.export(password: pw, options: opts, skipAlarms: skip) }.value
                 dismiss()
                 try? await Task.sleep(for: .milliseconds(400)) // Sheet erst schließen, dann Speichern-Dialog
                 onReady(ProfileFile(data: data))

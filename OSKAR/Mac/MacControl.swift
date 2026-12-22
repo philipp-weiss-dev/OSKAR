@@ -62,6 +62,8 @@ enum MacControl {
     /// Klick an globalen Bildschirmkoordinaten (Punkte, Ursprung oben links).
     static func click(screenPoint p: CGPoint, double: Bool = false, right: Bool = false) throws {
         try requireAX()
+        ControlPanel.shared.makeWay(for: p)
+        SwarmOverlay.shared.tap(at: p, count: double ? 2 : 1)
         let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
         let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = right ? .right : .left
@@ -75,8 +77,54 @@ enum MacControl {
         }
     }
 
+    /// Mit gedrückter Maustaste von `a` nach `b` ziehen und dort loslassen. Wird unterwegs abgebrochen, geht es zurück an den
+    /// Anfang – die Maustaste bleibt nie gedrückt, und nichts landet an einer zufälligen Stelle.
+    static func drag(from a: CGPoint, to b: CGPoint) async throws {
+        try requireAX()
+        try await SwarmOverlay.shared.reach(a)
+        try Task.checkCancellation()
+        ControlPanel.shared.makeWay(for: a)
+        func post(_ type: CGEventType, _ p: CGPoint) {
+            let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)
+            if type != .mouseMoved { e?.setIntegerValueField(.mouseEventClickState, value: 1) }
+            e?.postFromOSKAR()
+        }
+        post(.mouseMoved, a)
+        post(.leftMouseDown, a)
+        SwarmOverlay.shared.carry(at: a)
+        defer { SwarmOverlay.shared.release() }
+        do {
+            // Kurz halten: Viele Apps beginnen das Ziehen erst dann
+            try await Task.sleep(for: .milliseconds(140))
+            let steps = min(max(Int(hypot(b.x - a.x, b.y - a.y) / 14), 14), 45)
+            for i in 1...steps {
+                let u = Double(i) / Double(steps), e = u * u * (3 - 2 * u)
+                let p = CGPoint(x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e)
+                post(.leftMouseDragged, p)
+                SwarmOverlay.shared.carry(at: p)
+                try await Task.sleep(for: .milliseconds(12))
+            }
+            // Ziel muss den Besuch bemerken (Ordner hebt sich hervor), bevor losgelassen wird
+            ControlPanel.shared.makeWay(for: b)
+            post(.leftMouseDragged, CGPoint(x: b.x + 1, y: b.y))
+            try await Task.sleep(for: .milliseconds(120))
+            post(.leftMouseDragged, b)
+            try await Task.sleep(for: .milliseconds(120))
+            post(.leftMouseUp, b)
+        } catch {
+            try? key("escape")
+            post(.leftMouseDragged, a)
+            post(.leftMouseUp, a)
+            throw error
+        }
+    }
+
     static func scroll(dy: Int) throws {
         try requireAX()
+        if let p = CGEvent(source: nil)?.location {
+            ControlPanel.shared.makeWay(for: p)
+            SwarmOverlay.shared.scroll(at: p, lines: dy)
+        }
         CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(-dy), wheel2: 0, wheel3: 0)?
             .postFromOSKAR()
     }
@@ -99,6 +147,9 @@ enum MacControl {
     /// sonst Zeichen, wenn mehrere in einem Tastendruck-Ereignis ankommen – aus „admin“ wurde so „min“.
     static func typeSlowly(_ text: String) async throws {
         try requireAX()
+        if SwarmOverlay.enabled, let line = MacUI.typingLine() {
+            SwarmOverlay.shared.typing(at: line.start, room: line.room, characters: text.count, seconds: Double(text.count) * 0.014)
+        }
         for ch in text {
             let utf16 = Array(String(ch).utf16)
             for down in [true, false] {
@@ -128,6 +179,7 @@ enum MacControl {
             }
         }
         guard let code else { throw err("Unbekannte Taste in „\(combo)“.") }
+        SwarmOverlay.shared.pulse()
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags

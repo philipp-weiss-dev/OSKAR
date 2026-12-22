@@ -130,7 +130,7 @@ struct PersonaEditView: View {
     var body: some View {
         Form {
             Section {
-                SwarmView()
+                IsolatedSwarmView()
                     .frame(height: 170)
                     .frame(maxWidth: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))

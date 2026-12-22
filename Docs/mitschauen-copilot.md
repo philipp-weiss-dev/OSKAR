@@ -189,7 +189,7 @@ Der wichtigste Teil für „fühlt sich menschlich an“:
 
 - Bilder gehen **nur an Schlüsselmomenten** raus, nie als Video. Kein Speichern über die Sitzung hinaus
   (Ausnahme: Rückblick-Puffer, s. u., lokal und nur während der Sitzung).
-- **Gesichter verpixeln** vor dem Hochladen (Vision findet sie ohnehin) – wichtig, wenn Kinder im Bild sind.
+- **Gesichter verpixeln** vor dem Hochladen: standardmäßig aus, Schalter unter Einstellungen → Privatsphäre (z. B. wenn Kinder im Bild sind).
 - Sichtbarer Hinweis (Schwarm + Menüleisten-Symbol), automatischer Stopp, wenn 5 Minuten niemand im Bild ist.
 - **Kostenschätzung** in der Oberfläche: ein Bild ≈ 1–1,5 k Eingabe-Token. Eine Stunde Backen mit ~60 Prüfungen
   über Haiku kostet wenige Cent; Hausaufgaben mit Opus-Nachprüfung etwas mehr. Optionales Tagesbudget, danach nur

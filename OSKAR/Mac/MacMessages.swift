@@ -37,13 +37,63 @@ enum MacMessages {
         switch await resolve(input) {
         case .success(let n): return .success((n, false))
         case .failure(let p):
-            let imsg = (input["app"]?.string ?? "").lowercased().contains("imessage")
-            guard !imsg, !p.message.hasPrefix("Mehrere"), !p.message.contains("vertauscht") else { return .failure(p) }
+            guard !Safety.isIMessage(input["app"]?.string), !p.message.hasPrefix("Mehrere"), !p.message.contains("vertauscht") else { return .failure(p) }
             switch await openChat(input["to"]?.string ?? "") {
-            case .success(let title): return .success((title, true))
+            case .success(let title):
+                // Kopfzeile kann beim Öffnen noch nachladen – der gezeigte Name muss der sein, der vor dem Senden geprüft wird
+                guard let wa = whatsAppApp() else { return .success((title, true)) }
+                return .success((await settledTitle(pid: wa.processIdentifier) ?? title, true))
             case .failure: return .failure(Problem(message: "Weder ein Kontakt mit Nummer noch ein WhatsApp-Chat oder eine Gruppe heißt „\(input["to"]?.string ?? "")“ – nichts gesendet."))
             }
         }
+    }
+
+    /// „In den gerade offenen Chat“ (current_chat vom Modell): den Namen aus WhatsApp ablesen statt dem Modell zu glauben.
+    /// Nennt es einen anderen Empfänger oder ist der Chat nicht erkennbar, wird gar nicht erst gefragt.
+    static func openChatTarget(_ input: JSON) async -> Result<(name: String, chat: Bool), Problem> {
+        guard AXIsProcessTrusted() else { return .failure(Problem(message: "OSKAR braucht die Bedienungshilfen-Erlaubnis, um Nachrichten abzuschicken.")) }
+        guard let wa = whatsAppApp() else { return .failure(Problem(message: "WhatsApp läuft nicht – nichts gesendet.")) }
+        var title = await settledTitle(pid: wa.processIdentifier)
+        if title == nil, await bringToFront(wa) { title = await settledTitle(pid: wa.processIdentifier) }
+        guard let title else {
+            return .failure(Problem(message: "Es ist nicht zu erkennen, welcher WhatsApp-Chat offen ist – nichts gesendet. Frag den Nutzer, an wen die Nachricht gehen soll."))
+        }
+        let to = (input["to"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard to.isEmpty || chatMatches(title: title, name: to) else {
+            return .failure(Problem(message: "Offen ist der WhatsApp-Chat „\(title)“, nicht „\(to)“ – nichts gesendet. Rufe send_message mit to=\(to) ohne current_chat auf, dann wird der richtige Chat gesucht."))
+        }
+        return .success((title, true))
+    }
+
+    /// Passt der genannte Empfänger zum Chat-Namen? Ganze Wörter, in eine Richtung vollständig („Anna“ ↔ „Anna Müller“).
+    static func chatMatches(title: String, name: String) -> Bool {
+        func words(_ s: String) -> Set<String> {
+            Set(s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        }
+        let t = words(title), n = words(name)
+        guard !t.isEmpty, !n.isEmpty else { return sameChat(title, name) }
+        return n.isSubset(of: t) || t.isSubset(of: n)
+    }
+
+    /// Genau derselbe Chat-Name (nur unsichtbare Richtungszeichen und Leerraum am Rand zählen nicht).
+    static func sameChat(_ a: String?, _ b: String) -> Bool {
+        func bare(_ s: String) -> String {
+            String(String.UnicodeScalarView(s.unicodeScalars.filter { $0.value != 0x200E && $0.value != 0x200F })).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let a, !bare(a).isEmpty else { return false }
+        return bare(a) == bare(b)
+    }
+
+    /// Chat-Name, sobald er zweimal hintereinander gleich gelesen wird (nach dem Öffnen lädt die Kopfzeile kurz nach).
+    private static func settledTitle(pid: pid_t) async -> String? {
+        var last = chatTitle(pid: pid)
+        for _ in 0..<5 {
+            try? await Task.sleep(for: .milliseconds(200))
+            let now = chatTitle(pid: pid)
+            if now != nil, now == last { return now }
+            last = now
+        }
+        return last
     }
 
     // MARK: - Reaktionen
@@ -94,7 +144,7 @@ enum MacMessages {
             guard let item else { try? MacControl.key("escape"); continue }
             sawItem = true
             try? await Task.sleep(for: .milliseconds(250))
-            AXUIElementPerformAction(item, kAXPressAction as CFString)
+            press(item)
             for _ in 0..<8 where tray.isEmpty { try? await Task.sleep(for: .milliseconds(250)); tray = trayButtons() }
         }
         #if DEBUG
@@ -133,14 +183,14 @@ enum MacMessages {
             return .text("Auf „\(label.prefix(80))“ war schon mit \(emoji) reagiert – nichts geändert (nochmal tippen würde die Reaktion entfernen).")
         }
         if let button = tray.first(where: { emojiLabel($0) == wanted }) {
-            AXUIElementPerformAction(button, kAXPressAction as CFString)
+            press(button)
         } else {
             // Anderes Emoji: „+“ öffnet die volle Auswahl mit Suche
             guard let plus = first(in: app, where: { ((attr($0, "AXIdentifier") as String?) ?? "") == "ReactionsTray_PlusSign" }) else {
                 try? MacControl.key("escape")
                 return .error("\(emoji) ist nicht in der Reaktionsleiste und „Weitere“ fehlt – nicht reagiert.")
             }
-            AXUIElementPerformAction(plus, kAXPressAction as CFString)
+            press(plus)
             try? await Task.sleep(for: .milliseconds(900))
             // In der vollen Auswahl direkt nach der Taste mit dem Emoji suchen
             var pick = first(in: app) { e in role(e) == "AXButton" && emojiLabel(e) == wanted }
@@ -160,7 +210,7 @@ enum MacMessages {
                 try? MacControl.key("escape")
                 return .error("\(emoji) ließ sich in der Emoji-Auswahl von WhatsApp nicht finden – nicht reagiert.")
             }
-            AXUIElementPerformAction(pick, kAXPressAction as CFString)
+            press(pick)
         }
         // Prüfen: Beschriftung der Nachricht nennt jetzt die Reaktion
         try? await Task.sleep(for: .milliseconds(1000))
@@ -226,7 +276,7 @@ enum MacMessages {
         let to = (input["to"]?.string ?? "").trimmingCharacters(in: .whitespaces)
         let text = input["text"]?.string ?? ""
         guard !to.isEmpty else { return .failure(Problem(message: "Empfänger fehlt (to).")) }
-        let imsg = (input["app"]?.string ?? "").lowercased().contains("imessage")
+        let imsg = Safety.isIMessage(input["app"]?.string)
         let people: [Person]
         do { people = try await contacts(matching: to) } catch { return .failure(Problem(message: error.localizedDescription)) }
         let usable = people.filter { imsg ? (!$0.phones.isEmpty || !$0.emails.isEmpty) : !$0.phones.isEmpty }
@@ -251,14 +301,12 @@ enum MacMessages {
         let out = await perform(input)
         if !out.isError, input["send"]?.bool != false {
             sent.append((key(input), Date()))
-            let app = (input["app"]?.string ?? "").lowercased().contains("imessage") ? "iMessage" : "WhatsApp"
-            lastRecipient = (input["to"]?.string ?? "", app, Date())
+            lastRecipient = (input["to"]?.string ?? "", Safety.messageChannel(input), Date())
         }
         return out
     }
 
     private static func perform(_ input: JSON) async -> ToolOutput {
-        let app = (input["app"]?.string ?? "whatsapp").lowercased()
         let to = (input["to"]?.string ?? "").trimmingCharacters(in: .whitespaces)
         let text = (input["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let send = input["send"]?.bool ?? true
@@ -266,7 +314,7 @@ enum MacMessages {
         guard !text.isEmpty else { return .error("Kein Nachrichtentext (text).") }
         guard !to.isEmpty || currentChat else { return .error("Empfänger fehlt (to).") }
         guard AXIsProcessTrusted() else { return .error("OSKAR braucht die Bedienungshilfen-Erlaubnis, um Nachrichten abzuschicken.") }
-        if app.contains("imessage") || app.contains("nachricht") || app.contains("messages") || app == "sms" {
+        if Safety.isIMessage(input["app"]?.string) {
             return await iMessage(to: to, text: text, send: send)
         }
         return await whatsApp(to: to, text: text, send: send, currentChat: currentChat)
@@ -275,7 +323,6 @@ enum MacMessages {
     // MARK: - WhatsApp
 
     private static func whatsApp(to: String, text: String, send: Bool, currentChat: Bool) async -> ToolOutput {
-        var shownName = to
         if !currentChat {
             let people: [Person]
             do { people = try await contacts(matching: to) } catch { return .error(error.localizedDescription) }
@@ -290,11 +337,16 @@ enum MacMessages {
             if let p = withPhone.first { return await whatsAppURL(person: p, text: text, send: send) }
             return .error("Für „\(to)“ gibt es keine Telefonnummer in den Kontakten. Öffne den Chat in WhatsApp selbst (cmd+f, Name tippen, Treffer anklicken, prüfen dass oben „\(to)“ steht) und rufe dann send_message mit current_chat=true und demselben to/text auf – nicht selbst tippen.")
         }
-        // Gerade offener Chat: erst prüfen, dass es der richtige ist
+        // Gerade offener Chat: `to` ist der Name aus der Vorschau. Er muss genau so in der Kopfzeile stehen – der Nutzer
+        // kann inzwischen den Chat gewechselt haben. Ein Treffer irgendwo im Fenster (Chatliste links) zählt nicht.
         guard let wa = whatsAppApp() else { return .error("WhatsApp läuft nicht.") }
         guard await bringToFront(wa) else { return .error("WhatsApp ließ sich nicht nach vorne holen – nichts eingefügt.") }
-        if !to.isEmpty, chatTitle(pid: wa.processIdentifier).map({ plain($0).contains(plain(to)) || plain(to).contains(plain($0)) }) != true,
-           !windowShows(name: to, pid: wa.processIdentifier) {
+        var matches = sameChat(chatTitle(pid: wa.processIdentifier), to)
+        for _ in 0..<5 where !matches {
+            try? await Task.sleep(for: .milliseconds(200))
+            matches = sameChat(chatTitle(pid: wa.processIdentifier), to)
+        }
+        guard matches else {
             return .error("Der offene WhatsApp-Chat ist nicht als „\(to)“ zu erkennen – nichts eingefügt. Öffne zuerst den richtigen Chat.")
         }
         guard let field = composer(pid: wa.processIdentifier) else {
@@ -302,13 +354,15 @@ enum MacMessages {
         }
         AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         try? await Task.sleep(for: .milliseconds(150))
+        guard sameChat(chatTitle(pid: wa.processIdentifier), to), ConfirmGate.isFront(wa) else {
+            return .error("Der WhatsApp-Chat „\(to)“ ist nicht mehr vorne – nichts eingefügt, nichts gesendet.")
+        }
         await paste(text)
         try? await Task.sleep(for: .milliseconds(400))
         guard contains(composer(pid: wa.processIdentifier), text) else {
             return .error("Text ließ sich nicht ins Eingabefeld legen – nichts gesendet.")
         }
-        shownName = to.isEmpty ? "den offenen Chat" : to
-        return send ? await pressSend(pid: wa.processIdentifier, text: text, who: shownName) : .text("Steht im Eingabefeld des Chats mit \(shownName), nicht gesendet: „\(text)“")
+        return send ? await pressSend(pid: wa.processIdentifier, text: text, who: to, chat: to) : .text("Steht im Eingabefeld des Chats mit \(to), nicht gesendet: „\(text)“")
     }
 
     private static func whatsAppURL(person: Person, text: String, send: Bool) async -> ToolOutput {
@@ -333,9 +387,14 @@ enum MacMessages {
     }
 
     /// Return drücken und prüfen, dass der Text das Eingabefeld verlassen hat.
-    private static func pressSend(pid: pid_t, text: String, who: String) async -> ToolOutput {
+    /// `chat`: Name, der dabei in der Kopfzeile stehen muss (nil = Chat kam über die Nummer).
+    private static func pressSend(pid: pid_t, text: String, who: String, chat: String? = nil) async -> ToolOutput {
         guard let app = NSRunningApplication(processIdentifier: pid), await bringToFront(app) else {
             return .error("WhatsApp kam nicht nach vorne – Text steht im Feld, aber nicht gesendet.")
+        }
+        // Entwürfe gehören zum Chat: Steht der Text nicht (mehr) im Feld, ist ein anderer Chat offen
+        guard contains(composer(pid: pid), text), chat.map({ sameChat(chatTitle(pid: pid), $0) }) ?? true else {
+            return .error("In WhatsApp ist inzwischen ein anderer Chat offen – die Nachricht an \(who) wurde nicht gesendet.")
         }
         try? MacControl.key("return")
         for _ in 0..<12 {
@@ -476,7 +535,7 @@ enum MacMessages {
         for _ in 0..<3 where !typed {
             if let field = searchField() {
                 AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if AXUIElementPerformAction(field, kAXPressAction as CFString) != .success { click(field) }
+                if press(field) != .success { click(field) }
             } else {
                 try? MacControl.key("cmd+f")
             }
@@ -503,13 +562,13 @@ enum MacMessages {
                 // Name des Treffers (vor „ | “), z. B. „Meine Notizen (Du)“
                 let entryName = plain(([kAXTitleAttribute, kAXDescriptionAttribute].compactMap { (k: String) -> String? in attr(hit, k) }.first { !$0.isEmpty } ?? "")
                     .components(separatedBy: " | ").first ?? "")
-                if AXUIElementPerformAction(hit, kAXPressAction as CFString) != .success { click(hit) }
+                if press(hit) != .success { click(hit) }
                 for _ in 0..<10 {
                     try? await Task.sleep(for: .milliseconds(250))
                     if let title = chatTitle(pid: pid), title != before || plain(title).contains(want) || (!entryName.isEmpty && plain(title) == entryName) {
                         // Suche leeren über die Schließen-Taste (kein Escape – das würde in WhatsApp den Chat schließen)
                         if let win = window(pid), let close = first(in: win, where: { ((attr($0, "AXIdentifier") as String?) ?? "").contains("SearchBar_DeleteButton") }) {
-                            AXUIElementPerformAction(close, kAXPressAction as CFString)
+                            press(close)
                         }
                         return .success(title)
                     }
@@ -523,7 +582,7 @@ enum MacMessages {
         #endif
         // Suche leeren über die Schließen-Taste (Escape würde einen offenen Chat schließen)
         if let win = window(pid), let close = first(in: win, where: { ((attr($0, "AXIdentifier") as String?) ?? "").contains("SearchBar_DeleteButton") }) {
-            AXUIElementPerformAction(close, kAXPressAction as CFString)
+            press(close)
         }
         return .failure(Problem(message: "In WhatsApp keinen Chat „\(name)“ gefunden."))
     }
@@ -619,10 +678,25 @@ enum MacMessages {
         return attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute)
     }
 
-    private static func click(_ e: AXUIElement) {
-        guard let p = position(e), let v: AXValue = attr(e, kAXSizeAttribute) else { return }
+    /// Drücken über die Bedienungshilfen, vom Schwarm sichtbar gemacht.
+    @discardableResult
+    private static func press(_ e: AXUIElement) -> AXError {
+        // Ort vorher lesen – danach ist das Element oft schon weg
+        let spot = clickPoint(e)
+        let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+        if r == .success, let spot { SwarmOverlay.shared.tap(at: spot) }
+        return r
+    }
+
+    private static func clickPoint(_ e: AXUIElement) -> CGPoint? {
+        guard let p = position(e), let v: AXValue = attr(e, kAXSizeAttribute) else { return nil }
         var size = CGSize.zero; AXValueGetValue(v, .cgSize, &size)
-        let pt = CGPoint(x: p.x + min(size.width / 2, 60), y: p.y + size.height / 2)
+        return size.width > 0 && size.height > 0 ? CGPoint(x: p.x + min(size.width / 2, 60), y: p.y + size.height / 2) : nil
+    }
+
+    private static func click(_ e: AXUIElement) {
+        guard let pt = clickPoint(e) else { return }
+        SwarmOverlay.shared.tap(at: pt)
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?.postFromOSKAR()
         }
@@ -649,7 +723,7 @@ enum MacMessages {
             if t.contains("Reagieren") { item = e }
         }
         if let item {
-            out.append("Reagieren → \(AXUIElementPerformAction(item, kAXPressAction as CFString).rawValue)")
+            out.append("Reagieren → \(press(item).rawValue)")
             try? await Task.sleep(for: .milliseconds(1500))
         }
         for w in (attr(app, kAXWindowsAttribute) as [AXUIElement]?) ?? [] {
@@ -702,21 +776,6 @@ enum MacMessages {
         return out
     }
     #endif
-
-    /// Steht der Name sichtbar im Fenster (Chat-Kopf)?
-    private static func windowShows(name: String, pid: pid_t) -> Bool {
-        let app = AXUIElementCreateApplication(pid)
-        guard let win: AXUIElement = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) else { return false }
-        let n = name.lowercased()
-        var hit = false
-        collect(win, depth: 0) { e in
-            guard !hit, ["AXStaticText", "AXHeading", "AXButton"].contains(role(e)) else { return }
-            for key in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-                if let s: String = attr(e, key), s.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix(n) { hit = true }
-            }
-        }
-        return hit
-    }
 
     private static func collect(_ e: AXUIElement, depth: Int, _ visit: (AXUIElement) -> Void) {
         guard depth < 30 else { return }

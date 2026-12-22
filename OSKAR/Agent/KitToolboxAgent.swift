@@ -19,6 +19,19 @@ final class KitToolboxAgent {
 
     func reset() { history.removeAll() }
 
+    #if os(macOS)
+    /// Auf dem Bildschirm Gezeigtes aus früheren Runden entfernen.
+    func forgetPointed() { PointText.strip(&history) }
+    #endif
+
+    /// Kontext von einem anderen Gerät als abgeschlossene Runde (Daten, keine Anfrage).
+    func adopt(context: String) {
+        compactHistory()
+        lastActivity = Date()   // sonst verwirft `compactHistory` ihn gleich wieder
+        history.append(["role": "user", "content": .string(context)])
+        history.append(["role": "assistant", "content": "Verstanden."])
+    }
+
     /// Kleine Modelle verlieren sich in langen Verläufen und greifen alte Aufgaben wieder auf (z. B. eine Notizsuche
     /// von vorhin, obwohl jetzt nach einem Ordner gefragt ist). Darum: nach 20 Minuten Pause neu anfangen, von früheren
     /// Runden nur Frage und Antwort behalten (ohne Werkzeugaufrufe und -ergebnisse) und höchstens die letzten 4 Runden.
@@ -30,7 +43,7 @@ final class KitToolboxAgent {
             if role == "tool" { continue }
             if role == "assistant", let calls = m["tool_calls"]?.array, !calls.isEmpty { continue }
             guard let text = m["content"]?.string, !text.isEmpty, text != OskarAgent.wrapUpNote else { continue }
-            kept.append(["role": .string(role ?? "user"), "content": .string(String(text.prefix(1200)))])
+            kept.append(["role": .string(role ?? "user"), "content": .string(text.hasPrefix(HandoffState.contextMark) ? text : String(text.prefix(1200)))])
         }
         kept = Array(kept.suffix(8))
         while kept.first?["role"]?.string == "assistant" { kept.removeFirst() }
@@ -110,15 +123,19 @@ final class KitToolboxAgent {
                     history.append(["role": "user", "content": .string(OskarAgent.planGoNote)])
                     continue
                 }
-                for call in calls {
-                    let name = call["function"]?["name"]?.string ?? ""
+                let parsed = calls.map { call -> (name: String, input: JSON) in
                     let argText = call["function"]?["arguments"]?.string ?? "{}"
-                    let args = (try? JSON.parse(Data(argText.utf8))) ?? [:]
-                    onStatus?(ToolBox.statusText(for: name))
-                    let out = await ToolBox.run(name, input: args)
+                    return (call["function"]?["name"]?.string ?? "", (try? JSON.parse(Data(argText.utf8))) ?? [:])
+                }
+                let outputs = await ToolBox.runRound(parsed, images: false, onStatus: onStatus)
+                for (call, out) in zip(calls, outputs) {
                     let text = out.content.string ?? out.content.prettyString
                     history.append(["role": "tool", "tool_call_id": call["id"] ?? "",
                                     "content": .string(out.isError ? "Fehler: \(text)" : text)])
+                }
+                if let done = ToolBox.simpleSuccess(parsed, outputs) {
+                    history.append(["role": "assistant", "content": .string(done)])
+                    return done
                 }
             }
             return "Ich bin noch nicht ganz fertig geworden. Sag „mach weiter“, dann setze ich genau dort fort."

@@ -5,6 +5,8 @@ import SwiftUI
 struct PersonalityView: View {
     @State private var p: Personality
     @FocusState private var noteFocused: Bool
+    @State private var saveTask: Task<Void, Never>?
+    @State private var lastPulse = Date.distantPast
     private let name: String
     private let onSave: (Personality) -> Void
     private let glow: Color
@@ -50,12 +52,21 @@ struct PersonalityView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Color.black, for: .navigationBar)
         #endif
-        .onChange(of: p) { _, new in
-            onSave(new)
-            SwarmSignal.shared.feel(new.mood, hold: 5)
-            SwarmSignal.shared.pulse(0.35)
+        .onChange(of: p) { old, new in
+            // Erst speichern, wenn der Regler kurz ruht – nicht bei jedem Millimeter (Speichern baut die Persona-Liste neu)
+            saveTask?.cancel()
+            saveTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                onSave(new)
+            }
+            if old.mood != new.mood { SwarmSignal.shared.feel(new.mood, hold: 5) }
+            if Date().timeIntervalSince(lastPulse) > 0.25 { lastPulse = Date(); SwarmSignal.shared.pulse(0.35) }
         }
         .onAppear { SwarmSignal.shared.feel(p.mood, hold: 5) }
+        .onDisappear {
+            if saveTask != nil { saveTask?.cancel(); onSave(p) }
+        }
     }
 
     private func binding(_ t: Personality.Trait) -> Binding<Double> {
@@ -66,7 +77,7 @@ struct PersonalityView: View {
 
     private var stage: some View {
         VStack(spacing: 14) {
-            SwarmView()
+            IsolatedSwarmView(preview: true)
                 .frame(height: 210)
                 .frame(maxWidth: .infinity)
                 .allowsHitTesting(false)

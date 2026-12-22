@@ -18,9 +18,12 @@ struct ChatLine: Identifiable, Equatable {
     var step: ToolStep?
     /// Mitgeschickte Fotos (z. B. Unbekannte am Mac, während man weg war).
     var photos: [URL] = []
+    /// Bleibt auf diesem Gerät: lokal ermittelt (Rewind, letzte Fenster, Mails, Besuche). Geht weder auf ein anderes Gerät
+    /// (`Handoff.visible`) noch in den Verlauf eines Modells.
+    var localOnly = false
 
-    init(role: Role, text: String, id: UUID = UUID(), step: ToolStep? = nil, photos: [URL] = []) {
-        self.id = id; self.role = role; self.text = text; self.step = step; self.photos = photos
+    init(role: Role, text: String, id: UUID = UUID(), step: ToolStep? = nil, photos: [URL] = [], localOnly: Bool = false) {
+        self.id = id; self.role = role; self.text = text; self.step = step; self.photos = photos; self.localOnly = localOnly
     }
 }
 
@@ -115,6 +118,10 @@ final class AppModel {
                     ok ? .text(result) : .error(result)
                 } }
             }
+            #if os(macOS)
+            // Ohne Musik – oder wenn ein Klingeln das Briefing unterbrochen hat und der Song erst noch kommt
+            if result.isEmpty { return }
+            #endif
             self.lines.append(.init(role: .system, text: "\(result) – \(b.song_reason)"))
         }
         NotificationCenter.default.addObserver(forName: .startSafeWake, object: nil, queue: .main) { [weak self] _ in
@@ -395,36 +402,57 @@ final class AppModel {
         #endif
         if SafeWakeTrigger.consumePending() { runSafeWake() }
         startSituationWatch()
+        // Ein Wesen, mehrere Geräte (tut nichts, solange es nicht eingeschaltet ist)
+        Handoff.shared.start(self)
+        // Nachtschicht: macht Platz, solange hier gesprochen, zugehört oder gedacht wird
+        NightShift.shared.isForegroundBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isBusy || self.isListening || self.voiceMode || self.haruActive || self.simulation != nil || SpeechOutput.shared.isSpeaking
+        }
+        NightShift.shared.start()
         #if os(macOS)
         MusicDucker.shared.recover()
+        MacAlarms.shared.start(
+            isListening: { [weak self] in self?.isListening == true || self?.haruActive == true },
+            report: { [weak self] text in self?.announce(text, .report, speak: false) },
+            startBriefing: { [weak self] in self?.briefAfterAlarm() })
+        PhoneAlarms.shared.report = { [weak self] text in self?.announce(text, .report, speak: false) }
         RewindRecorder.shared.start()
         AudioRewind.shared.start()
+        ThreadResume.shared.start()
+        PointContext.shared.start()
+        ControlPanel.shared.start(self)
         #endif
     }
 
     /// Situations-Erinnerungen: beim Eintreten in den Chat schreiben und – wenn OSKAR gerade frei ist – sagen.
     private func startSituationWatch() {
+        // Stille Gesellschaft: kurzer Schlusssatz nach Ablauf der Zeit
+        QuietCompany.shared.onEnd = { [weak self] text in self?.announce(text, .casual) }
         let watch = SituationWatch.shared
         watch.onFire = { [weak self] r in
             guard let self else { return }
-            self.lines.append(.init(role: .oskar, text: "Erinnerung: \(r.text)"))
             SwarmSignal.shared.feel(.neugierig, hold: 4)
-            guard !self.isBusy, !self.isListening, !self.haruActive, !SpeechOutput.shared.isSpeaking else { return }
-            Task { await SpeechOutput.shared.speak("Kleine Erinnerung: \(r.text)") }
+            self.announce("Erinnerung: \(r.text)", .due, spoken: "Kleine Erinnerung: \(r.text)")
         }
         watch.start()
         #if os(macOS)
         let presence = PresenceWatch.shared
-        presence.onTrustedReturn = { SituationWatch.shared.markReturned() }
+        presence.onTrustedReturn = {
+            SituationWatch.shared.markReturned()
+            Handoff.shared.cameBack()
+        }
         presence.onWelcomePhotos = { [weak self] text, speak, photos in
             guard let self else { return }
-            self.lines.append(.init(role: .oskar, text: text, photos: photos))
             SwarmSignal.shared.feel(.zuneigung, hold: 4)
-            guard speak, !self.isBusy, !self.isListening, !self.haruActive, !SpeechOutput.shared.isSpeaking else { return }
-            Task { await SpeechOutput.shared.speak(text) }
+            // In stiller Gesellschaft nur hörbar, wenn Unbekannte am Mac waren – die bloße Begrüßung steht dann nur im Chat
+            self.announce(text, photos.isEmpty ? .casual : .critical, photos: photos, speak: speak, localOnly: true)
+            self.deliverNightReport()
         }
         // Abwesenheit steht fest → freihändiges Zuhören beenden (sonst redet jemand anderes einfach weiter)
         presence.onAway = { [weak self] in
+            // Zuerst: Stand des Gesprächs festhalten, bevor es hier endet (eigene Einstellung, sonst nichts)
+            Handoff.shared.leftByPresence()
             guard let self, self.voiceMode else { return }
             SpotifyService.log("Anwesenheit: weg – Gesprächsmodus beendet")
             self.stopConversation()
@@ -769,6 +797,96 @@ final class AppModel {
         #endif
     }
 
+    // MARK: Ungefragtes
+
+    /// Etwas, das OSKAR von sich aus sagen will.
+    private struct Remark { let text: String; let importance: QuietCompany.Importance; let until: Date }
+    @ObservationIgnored private var remarks: [Remark] = []
+    @ObservationIgnored private var remarkTask: Task<Void, Never>?
+    /// Spricht OSKAR gerade von sich aus? Gilt schon, während die Stimme noch gerechnet wird – `isSpeaking` erst ab dem ersten Ton.
+    @ObservationIgnored private var remarking = false
+    @ObservationIgnored private var nightReportTask: Task<Void, Never>?
+
+    /// Der eine Weg für alles Ungefragte (Willkommen, Faden, Nachtbericht, Situations-Erinnerung, Ende der Gesellschaft):
+    /// steht sofort im Chat und wird nacheinander gesprochen, sobald eine Lücke ist – findet sich keine, bleibt es beim Chat.
+    func announce(_ text: String, _ importance: QuietCompany.Importance, spoken: String? = nil, photos: [URL] = [], speak: Bool = true, localOnly: Bool = false) {
+        lines.append(.init(role: .oskar, text: text, photos: photos, localOnly: localOnly))
+        guard speak, QuietCompany.shared.allows(importance) else { return }
+        remarks.append(Remark(text: spoken ?? text, importance: importance, until: Date().addingTimeInterval(importance >= .due ? 60 : 20)))
+        guard remarkTask == nil else { return }
+        remarkTask = Task { @MainActor [weak self] in await self?.speakRemarks() }
+    }
+
+    private func speakRemarks() async {
+        while !remarks.isEmpty {
+            remarks.removeAll { $0.until < Date() }
+            if isFree, let i = remarks.firstIndex(where: { mayRemark($0.importance) }) {
+                let next = remarks.remove(at: i)
+                remarking = true
+                await SpeechOutput.shared.speak(next.text)
+                remarking = false
+            } else {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        remarkTask = nil
+    }
+
+    /// Kurzer Gruß beim Herüberkommen von einem anderen Gerät: eine Reaktion auf den Nutzer, aber auch er wartet, bis Ruhe ist.
+    func greetArrival(_ text: String) async {
+        for _ in 0..<40 where !isFree { try? await Task.sleep(for: .milliseconds(250)) }
+        guard isFree else { return }
+        remarking = true
+        await SpeechOutput.shared.speak(text)
+        remarking = false
+    }
+
+    /// Redet, hört und denkt gerade niemand?
+    private var isFree: Bool { !isListening && isQuiet }
+
+    /// Wie `isFree`, aber Mithören zählt nicht (im Gesprächsmodus hört er während der eigenen Antwort mit).
+    private var isQuiet: Bool {
+        !isBusy && !remarking && !haruActive && simulation == nil && !Self.cameraOpen
+            && !SpeechOutput.shared.isSpeaking && !SpeechOutput.shared.isActive && !alarmRinging
+    }
+
+    /// Klingelt gerade ein Wecker? Dann nichts Ungefragtes dazwischenreden (auf iPhone und iPad klingelt das System).
+    private var alarmRinging: Bool {
+        #if os(macOS)
+        return MacAlarms.shared.isRinging
+        #else
+        return false
+        #endif
+    }
+
+    /// Passt Ungefragtes jetzt – und hört es der Richtige?
+    private func mayRemark(_ importance: QuietCompany.Importance) -> Bool {
+        guard QuietCompany.shared.allows(importance) else { return false }
+        #if os(macOS)
+        if PresenceWatch.shared.blocksHandsFree { return false }
+        if importance < .due, Prefs.presenceOn, PresenceWatch.shared.state != .present { return false }
+        #endif
+        // Ist OSKAR gerade auf dem anderen Gerät, plaudert er hier nicht weiter
+        return importance >= .due || !Handoff.shared.isAway
+    }
+
+    /// Nachtbericht beim ersten Kontakt am Morgen (App geöffnet, zurück am Mac). Er wird erst abgeholt, wenn wirklich
+    /// Ruhe ist – vorher ist womöglich noch das Willkommen dran; sonst bleibt er bis zum nächsten Kontakt liegen.
+    private func deliverNightReport() {
+        nightReportTask?.cancel()
+        nightReportTask = Task { @MainActor [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                guard self.isFree, !self.voiceMode, self.remarks.isEmpty, self.mayRemark(.report) else { continue }
+                guard let report = NightShift.shared.consumeMorningReport() else { return }
+                NightShift.shared.noteUserActivity()
+                self.announce(report, .report)
+                return
+            }
+        }
+    }
+
     // MARK: Arbeitsschritte
 
     #if os(macOS)
@@ -886,6 +1004,7 @@ final class AppModel {
                     "briefing_on": "Briefing an.", "briefing_off": "Briefing aus.", "stop_followups": "Nachwecker gestoppt."][action] ?? "Erledigt."
         case "remember_fact": return "Gemerkt."
         case "rewind": return "Hier ist es."
+        case "replace_pointed_text": return action == "undo" ? "Zurückgeholt." : "Ersetzt."
         case "send_message": return "Gesendet."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
         case "forget_fact": return "Vergessen."
@@ -918,9 +1037,26 @@ final class AppModel {
         return text
     }
 
+    /// Vorbereitete Bestätigungen der laufenden gesprochenen Anfrage (Wortlaut steht fest, der Ton wird schon berechnet).
+    private var readyReply: (done: String, opened: String)?
+    /// Hat die Anfrage am Mac bisher nur Apps geöffnet?
+    private var onlyOpened = true
+
+    /// Beim ersten Handgriff am Mac die einfache Erfolgsmeldung vorladen – meistens passt sie.
+    private func preloadReply(_ tool: String, _ input: JSON) {
+        guard ToolBox.quickReply != nil, OskarAgent.actingTools.contains(tool) else { return }
+        let reading = ToolBox.readsWindow(tool, input) || input["action"]?.string == "list"
+        guard !reading else { return }
+        let opens = tool == "open_app" || (tool == "mac_apps" && input["action"]?.string == "open")
+        if !opens { onlyOpened = false }
+        if readyReply == nil { readyReply = (Self.varied("Erledigt."), Self.varied("Geöffnet.")) }
+        if let r = readyReply { SpeechOutput.shared.preload(onlyOpened ? r.opened : r.done) }
+    }
+
     private func record(_ event: ToolBox.Event) {
         switch event {
         case .started(let id, let name, let input):
+            preloadReply(name, input)
             lines.append(.init(role: .tool, text: name, id: id, step: ToolStep(name: name, input: input)))
         case .finished(let id, let out):
             guard let i = lines.lastIndex(where: { $0.id == id }), var step = lines[i].step else { return }
@@ -928,7 +1064,7 @@ final class AppModel {
                 ?? (out.content.array ?? []).compactMap { $0["text"]?.string }.joined(separator: "\n")
             step.result = text.count > 2000 ? String(text.prefix(2000)) + " …" : text
             step.state = text.hasPrefix("Rückfrage nötig") ? .needsInfo
-                : !out.isError ? .done : text.hasPrefix("Abgebrochen: Der Nutzer") ? .denied : .failed
+                : !out.isError ? .done : text.hasPrefix("Abgebrochen: Der Nutzer") || text.hasPrefix("Nicht ausgeführt: Der Nutzer möchte") ? .denied : .failed
             step.duration = Date().timeIntervalSince(step.started)
             lines[i].step = step
         }
@@ -1012,6 +1148,7 @@ final class AppModel {
     private func startDemo(_ topic: String, speak: Bool) async -> String {
         let demo = Demonstrator.shared
         do { try demo.start(name: topic.isEmpty ? nil : topic) } catch { return await say(error.localizedDescription, speak) }
+        QuietCompany.shared.end()
         demo.onFinish = { [weak self] in Task { @MainActor in _ = await self?.finishDemo(speak: true) } }
         demo.onCancel = { [weak self] in Task { @MainActor in self?.cancelDemo() } }
         let reply = topic.isEmpty
@@ -1062,9 +1199,55 @@ final class AppModel {
 
     @discardableResult
     func send(_ text: String, speak: Bool = true) async -> String? {
+        NightShift.shared.noteUserActivity()
+        #if os(macOS)
+        // Solange ein Wecker klingelt, gilt „Stopp“ oder „noch 5 Minuten“ ihm – vor Musik, Gespräch und allem anderen
+        if let r = MacAlarms.shared.handle(text) {
+            Handoff.shared.userIsHere()
+            lines.append(.init(role: .user, text: text))
+            lines.append(.init(role: .oskar, text: r.reply))
+            // Gleich danach spricht das Briefing
+            if speak, !r.briefing { await SpeechOutput.shared.speak(r.reply) }
+            return r.reply
+        }
+        #endif
+        let reply = await sendTurn(text, speak: speak)
+        NightShift.shared.noteUserActivity()
+        // Erster Kontakt am Morgen: nach der Antwort kurz berichten, was nachts geschafft wurde
+        if reply != nil, !interrupting, !Task.isCancelled, isFree || (voiceTurn && isQuiet), mayRemark(.report),
+           let report = NightShift.shared.consumeMorningReport() {
+            lines.append(.init(role: .oskar, text: report))
+            if speak {
+                remarking = true
+                await SpeechOutput.shared.speak(report)
+                remarking = false
+                // Ins Wort gefallen wurde dem Bericht, nicht der Antwort – sonst stünde er im Verlauf des Modells als Antwort
+                if interrupting { interruptedAt = nil }
+            }
+        }
+        return reply
+    }
+
+    private func sendTurn(_ text: String, speak: Bool) async -> String? {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         lines.append(.init(role: .user, text: text))
+        // „Komm mit aufs Handy“ / „geh auf den Mac“ – vor `userIsHere`, sonst riefe er sich erst zurück
+        if simulation == nil, let reply = await Handoff.shared.command(text, speak: speak) { return reply }
+        Handoff.shared.userIsHere()
+        #if os(macOS)
+        // „Synchronisiere mit dem iPhone“ – ohne Modell, die iPhone-Synchronisierung von Apple braucht es dafür nicht
+        if simulation == nil, !isBusy, PhoneSync.isRequest(text) {
+            isBusy = true; status = "Verbinde mit dem iPhone …"
+            SwarmSignal.shared.mode = .thinking
+            let reply = await PhoneSync.run().replacingOccurrences(of: "Fehler: ", with: "")
+            isBusy = false; status = ""
+            SwarmSignal.shared.mode = .idle
+            lines.append(.init(role: .oskar, text: reply))
+            if speak { await SpeechOutput.shared.speak(reply) }
+            return reply
+        }
+        #endif
         // „Nochmal“ nach einem Direktbefehl („Spiele …“, Timer, Wecker): denselben Befehl erneut ausführen.
         // Direktbefehle laufen ohne Modell – das Modell wüsste sonst nicht, was gemeint ist.
         // Nur bei bloßem „nochmal“ (höchstens drei Wörter) – „nochmal, aber lauter“ geht ans Modell.
@@ -1078,9 +1261,28 @@ final class AppModel {
         #if os(macOS)
         // Lernen durch Vorführen: zuschauen, Ablauf nachmachen
         if let reply = await demoTurn(text, speak: speak) { return reply }
+        // „Mach das rückgängig“ direkt nach einer Ersetzung – ohne Modell, aber über denselben Werkzeugweg
+        if PointContext.shared.canUndo, Deixis.asksUndo(text) {
+            lastDirect = nil
+            let reply = (await ToolBox.run("replace_pointed_text", input: ["action": "undo"])).content.string ?? "Das hat nicht geklappt."
+            // Hat es nicht geklappt, steht darunter der alte Text zum Kopieren – vorgelesen wird nur der Grund
+            guard let old = PointContext.shared.keptOriginal else { return await copilotReply(reply, speak) }
+            return await copilotReply("\(reply)\n\nDer alte Text zum Kopieren:\n\(old)", speak, spoken: reply, localOnly: true)
+        }
+        // „Wo war ich?“ – lokal aus Rewind beantwortet, ohne Modell (beim Mitschauen ist der Schritt dort gemeint)
+        if !CopilotSession.shared.active, let reply = await ThreadResume.shared.reply(to: text) {
+            return await copilotReply(reply, speak, localOnly: true)
+        }
         #endif
         // Mitschauen starten/beenden („begleite mich bei den Hausaufgaben“, „hör auf zuzuschauen“)
         if let reply = await copilotCommand(text, speak: speak) { return reply }
+        // „Leiste mir Gesellschaft“ / „Ich bin fertig“ → stille Gesellschaft beginnen bzw. beenden
+        if let reply = QuietCompany.shared.handle(text) { return await copilotReply(reply, speak) }
+        // Nachtschicht: „Kümmer dich heute Nacht um …“, „Was hast du heute Nacht geschafft?“
+        // `previous` ist die vorige Nutzerzeile – darauf bezieht sich ein bloßes „kümmer dich heute Nacht drum“
+        if let reply = NightShift.shared.handle(text, previous: lines.dropLast().last { $0.role == .user }?.text) {
+            return await copilotReply(reply, speak)
+        }
         // „Kann ich mit Luna reden?“ / „Luna, …“ / „zurück zu OSKAR“ → andere Persona übernimmt (Modell, Stimme, Wolke)
         if let p = Personas.requested(in: text) { switchPersona(to: p.id) }
         // „Lass uns reden“ → Gesprächsmodus
@@ -1102,6 +1304,29 @@ final class AppModel {
         }
         // Ab hier: Direktbefehle ohne Modell – merken, damit „nochmal“ sie wiederholen kann
         lastDirect = (text, Date())
+        // „Weck mich um 7 auf dem iPhone“: am Mac an das gekoppelte iPhone geben, am iPhone ist es einfach hier gemeint
+        let place = AlarmPlace.split(text)
+        if place.phone {
+            #if os(macOS)
+            isBusy = true
+            status = "Frage dein iPhone …"
+            var forPhone: String?
+            if AlarmControl.matchTimer(place.rest) != nil || AlarmControl.matchEdit(place.rest) != nil || AlarmControl.matchSet(place.rest) != nil {
+                let action = AlarmControl.matchTimer(place.rest) == nil ? AlarmControl.matchEdit(place.rest)?.action ?? "set" : "set"
+                forPhone = await Self.direct("manage_alarms", ["action": .string(action), "device": "iphone"]) { await PhoneAlarms.shared.handle(place.rest) ?? "" }
+            }
+            isBusy = false
+            status = ""
+            if let reply = forPhone, !reply.isEmpty {
+                lines.append(.init(role: .oskar, text: reply))
+                if speak { await SpeechOutput.shared.speak(reply) }
+                return reply
+            }
+            #else
+            if UIDevice.current.userInterfaceIdiom == .phone,
+               AlarmControl.matchTimer(place.rest) != nil || AlarmControl.matchEdit(place.rest) != nil || AlarmControl.matchSet(place.rest) != nil { text = place.rest }
+            #endif
+        }
         // „Stopp die Nachwecker“ direkt ausführen
         if AlarmControl.matchesStop(text) {
             let reply = await Self.direct("manage_alarms", ["action": "stop_followups"]) { AlarmControl.stopFollowUps() }
@@ -1111,13 +1336,23 @@ final class AppModel {
         }
         // „Timer auf 8 Minuten“ / „Weck mich in 20 Minuten“ – Uhrzeit selbst ausrechnen, nicht vom Modell
         if let req = AlarmControl.matchTimer(text) {
-            let reply = await Self.direct("manage_alarms", ["action": "set", "time": .string("in \(req.minutes) min")]) { await AlarmControl.runTimer(req) }
+            #if os(macOS)
+            let after = "in \(req.short)"   // läuft sekundengenau
+            #else
+            let after = "in \(req.minutes) min"
+            #endif
+            let reply = await Self.direct("manage_alarms", ["action": "set", "time": .string(after)]) { await AlarmControl.runTimer(req) }
             lines.append(.init(role: .oskar, text: reply))
             if speak { await SpeechOutput.shared.speak(reply) }
             return reply
         }
         // Eindeutige Änderungen an Weckern direkt ausführen („SafeWake beim Wecker um 7 aus“, „nenn ihn Frühschicht“ …)
-        if let e = AlarmControl.matchEdit(text) {
+        #if os(macOS)
+        let edit = AlarmControl.matchEdit(text).flatMap { MacAlarms.shared.forbids($0.action, time: $0.time) ? nil : $0 }
+        #else
+        let edit = AlarmControl.matchEdit(text)
+        #endif
+        if let e = edit {
             let reply = AlarmControl.confirm(await Self.direct("manage_alarms", ["action": .string(e.action), "time": .string(e.time ?? "")]) {
                 await AlarmControl.run(action: e.action, time: e.time, repeatRule: e.repeatRule,
                                        date: e.date, label: e.label, newTime: e.newTime)
@@ -1214,6 +1449,9 @@ final class AppModel {
         do {
             ToolBox.callsThisTurn = []
             ToolBox.signaturesThisTurn = []
+            #if os(macOS)
+            agent.forgetPointed() // gezeigter Bildschirminhalt galt nur für die Frage davor
+            #endif
             Secrets.newTurn()
             // „Nochmal“, „versuch's neu“: die vorige Aufgabe meinen – sonst hält das Modell sie für erledigt und rät.
             // Abkürzungen ausschreiben („WA“ → WhatsApp), damit das Modell Empfänger und Kanal nicht verwechselt
@@ -1229,6 +1467,14 @@ final class AppModel {
             }
             let userLang = spoken ?? (text.count >= 8 ? SpeechOutput.detectLanguage(text, fallback: Prefs.language) : nil)
             if let lang = userLang { task += "\n" + Self.replyLanguageHint(lang) }
+            // Gesprochen und deutsch: einfache Erfolge am Mac sofort mit der vorgeladenen Meldung bestätigen
+            readyReply = nil; onlyOpened = true
+            SpeechOutput.shared.discardPreloaded()
+            ToolBox.quickReply = speak && (userLang ?? Prefs.language).hasPrefix("de") ? { [weak self] in
+                guard let self, let r = self.readyReply else { return "Erledigt." }
+                return self.onlyOpened ? r.opened : r.done
+            } : nil
+            defer { ToolBox.quickReply = nil; readyReply = nil; SpeechOutput.shared.discardPreloaded() }
             #if os(macOS)
             // „Schick hinterher …“ ohne Empfänger → an wen zuletzt geschrieben wurde
             if let last = MacMessages.lastRecipient, Date().timeIntervalSince(last.at) < 1800,
@@ -1243,6 +1489,11 @@ final class AppModel {
                 ToolBox.currentRequest = text
                 lastTask = text
             }
+            #if os(macOS)
+            // „Was ist das?“, „Mach das kürzer“: Markierung bzw. Element unter der Maus mitgeben – nur bei zeigenden Fragen.
+            // Immer aufrufen (setzt die Ersetzen-Erlaubnis der vorigen Anfrage zurück) und nie in currentRequest/lastTask/Protokoll.
+            if let shown = await PointContext.shared.note(for: text) { task += "\n" + shown }
+            #endif
             AlarmControl.setThisTurn = []
             AgentJournal.task(text)
             let assistant = agent
@@ -1299,7 +1550,8 @@ final class AppModel {
             if EmotionText(answer).plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || answer.trimmingCharacters(in: .whitespacesAndNewlines) == "Erledigt." {
                 let last = lines[min(firstLine, lines.count)...].compactMap(\.step).last { $0.state == .done }
-                answer = last.map { Self.shortConfirmation($0.name, $0.input) } ?? "Erledigt."
+                // Schon vorgeladen → genau diesen Wortlaut nehmen, dann ist er sofort zu hören
+                answer = last?.name == "task_result" && readyReply != nil ? readyReply!.done : last.map { Self.shortConfirmation($0.name, $0.input) } ?? "Erledigt."
             }
             finalAnswer = answer
             Humanity.noteAnswer(answer)
@@ -1327,6 +1579,7 @@ final class AppModel {
             } else {
                 SwarmSignal.shared.mode = .idle
                 if let e = EmotionText(answer).last { SwarmSignal.shared.feel(e, hold: 8) }
+                Certainty.showInChat(answer)
             }
             return answer
         } catch {
@@ -1403,13 +1656,15 @@ final class AppModel {
     /// Tippen irgendwo: zuhören starten – oder, falls OSKAR gerade zuhört, beenden und abschicken.
     /// Spricht OSKAR gerade, unterbricht das Tippen ihn und er hört zu.
     func tapToTalk() {
+        Handoff.shared.userIsHere()
         if isListening { SpeechInput.shared.stop(); silent.cancel(); return }
         if voiceMode {
             // Gesprächsmodus hört selbst wieder zu – Antippen unterbricht nur OSKAR
             if SpeechOutput.shared.isSpeaking { SpeechOutput.shared.stop() }
             return
         }
-        if SpeechOutput.shared.isSpeaking {
+        // `remarking`: Ungefragtes wird schon gerechnet – sonst spräche er gleich ins offene Mikrofon
+        if SpeechOutput.shared.isSpeaking || remarking {
             SpeechOutput.shared.stop()
             // kurz warten, bis die laufende Antwort-Runde abgeschlossen ist
             Task { try? await Task.sleep(for: .milliseconds(250)); self.listenOrRead() }
@@ -1599,7 +1854,8 @@ final class AppModel {
                 #if os(macOS)
                 // Stimme erzeugt keine Eingabe – wer redet, während man weg ist, muss sich vor der Kamera ausweisen.
                 // isListening bleibt bis dahin an, damit ein zweites Antippen keine parallele Runde startet.
-                if !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Einen klingelnden Wecker darf jeder ausmachen, auch im Dunkeln vor der Kamera.
+                if !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !MacAlarms.shared.wants(heard) {
                     guard await PresenceWatch.shared.admitVoice() else {
                         partial = ""
                         lines.append(.init(role: .system, text: "Nicht beantwortet – niemand Vertrautes vor der Kamera."))
@@ -1623,7 +1879,10 @@ final class AppModel {
 
     // MARK: Gesprächsmodus
 
-    func toggleVoiceMode() { voiceMode ? stopConversation() : startConversation() }
+    func toggleVoiceMode() {
+        Handoff.shared.userIsHere()
+        voiceMode ? stopConversation() : startConversation()
+    }
 
     /// Gesprächsmodus: hören → antworten → wieder hören, ohne Antippen. Während OSKAR spricht, kann man
     /// dazwischenreden. Endet mit „Danke, das war's“ oder nach zweimal Stille.
@@ -1633,6 +1892,7 @@ final class AppModel {
 
     func startConversation() {
         guard !voiceMode else { return }
+        QuietCompany.shared.end()
         #if os(macOS)
         // Gilt man als weg (oder ist nicht sicher erkannt), startet kein freihändiges Zuhören – sonst könnte jemand
         // anderes einfach mit OSKAR bzw. Haru reden.
@@ -1703,7 +1963,9 @@ final class AppModel {
             self?.lines.append(.init(role: .user, text: text))
             self?.partial = ""
         }
-        haru.onOskar = { [weak self] text in self?.lines.append(.init(role: .oskar, text: text)) }
+        // Hat Haru in dieser Sitzung eine nur lokale Antwort bekommen („Wo war ich?“), kann jeder spätere Satz daraus schöpfen
+        var knowsLocal = false
+        haru.onOskar = { [weak self] text in self?.lines.append(.init(role: .oskar, text: text, localOnly: knowsLocal)) }
         haru.onPartial = { [weak self] text in self?.partial = text }
         // Sprechen zählt als Anwesenheit; ist man weg, prüft OSKAR, wer da spricht (ggf. Sperre → onAway beendet Haru)
         haru.onUserSpeech = { PresenceWatch.shared.noteVoice() }
@@ -1729,6 +1991,7 @@ final class AppModel {
                 return nil
             }
             guard let answer = await self.send(task, speak: false) else { return nil }
+            if self.lines.last(where: { $0.role == .oskar && $0.text == answer })?.localOnly == true { knowsLocal = true }
             let plain = EmotionText(answer).plain.replacingOccurrences(of: Emotion.silentMarker, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return plain.isEmpty ? nil : plain
@@ -1740,6 +2003,7 @@ final class AppModel {
             self.partial = ""
             if let m = reason.message { self.lines.append(.init(role: .system, text: m)) }
             if case .userEnded = reason {
+                QuietCompany.shared.end()
                 let bye = Prefs.language.hasPrefix("en") ? "Alright, talk soon." : "Alles klar, bis später."
                 self.lines.append(.init(role: .oskar, text: bye))
                 Task { await SpeechOutput.shared.speak(bye) }
@@ -1756,7 +2020,7 @@ final class AppModel {
         while voiceMode && !Task.isCancelled {
             // Warten, bis OSKAR frei ist (z. B. noch spricht oder denkt)
             // Kamera-Fernauslöser offen: der hört selbst zu – Gespräch pausiert, bis die Kamera zu ist
-            while voiceMode && (isBusy || SpeechOutput.shared.isSpeaking || isListening || Self.cameraOpen) && !Task.isCancelled {
+            while voiceMode && (isBusy || remarking || SpeechOutput.shared.isSpeaking || isListening || Self.cameraOpen) && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }
             guard voiceMode, !Task.isCancelled else { break }
@@ -1770,13 +2034,13 @@ final class AppModel {
                     // Erzählt der Nutzer länger, ab und zu ein leises „mhm“ – nur mit Echounterdrückung, sonst hört die
                     // Erkennung OSKARs eigenes „mhm“ mit
                     SpeechInput.shared.onBackchannelMoment = { [weak self] in
-                        guard let self, self.voiceMode, self.simulation == nil, Prefs.backchannels,
+                        guard let self, self.voiceMode, self.simulation == nil, Prefs.backchannels, QuietCompany.shared.allows(.casual),
                               AudioHub.shared.voiceProcessing, let clip = Fillers.clip(.backchannel) else { return }
                         SpeechOutput.shared.playBackchannel(clip)
                     }
                     // Wort auf der Zunge: leise das gesuchte Wort anbieten (nur mit Echounterdrückung – sonst hört OSKAR sich selbst)
                     SpeechInput.shared.onWordSearch = { [weak self] said in
-                        guard let self, self.voiceMode, self.simulation == nil, Prefs.wordFinder, AudioHub.shared.voiceProcessing else { return }
+                        guard let self, self.voiceMode, self.simulation == nil, Prefs.wordFinder, QuietCompany.shared.allows(.casual), AudioHub.shared.voiceProcessing else { return }
                         Task { @MainActor in
                             guard let word = await Humanity.guessWord(said), self.isListening,
                                   let buf = await SpeechOutput.shared.synthesize(word + "?", emotion: .neugierig, language: self.listenLanguage)
@@ -1805,6 +2069,8 @@ final class AppModel {
                 silentRounds += 1
                 if silentRounds >= 2, simulation == nil {
                     stopConversation()
+                    // Still dabei: das Zuhören endet ohne Worte
+                    guard QuietCompany.shared.allows(.casual) else { break }
                     await SpeechOutput.shared.speak(english() ? "I'll be here if you need me." : "Ich bin da, wenn du mich brauchst.")
                     break
                 }
@@ -1813,18 +2079,26 @@ final class AppModel {
             silentRounds = 0
             #if os(macOS)
             // Wer spricht, während man als weg gilt, muss sich vor der Kamera ausweisen – sonst endet das Gespräch
-            guard await PresenceWatch.shared.admitVoice() else {
-                partial = ""
-                stopConversation()
-                break
+            // (einen klingelnden Wecker darf jeder ausmachen)
+            let forAlarm = MacAlarms.shared.wants(heard)
+            if !forAlarm {
+                guard await PresenceWatch.shared.admitVoice() else {
+                    partial = ""
+                    stopConversation()
+                    break
+                }
             }
             // Während der Prüfung beendet?
             guard voiceMode, !Task.isCancelled else { partial = ""; break }
+            #else
+            let forAlarm = false
             #endif
             partial = heard
-            if simulation == nil, Self.endsConversation(heard) {
+            if simulation == nil, !forAlarm, Self.endsConversation(heard) {
                 lines.append(.init(role: .user, text: heard))
                 stopConversation()
+                // Eine im Gespräch begonnene stille Gesellschaft endet mit – `handle` bekommt den Abschied hier nie zu sehen
+                QuietCompany.shared.end()
                 let bye = english() ? "Alright, talk soon." : "Alles klar, bis später."
                 lines.append(.init(role: .oskar, text: bye))
                 await SpeechOutput.shared.speak(bye)
@@ -1836,6 +2110,7 @@ final class AppModel {
             interruptedAt = nil
             let watcher = Task { await self.watchBargeIn() }
             voiceTurn = true
+            let previous = lines.last?.id
             await send(heard)
             voiceTurn = false
             interrupting = false
@@ -1845,7 +2120,10 @@ final class AppModel {
             if let interruption, !interruption.isEmpty {
                 carried = interruption
                 // Ehrliches Gedächtnis: Im Verlauf steht nur, was OSKAR wirklich gesagt hat
-                if let said = interruptedAt {
+                // (nur lokale Sätze wie „Du warst gerade bei …“ kommen dort gar nicht hinein – es zählen die Zeilen dieser Runde,
+                // ein Willkommen davor hat mit der unterbrochenen Antwort nichts zu tun)
+                let turn = lines.suffix(from: lines.lastIndex { $0.id == previous }.map { $0 + 1 } ?? 0)
+                if let said = interruptedAt, !turn.contains(where: { $0.role == .oskar && $0.localOnly }) {
                     agent.noteInterrupted(question: heard, spoken: said)
                     if !said.isEmpty, lines.last?.role != .oskar { lines.append(.init(role: .oskar, text: said + " …")) }
                 }
@@ -1859,6 +2137,13 @@ final class AppModel {
         while voiceMode && !Task.isCancelled {
             while !SpeechOutput.shared.isSpeaking {
                 if replyFinished || !voiceMode || Task.isCancelled { return nil }
+                // Rückfrage offen und OSKAR still: hier auf „ja / nein / anders …“ hören. Bewusst an dieser Stelle –
+                // während einer Antwort verwaltet nur diese Schleife das Mikrofon, es gibt also nie zwei Zuhörer.
+                if ConfirmGate.shared.wantsVoice, !Self.cameraOpen, simulation == nil {
+                    isListening = true
+                    await ConfirmGate.shared.listenForAnswer(language: listenLanguage)
+                    isListening = false
+                }
                 try? await Task.sleep(for: .milliseconds(80))
             }
             if let heard = await listenDuringSpeech() { return heard }
@@ -1891,7 +2176,8 @@ final class AppModel {
                 triggered = true
                 undoDuck?.cancel()
                 // Merken, was wirklich zu hören war, dann kurz ausklingen statt mitten in der Silbe abzubrechen
-                self.interruptedAt = SpeechOutput.shared.spokenPrefix
+                // (Ungefragtes wie das Willkommen ist keine Antwort – das gehört nicht in den Verlauf des Modells)
+                self.interruptedAt = self.remarking ? nil : SpeechOutput.shared.spokenPrefix
                 self.interrupting = true
                 SpeechOutput.shared.fadeOut()
                 // Schreibt das Modell noch? Dann verwerfen – der Nutzer will etwas anderes
@@ -1976,6 +2262,7 @@ final class AppModel {
     /// Mitschauen starten; spricht die Begrüßung des Profils. `handsFree` startet den Gesprächsmodus dazu.
     func startCopilot(profile: CopilotProfile, goal: String, source: CopilotSourceChoice, handsFree: Bool, speak: Bool = true) async throws {
         try await CopilotSession.shared.start(profile: profile, goal: goal, source: source)
+        QuietCompany.shared.end()
         lines.append(.init(role: .system, text: "Mitschauen: \(profile.title)\(goal.isEmpty ? "" : " – \(goal)") · \(source.label)"))
         if handsFree, !voiceMode { startConversation() }
         var hello = profile.greeting
@@ -2016,13 +2303,17 @@ final class AppModel {
 
     /// Von sich aus sprechen (Schritt fertig, Denkanstoß, Warnung): auf eine freie Gelegenheit warten, nicht ins Wort fallen.
     func copilotSay(_ text: String, urgent: Bool) async {
+        guard QuietCompany.shared.allows(urgent ? .critical : .casual) else {
+            lines.append(.init(role: .oskar, text: text))
+            return
+        }
         if !urgent {
             for _ in 0..<40 {
-                if !isBusy, !SpeechOutput.shared.isActive, partial.isEmpty { break }
+                if !isBusy, !remarking, !SpeechOutput.shared.isActive, partial.isEmpty { break }
                 try? await Task.sleep(for: .milliseconds(500))
             }
             // Nach 20 s immer noch keine Lücke → der Moment ist vorbei
-            if isBusy || SpeechOutput.shared.isActive { return }
+            if isBusy || remarking || SpeechOutput.shared.isActive { return }
         } else if SpeechOutput.shared.isActive {
             SpeechOutput.shared.stop()
         }
@@ -2090,9 +2381,9 @@ final class AppModel {
         return await copilotReply("\(offer.label): \(result)", speak)
     }
 
-    private func copilotReply(_ reply: String, _ speak: Bool) async -> String {
-        lines.append(.init(role: .oskar, text: reply))
-        if speak { await SpeechOutput.shared.speak(reply) }
+    private func copilotReply(_ reply: String, _ speak: Bool, spoken: String? = nil, localOnly: Bool = false) async -> String {
+        lines.append(.init(role: .oskar, text: reply, localOnly: localOnly))
+        if speak { await SpeechOutput.shared.speak(spoken ?? reply) }
         return reply
     }
 
@@ -2104,6 +2395,7 @@ final class AppModel {
         do {
             let sim = try RolePlay(title: title, scenario: scenario, language: language)
             simulation = sim
+            QuietCompany.shared.end()
             isBusy = true
             status = "Simulation wird vorbereitet …"
             defer { isBusy = false; status = "" }
@@ -2183,6 +2475,9 @@ final class AppModel {
         agent.personaSwitched(from: old, to: p.name)
     }
 
+    /// Von einem anderen Gerät mitgebrachter Verlauf: nur Kontext fürs Modell, keine Anfrage – löst nichts aus.
+    func adoptContext(_ note: String) { agent.adopt(context: note) }
+
     func newConversation() {
         Personas.resetToDefault()
         agent.reset()
@@ -2206,12 +2501,29 @@ final class AppModel {
         }
     }
 
+    #if os(macOS)
+    /// Wecker mit Briefing gestoppt. Denkt OSKAR gerade noch an etwas anderem, kurz warten statt das Briefing auszulassen.
+    /// Zugehört wird dabei nicht mehr, sonst hielte OSKAR sein eigenes Briefing für eine Frage.
+    private func briefAfterAlarm() {
+        // Sofort: Die Gesprächsschleife ginge sonst gleich in die nächste Runde. Haru schreibt erst noch den Zuruf mit.
+        if !haruActive { stopConversation() }
+        Task {
+            if haruActive { stopConversation() }
+            for _ in 0..<240 where isBusy { try? await Task.sleep(for: .milliseconds(250)) }
+            stopConversation()   // inzwischen neu begonnen
+            if isListening { SpeechInput.shared.cancel() }
+            runSafeWake()
+        }
+    }
+    #endif
+
     /// App kommt nach vorn (z. B. nach dem Entsperren): Briefing anzeigen und ggf. den Song nachholen.
     func didBecomeActive() {
         if let text = SafeWakeRunner.recentBriefingText(), !lines.contains(where: { EmotionText($0.text).plain == EmotionText(text).plain }) {
             lines.append(.init(role: .oskar, text: text))
         }
         SafeWakeRunner.playPendingSong()
+        deliverNightReport()
     }
 
 }

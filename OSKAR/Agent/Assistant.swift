@@ -4,7 +4,7 @@ import Foundation
 enum AIEngine: String, CaseIterable, Identifiable {
     /// Lokal zuerst (offline, kostenlos), Claude als Rückfallebene – und umgekehrt, falls lokal nicht geht.
     case auto
-    /// Nur Apple Intelligence auf dem Gerät.
+    /// Nur das Modell auf dem Gerät (Apple Intelligence oder das geladene, siehe `LocalBrainChoice`).
     case local
     /// Nur Claude in der Cloud.
     case claude
@@ -15,7 +15,7 @@ enum AIEngine: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .auto: return "Automatisch"
-        case .local: return "Nur lokal (Apple Intelligence)"
+        case .local: return "Nur lokal (auf dem Gerät)"
         case .claude: return "Nur Claude"
         case .kit: return "Nur KIT KI-Toolbox"
         }
@@ -86,7 +86,7 @@ final class Assistant {
     static func needsAppControl(_ text: String) -> Bool {
         #if os(macOS)
         guard Prefs.computerControl else { return false }
-        let t = text.lowercased()
+        let t = PointText.stripped(text).lowercased() // gezeigter Inhalt darf das Modell nicht mitbestimmen
         // Erinnerungen, Termine, Wecker, Notizen erledigt das lokale Modell mit eigenen Werkzeugen
         if t.range(of: #"\b(erinner\w*|termin\w*|wecker|weck mich|kalender|merk dir|notier\w*|timer)\b"#, options: .regularExpression) != nil { return false }
         let apps = #"\b(whatsapp|telegram|signal|slack|teams|discord|threema|finder|termius|safari|chrome|firefox|mail|outlook|excel|word|powerpoint|keynote|pages|numbers|notion|obsidian|xcode|terminal|vs ?code|zoom|webex|systemeinstellungen|einstellungen von)\b"#
@@ -153,7 +153,8 @@ final class Assistant {
                     // Hat die Persona ein eigenes Modell gewählt, bleibt es dabei (kein Wechsel aufs schnelle Modell)
                     let ownModel = !Personas.active.isDefault && Personas.active.model.hasPrefix("claude")
                     claude.fast = voice && Prefs.fastVoice && !ownModel && !Self.needsAppControl(text) && text.count < 300
-                    defer { claude.onSpeech = nil; claude.voiceTurn = false; claude.fast = false }
+                    claude.macTask = Self.needsAppControl(text)
+                    defer { claude.onSpeech = nil; claude.voiceTurn = false; claude.fast = false; claude.macTask = false }
                     do {
                         answer = try await claude.ask(text)
                     } catch let e as ClaudeClient.ClientError where claude.fast {
@@ -174,13 +175,38 @@ final class Assistant {
                 // Vom Nutzer abgebrochen → nicht auf ein anderes Modell ausweichen.
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 lastError = error
-                onStatus?("\(backend.rawValue) nicht erreichbar – versuche Alternative …")
+                onStatus?(error is LocalAgentError ? "Das lokale Modell kommt nicht weiter – versuche Alternative …"
+                                                   : "\(backend.rawValue) nicht erreichbar – versuche Alternative …")
             }
+        }
+        // Kein anderes Modell konnte übernehmen: ehrlich sagen, dass nichts passiert ist, statt eine Fehlermeldung zu zeigen
+        if let e = lastError as? LocalAgentError, let said = e.errorDescription {
+            lastBackend = .local
+            return said
         }
         throw lastError ?? NSError(domain: "OSKAR", code: 31, userInfo: [NSLocalizedDescriptionKey: "Kein Modell verfügbar."])
     }
 
+    #if os(macOS)
+    /// Gezeigten Bildschirminhalt (PointContext) aus den Verläufen nehmen – er gilt nur für die eine Frage.
+    func forgetPointed() {
+        claude.forgetPointed()
+        kit.forgetPointed()
+    }
+    #endif
+
+    /// Gesprächskontext von einem anderen Gerät – als abgeschlossene Runde in jeden Verlauf, nie in eine Anfrage.
+    func adopt(context: String) {
+        claude.adopt(context: context)
+        kit.adopt(context: context)
+        if #available(iOS 26.0, macOS 26.0, *), LocalModel.status.available { localAgent().adopt(context: context) }
+    }
+
     func prewarm() {
+        #if os(macOS)
+        // Das geladene Modell belegt rund 3 GB – nicht laden, wenn ohnehin KIT oder Claude antwortet
+        if LocalModelStore.activeFolder != nil, ![.auto, .local].contains(Personas.activeEngine) { return }
+        #endif
         if #available(iOS 26.0, macOS 26.0, *), LocalModel.status.available { localAgent().prewarm() }
     }
 

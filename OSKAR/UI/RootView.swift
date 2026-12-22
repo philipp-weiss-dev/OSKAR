@@ -15,7 +15,6 @@ struct RootView: View {
     @State private var showInput = false
     @FocusState private var inputFocused: Bool
     @State private var browser = OskarBrowser.shared
-    @State private var gate = ConfirmGate.shared
     #if os(iOS)
     @State private var camera = CameraRemote.shared
     #endif
@@ -65,6 +64,7 @@ struct RootView: View {
                 topBar
                 if model.voiceMode || model.simulation != nil { modeBanner.padding(.top, 6).transition(.opacity) }
                 if copilot.active { copilotBanner.padding(.top, 6).transition(.opacity) }
+                QuietCompanyBanner(accent: accent).padding(.top, 6)
                 #if os(macOS)
                 if demo.isRecording || demo.playing != nil { demoBanner.padding(.top, 6).transition(.opacity) }
                 #endif
@@ -101,16 +101,10 @@ struct RootView: View {
         }
         .animation(.easeOut(duration: 0.25), value: camera.isOpen)
         #endif
-        .alert("Erlauben?", isPresented: Binding(get: { gate.pending != nil },
-                                                set: { if !$0, gate.pending != nil { gate.answer(false) } })) {
-            Button("Erlauben", role: .destructive) { gate.answer(true) }
-            Button("Nicht erlauben", role: .cancel) { gate.answer(false) }
-            if gate.offerBrowser {
-                Button("Selbst ansehen") { gate.answer(false); browser.showSheet = true }
-            }
-        } message: {
-            Text(gate.pending ?? "")
-        }
+        #if os(iOS)
+        // Vorschau heikler Aktionen – liegt über allem (auf dem Mac eigenes schwebendes Fenster)
+        .overlay { ActionPreviewOverlay() }
+        #endif
         .onAppear { if model.needsSetup { showSettings = true } }
         .contentShape(Rectangle())
         .simultaneousGesture(swipe) // überall auf dem Bildschirm wischbar

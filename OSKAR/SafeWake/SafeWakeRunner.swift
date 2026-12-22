@@ -8,7 +8,7 @@ import UIKit
 /// ohne das Gerät entsperren zu müssen.
 @MainActor
 enum SafeWakeRunner {
-    private static var running = false
+    private(set) static var running = false
     /// Wird aufgerufen, wenn das Briefing fertig ist (die App zeigt es dann im Chat).
     static var onBriefing: ((Briefing, String) -> Void)?
 
@@ -35,10 +35,16 @@ enum SafeWakeRunner {
             throw error
         }
         UserDefaults.standard.set(["text": b.briefing, "date": Date().timeIntervalSince1970], forKey: lastKey)
+        #if os(macOS)
+        await waitForSilence()
+        #endif
         if Prefs.briefingFormat == .radio {
             return await runRadio(b)
         }
         await SpeechOutput.shared.speak(b.briefing)
+        #if os(macOS)
+        await resumeAfterRinging(b)
+        #endif
 
         // Musik danach: passend zum Tag (Modell wählt), fester Song/Playlist oder gar keine
         var result = ""
@@ -65,6 +71,28 @@ enum SafeWakeRunner {
         return (b, result)
     }
 
+    #if os(macOS)
+    /// Klingelt gerade etwas (z. B. ein Timer), erst abwarten, bis es aus ist und die Antwort auf den Zuruf gesagt ist.
+    private static func waitForSilence() async {
+        guard MacAlarms.shared.isRinging else { return }
+        while MacAlarms.shared.isRinging, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(250)) }
+        // Höchstens eine halbe Minute auf andere Sätze warten
+        for i in 0..<120 where !Task.isCancelled {
+            if i >= 4, !SpeechOutput.shared.isSpeaking, !SpeechOutput.shared.isActive { return }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
+    /// Das Klingeln hat das Briefing abgeschnitten: danach sagen, wo der Rest steht – und erst dann die Musik.
+    private static func resumeAfterRinging(_ b: Briefing) async {
+        guard MacAlarms.shared.isRinging else { return }
+        onBriefing?(b, "")
+        await waitForSilence()
+        await SpeechOutput.shared.speak(b.language == "en" ? "That got interrupted. The full briefing is in the chat."
+                                                           : "Da kam etwas dazwischen. Das ganze Briefing steht im Chat.")
+    }
+    #endif
+
     /// Wie im Radio: erst startet der zum Tag passende Song, nach etwa 3 Sekunden spricht OSKAR das Briefing
     /// über die leicht gedämpfte Musik, danach läuft der Song normal weiter.
     private static func runRadio(_ b: Briefing) async -> (Briefing, String)? {
@@ -83,6 +111,9 @@ enum SafeWakeRunner {
         defer { MusicDucker.shared.levelOverride = nil }
         #endif
         await SpeechOutput.shared.speak(b.briefing)
+        #if os(macOS)
+        await resumeAfterRinging(b)
+        #endif
         if !playing, !query.isEmpty, !isActive {
             // Gesperrt und Spotify lief nicht → nach dem Entsperren nachholen
             UserDefaults.standard.set(query, forKey: pendingSongKey)

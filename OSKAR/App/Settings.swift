@@ -38,6 +38,11 @@ enum Prefs {
         get { AIEngine(rawValue: d.string(forKey: "engine") ?? "") ?? .auto }
         set { d.set(newValue.rawValue, forKey: "engine") }
     }
+    /// Welches Modell auf dem Gerät antwortet: Apple Intelligence oder (nur Mac) das geladene Qwen.
+    static var localBrain: LocalBrainChoice {
+        get { LocalBrainChoice(rawValue: d.string(forKey: "localBrain") ?? "") ?? .apple }
+        set { d.set(newValue.rawValue, forKey: "localBrain") }
+    }
     static var kitBaseURL: String {
         get { d.string(forKey: "kitBaseURL") ?? KitToolboxAgent.defaultBaseURL }
         set { d.set(newValue, forKey: "kitBaseURL") }
@@ -69,6 +74,11 @@ enum Prefs {
     static var streamSpeech: Bool {
         get { d.object(forKey: "streamSpeech") as? Bool ?? true }
         set { d.set(newValue, forKey: "streamSpeech") }
+    }
+    /// Gesichter in Kamerabildern verpixeln, bevor sie beim Mitschauen ans Modell gehen (Einstellungen → Privatsphäre).
+    static var blurFaces: Bool {
+        get { d.bool(forKey: "blurFaces") }
+        set { d.set(newValue, forKey: "blurFaces") }
     }
     /// Kurzer Laut („Hm, …“), wenn das Nachdenken länger dauert.
     static var fillers: Bool {

@@ -20,7 +20,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Für den Kamera-Fernauslöser (Fotos und Videos per Sprachbefehl, gespeichert in deinem Fotoalbum), „Lautlos sprechen“, die Anwesenheit und „Mitschauen“. Beim Mitschauen schickt OSKAR an wichtigen Momenten einzelne Bilder (Gesichter verpixelt) an Claude, um dich bei einer Tätigkeit zu begleiten; dabei wird nichts gespeichert.</string>
+	<string>Für den Kamera-Fernauslöser (Fotos und Videos per Sprachbefehl, gespeichert in deinem Fotoalbum), „Lautlos sprechen“, die Anwesenheit und „Mitschauen“. Beim Mitschauen schickt OSKAR an wichtigen Momenten einzelne Bilder (Gesichter auf Wunsch verpixelt) an Claude, um dich bei einer Tätigkeit zu begleiten; dabei wird nichts gespeichert.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>OSKAR speichert Fotos und Videos, die du per Sprachbefehl mit dem Kamera-Fernauslöser aufnimmst, in deinem Fotoalbum.</string>
 	<key>NSCameraUseContinuityCameraDeviceType</key>
@@ -31,6 +31,13 @@
 	<string>Das Morning Briefing weckt dich mit einem persönlichen Briefing und passender Musik; SafeWake stellt bei Bedarf einen Nachwecker.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>OSKAR steuert auf deinen Wunsch hin andere Apps auf dem Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>OSKAR findet deine gekoppelten Geräte im selben WLAN, um mitten im Gespräch vom Mac aufs iPhone oder zurück mitzukommen. Alles bleibt verschlüsselt zwischen deinen Geräten.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_oskar-link._tcp</string>
+		<string>_oskar-pair._tcp</string>
+	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

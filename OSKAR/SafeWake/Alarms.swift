@@ -21,6 +21,16 @@ enum AlarmSound: String, CaseIterable, Identifiable, Codable {
         }
     }
     var file: String? { self == .standard ? nil : "\(rawValue).caf" }
+
+    #if os(macOS)
+    /// Tondatei zum Abspielen. „Systemton“ ist auf dem Mac der Weckton von macOS (sonst ein Hinweiston).
+    var url: URL? {
+        if let file, let u = Bundle.main.url(forResource: file, withExtension: nil) { return u }
+        let tones = "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/Ringtones/"
+        return [tones + "Alarm.m4r", tones + "Radar.m4r", "/System/Library/Sounds/Glass.aiff"]
+            .first { FileManager.default.isReadableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+    #endif
 }
 
 extension Prefs {
@@ -39,13 +49,13 @@ enum SoundPreview {
     private static var player: AVAudioPlayer?
     static func play(_ s: AlarmSound) {
         player?.stop()
+        #if os(macOS)
+        guard let url = s.url else { return }
+        #else
         guard let file = s.file, let url = Bundle.main.url(forResource: file, withExtension: nil) else {
-            #if os(iOS)
             AudioServicesPlaySystemSound(1005)
-            #endif
             return
         }
-        #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
@@ -73,6 +83,13 @@ struct WakeAlarm: Codable, Identifiable, Equatable {
     var safeWake = false
     /// Beim Beenden Morning Briefing mit Musik starten. Neue Wecker standardmäßig ohne.
     var briefing = false
+    /// Nur Timer auf dem Mac: sekundengenaues Ende. Gilt statt Uhrzeit und Datum, bis der Nutzer die Zeit ändert.
+    var exact: Date?
+    /// Nur auf dem Mac: „Wecker in 30 Minuten“ – technisch ein Timer, soll aber wecken.
+    var wakeUp: Bool?
+
+    /// Mit „Timer auf 8 Minuten“ gestellt.
+    var isTimer: Bool { isOnce && label.hasPrefix("Timer ") }
 
     var isOnce: Bool { days.isEmpty }
 
@@ -101,6 +118,7 @@ struct WakeAlarm: Codable, Identifiable, Equatable {
     func nextFire(after now: Date = Date()) -> Date? {
         let cal = Calendar.current
         if isOnce {
+            if let exact { return exact > now ? exact : nil }
             let day = date ?? now
             guard var d = cal.date(bySettingHour: hour, minute: minute, second: 0, of: day) else { return nil }
             if date == nil && d <= now { d = cal.date(byAdding: .day, value: 1, to: d) ?? d }
@@ -135,10 +153,17 @@ extension WakeAlarm {
         safeWake = try c.decodeIfPresent(Bool.self, forKey: .safeWake) ?? false
         // Wecker von vor dieser Einstellung hatten immer ein Briefing
         briefing = try c.decodeIfPresent(Bool.self, forKey: .briefing) ?? true
+        exact = try c.decodeIfPresent(Date.self, forKey: .exact)
+        wakeUp = try c.decodeIfPresent(Bool.self, forKey: .wakeUp)
+    }
+
+    /// Klingelt dieser Wecker zu denselben Zeiten wie der andere?
+    func sameSchedule(as o: WakeAlarm) -> Bool {
+        enabled == o.enabled && hour == o.hour && minute == o.minute && days == o.days && date == o.date && exact == o.exact
     }
 }
 
-/// Alle Wecker – gespeichert in UserDefaults und mit AlarmKit abgeglichen.
+/// Alle Wecker – gespeichert in UserDefaults. Auf iPhone und iPad stellt sie AlarmKit, auf dem Mac klingelt OSKAR selbst (`MacAlarms`).
 @Observable
 @MainActor
 final class AlarmStore {
@@ -169,12 +194,14 @@ final class AlarmStore {
             d.removeObject(forKey: "safeWakeAlarmID")
             save()
         }
-        // Abgelaufene einmalige Wecker ausschalten
+        // Abgelaufene einmalige Wecker ausschalten – auf dem Mac erst, nachdem `MacAlarms` geprüft hat, ob einer verpasst wurde
+        #if !os(macOS)
         var changed = false
         for i in alarms.indices where alarms[i].enabled && alarms[i].isOnce && alarms[i].date != nil && alarms[i].nextFire() == nil {
             alarms[i].enabled = false; changed = true
         }
         if changed { save() }
+        #endif
     }
 
     private func save() {
@@ -183,27 +210,95 @@ final class AlarmStore {
 
     // MARK: Ändern
 
-    func upsert(_ a: WakeAlarm) async {
+    func upsert(_ alarm: WakeAlarm) async {
+        #if os(macOS)
+        // Erst alles bis jetzt Fällige nach altem Stand abarbeiten – sonst gälte ein um 9 Uhr eingeschalteter 7-Uhr-Wecker als verpasst
+        MacAlarms.shared.settle()
+        var a = alarm
+        // „Irgendwann um 7“ auf einen festen Tag legen, damit er nur einmal klingelt
+        if a.isOnce, a.date == nil, a.exact == nil { a.date = a.nextFire().map { Calendar.current.startOfDay(for: $0) } }
+        let old = self.alarm(id: a.id)
+        #else
+        let a = alarm
+        #endif
+        if a.label.hasPrefix("Timer ") { SwarmSignal.shared.endTimer() }   // geändert oder ausgeschaltet: der alte Ring stimmt nicht mehr
         if let i = alarms.firstIndex(where: { $0.id == a.id }) { alarms[i] = a } else { alarms.append(a) }
         alarms.sort { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
         save()
+        #if os(macOS)
+        arm(a, old: old)
+        #else
         await sync(a)
+        #endif
     }
 
     func setEnabled(_ id: UUID, _ on: Bool) async {
         guard var a = alarm(id: id) else { return }
         a.enabled = on
         // Abgelaufenen einmaligen Wecker beim Einschalten auf den nächsten passenden Tag legen
-        if on && a.isOnce && a.nextFire() == nil { a.date = nil }
+        if on && a.isOnce && a.nextFire() == nil { a.date = nil; a.exact = nil }
         await upsert(a)
     }
 
     func delete(_ id: UUID) {
+        if alarm(id: id)?.label.hasPrefix("Timer ") == true { SwarmSignal.shared.endTimer() }
+        #if os(macOS)
+        MacAlarms.shared.settle()
+        alarms.removeAll { $0.id == id }
+        save()
+        MacAlarms.shared.changed(id, scheduleChanged: true)
+        #else
         cancelSystemAlarm(id)
         alarms.removeAll { $0.id == id }
         save()
+        #endif
     }
 
+    #if os(macOS)
+    // MARK: Mac
+
+    private func arm(_ a: WakeAlarm, old: WakeAlarm?) {
+        lastError = ""
+        let same = old?.sameSchedule(as: a) ?? false
+        // Nur umbenannt, während er klingelt oder schlummert? Dann gilt die vergangene Uhrzeit weiter.
+        if a.enabled, a.nextFire() == nil, !(same && MacAlarms.shared.isPending(a.id)) {
+            lastError = "Dieser Zeitpunkt liegt in der Vergangenheit."
+            if let i = alarms.firstIndex(where: { $0.id == a.id }) { alarms[i].enabled = false; save() }
+        } else if a.enabled {
+            MacAlarms.shared.askForNotices()
+        }
+        MacAlarms.shared.changed(a.id, scheduleChanged: !same)
+    }
+
+    /// Erledigte einmalige Wecker ausschalten, abgelaufene Timer ganz entfernen. Wiederkehrende bleiben, wie sie sind.
+    func retire(_ ids: Set<UUID>) {
+        guard alarms.contains(where: { ids.contains($0.id) && $0.isOnce && ($0.enabled || $0.isTimer) }) else { return }
+        alarms.removeAll { ids.contains($0.id) && $0.isTimer }
+        for i in alarms.indices where ids.contains(alarms[i].id) && alarms[i].isOnce { alarms[i].enabled = false }
+        save()
+    }
+
+    /// Wecker ausschalten, die hier noch nie klingeln konnten (vom iPhone übernommen). `keep`: so schon auf diesem Mac aktiv.
+    @discardableResult
+    func switchOffForeign(keep: [WakeAlarm] = []) -> Int {
+        var off = 0
+        for i in alarms.indices where alarms[i].enabled && !keep.contains(alarms[i]) {
+            if alarms[i].nextFire() != nil { off += 1 }
+            alarms[i].enabled = false
+        }
+        save()
+        return off
+    }
+
+    /// Nach einem Wechsel der Zeitzone.
+    func move(from old: TimeZone, to new: TimeZone) {
+        alarms = alarms.map { AlarmPlan.moved($0, from: old, to: new) }
+        alarms.sort { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
+        save()
+    }
+    #endif
+
+    #if !os(macOS)
     // MARK: AlarmKit
 
     private func sync(_ a: WakeAlarm) async {
@@ -225,4 +320,5 @@ final class AlarmStore {
         if #available(iOS 26.0, *) { MorningAlarmScheduler.cancel(id) }
         #endif
     }
+    #endif
 }

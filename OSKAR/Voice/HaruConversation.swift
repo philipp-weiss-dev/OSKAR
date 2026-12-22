@@ -420,6 +420,12 @@ final class HaruConversation {
         guard !text.isEmpty else { return }
         // Nach dem Echo-Abgleich bleibt echte Nutzerstimme übrig – jetzt auch für die Anwesenheit
         userSpoke(genuine: true)
+        // Klingelt ein Wecker, gilt „Stopp“ ihm und beendet nicht das Gespräch
+        if let r = MacAlarms.shared.handle(text) {
+            onUser?(text)
+            onOskar?(r.reply)
+            return
+        }
         // Auftrag an OSKAR: kein onUser – der normale Assistent schreibt den Auftrag selbst in den Chat
         let hybrid = Prefs.haruHybrid && supportsInject && onBackgroundTask != nil
         if let task = Self.command(in: text) ?? (hybrid ? Self.implicitCommand(in: text) : nil) {

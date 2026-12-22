@@ -527,24 +527,26 @@ enum RoutinePlayer {
                     try await bringToFront(s)
                 case .click:
                     if Safety.isRisky(s.label) {
-                        guard await ConfirmGate.shared.ask("Ablauf „\(r.name)“, Schritt \(i + 1): Jetzt „\(s.label)“ in \(s.app) klicken?") else {
+                        guard await ConfirmGate.shared.ask("Ablauf „\(r.name)“, Schritt \(i + 1): Jetzt „\(s.label)“ in \(s.app) klicken?", offersChange: false) else {
                             return "Abgebrochen vor Schritt \(i + 1) („\(s.label)“) – nicht erlaubt."
                         }
+                        try? await Task.sleep(for: .milliseconds(350))
                     }
                     try await click(s)
                 case .type:
                     let text = values[i] ?? s.text
-                    if s.bundle != "", NSWorkspace.shared.frontmostApplication?.bundleIdentifier != s.bundle { try await bringToFront(s) }
+                    try await requireFront(s)
                     try await MacControl.typeSlowly(text)
                     lastTyped = text
                 case .key:
                     let sends = ["return", "enter", "cmd+return", "cmd+enter"].contains(s.text)
                     if sends, !lastTyped.isEmpty, Safety.messagingApps.contains(s.bundle) {
-                        guard await ConfirmGate.shared.ask("Ablauf „\(r.name)“ möchte jetzt in \(s.app) senden: „\(lastTyped.prefix(200))“") else {
+                        guard await ConfirmGate.shared.ask("Ablauf „\(r.name)“ möchte jetzt in \(s.app) senden: „\(lastTyped)“", offersChange: false) else {
                             return "Abgebrochen vor dem Senden – nicht erlaubt."
                         }
+                        try? await Task.sleep(for: .milliseconds(350))
                     }
-                    if s.bundle != "", NSWorkspace.shared.frontmostApplication?.bundleIdentifier != s.bundle { try await bringToFront(s) }
+                    try await requireFront(s)
                     try MacControl.key(s.text)
                     if sends { lastTyped = "" }
                 case .secret:
@@ -573,21 +575,32 @@ enum RoutinePlayer {
         }
     }
 
+    /// Vor Tasten und Klicks: Die App des Schritts muss wirklich vorne sein, sonst landet alles in einer fremden App.
+    private static func requireFront(_ s: DemoStep) async throws {
+        func isFront() -> Bool { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == s.bundle }
+        guard !s.bundle.isEmpty, !isFront() else { return }
+        try await bringToFront(s)
+        if isFront() { return }
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: s.bundle).first, await ConfirmGate.bringBack(app) { return }
+        throw err("\(s.app) ließ sich nicht nach vorne holen – nichts getippt oder geklickt.")
+    }
+
     private static func click(_ s: DemoStep) async throws {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: s.bundle).first else {
             throw err("\(s.app) läuft nicht.")
         }
-        if app.activationPolicy == .regular, NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            app.unhide(); app.activate()
-            try await Task.sleep(for: .milliseconds(300))
-        }
+        if app.activationPolicy == .regular { try await requireFront(s) }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         // Element suchen – es kann noch erscheinen (Fenster öffnet sich, Liste lädt)
         if !s.label.isEmpty || !s.identifier.isEmpty {
             for attempt in 0..<16 {
                 if let e = AX.find(in: axApp, role: s.role, label: s.label, identifier: s.identifier) {
+                    if let c = AX.center(e) { try await SwarmOverlay.shared.reach(c) }
                     if !s.double, !s.right, AX.actions(e).contains("AXPress"), s.role != "AXTextField", s.role != "AXTextArea" {
-                        if AXUIElementPerformAction(e, "AXPress" as CFString) == .success { return }
+                        if AXUIElementPerformAction(e, "AXPress" as CFString) == .success {
+                            if let c = AX.center(e) { SwarmOverlay.shared.tap(at: c) }
+                            return
+                        }
                     }
                     if let c = AX.center(e) { try MacControl.click(screenPoint: c, double: s.double, right: s.right); return }
                 }

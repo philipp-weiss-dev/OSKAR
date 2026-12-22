@@ -21,6 +21,8 @@ enum ProfileTransfer {
         var secrets = 0
         var created: Date?
         var device = ""
+        /// Nur Mac: mitgebrachte Wecker, die eingeschaltet waren und hier ausgeschaltet wurden.
+        var alarmsOff = 0
     }
 
     enum TransferError: LocalizedError {
@@ -43,6 +45,7 @@ enum ProfileTransfer {
     private static let skipKeys: Set<String> = [
         "songMoods3", "songMoods4", "songMoods5", "songMoods6", "safeWakeLog", "lastSafeWake", "pendingSafeWakeSong", "pendingSafeWakeSongKind",
         "pendingSafeWake", "safeWakeFallbackID", "personaVersion", "lastLocation", "safeWakeAlarmID",
+        "sharedImpulseAt", "nightShiftMissedReported",
     ]
     private static let skipPrefixes = ["Apple", "NS", "com.apple", "AK", "WebKit", "PK", "INNext", "CK", "MSV", "_", "oskarTest"]
 
@@ -51,11 +54,15 @@ enum ProfileTransfer {
 
     // MARK: Export
 
-    static func export(password: String, options: Options) throws -> Data {
+    /// `skipAlarms`: Wecker, die hier nur einspringen, bis das iPhone sie hat – drüben gälten sie sonst als eigene.
+    static func export(password: String, options: Options, skipAlarms: Set<UUID> = []) throws -> Data {
         var defaults: [String: Any] = [:]
         let domain = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
         for (k, v) in domain where !skipKeys.contains(k) && !skipPrefixes.contains(where: { k.hasPrefix($0) }) {
             defaults[k] = v
+        }
+        if !skipAlarms.isEmpty, let d = defaults["wakeAlarms"] as? Data, let all = try? JSONDecoder().decode([WakeAlarm].self, from: d) {
+            defaults["wakeAlarms"] = try? JSONEncoder().encode(all.filter { !skipAlarms.contains($0.id) })
         }
         var secrets: [String: String] = [:]
         let keys = (options.secrets ? secretKeys : []) + (options.spotifyLogin ? loginKeys : [])
@@ -99,7 +106,11 @@ enum ProfileTransfer {
         }
         var summary = Summary(created: payload["created"] as? Date, device: payload["device"] as? String ?? "")
         let d = UserDefaults.standard
-        for (k, v) in payload["defaults"] as? [String: Any] ?? [:] where !skipKeys.contains(k) {
+        #if os(macOS)
+        MacAlarms.shared.settle()
+        let ownAlarms = AlarmStore.shared.alarms
+        #endif
+        for (k, v) in payload["defaults"] as? [String: Any] ?? [:] where !skipKeys.contains(k) && !skipPrefixes.contains(where: k.hasPrefix) {
             d.set(v, forKey: k); summary.settings += 1
         }
         for (k, v) in payload["secrets"] as? [String: String] ?? [:] where (secretKeys + loginKeys).contains(k) {
@@ -108,6 +119,13 @@ enum ProfileTransfer {
         // Laufende Teile auf den neuen Stand bringen
         Prefs.personaVersion += 1
         AlarmStore.shared.reload()
+        #if os(macOS)
+        // Mitgebrachte Wecker klingeln schon auf dem anderen Gerät – hier erst, wenn der Nutzer sie einschaltet
+        summary.alarmsOff = AlarmStore.shared.switchOffForeign(keep: ownAlarms)
+        if summary.alarmsOff > 0 { MacAlarms.shared.adoptedCount = summary.alarmsOff }
+        MacAlarms.shared.reloaded()
+        await PhoneAlarms.shared.restore(from: ownAlarms)
+        #endif
         #if os(iOS) && canImport(AlarmKit)
         if #available(iOS 26.0, *) { await MorningAlarmScheduler.rescheduleAll() }
         #endif

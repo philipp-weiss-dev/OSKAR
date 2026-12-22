@@ -32,6 +32,7 @@ enum Humanity {
                 s += "\nDas weißt du über dich selbst: " + facts.map(\.text).joined(separator: "; ") + "."
             }
         }
+        s += SharedHistory.systemBlock
         return s
     }
 
@@ -43,10 +44,17 @@ enum Humanity {
         if !recentOpeners.isEmpty {
             parts.append("Zuletzt begannst du mit: " + recentOpeners.suffix(3).map { "„\($0)“" }.joined(separator: ", ") + " – diesmal anders")
         }
-        if let t = dueThread() {
+        if QuietCompany.shared.isActive {
+            // Stille Gesellschaft: keine Nachfragen, keine Bemerkungen – nur knapp antworten
+            parts.append(QuietCompany.contextNote)
+        } else if let r = SharedHistory.recallNote(for: ToolBox.currentRequest) {
+            parts.append(r)
+        } else if let t = dueThread() {
             parts.append("Offener Faden: Der Nutzer hatte am \(t.mentioned.formatted(date: .abbreviated, time: .omitted)) erwähnt: „\(t.text)“. Wenn es gerade passt (nicht mitten in einer Aufgabe), frag am Ende kurz und beiläufig nach, wie es war – nur dieses eine Mal")
         } else if let h = habitNote() {
             parts.append(h)
+        } else if let m = SharedHistory.impulse(for: ToolBox.currentRequest) {
+            parts.append(m)
         }
         return parts.isEmpty ? "" : " " + parts.joined(separator: ". ") + "."
     }

@@ -19,6 +19,16 @@ enum Safety {
         "com.apple.FaceTime", "com.readdle.smartemail-Mac", "it.bloop.airmail2", "com.google.Chrome", "com.apple.Safari",
     ]
 
+    /// Geht `send_message` mit diesem app-Wert über iMessage? Einzige Stelle, die das entscheidet –
+    /// Vorschau, Rückfrage und Versand müssen denselben Weg nennen und nehmen.
+    nonisolated static func isIMessage(_ app: String?) -> Bool {
+        let a = (app ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.contains("whatsapp") { return false } // „WhatsApp-Nachricht“
+        return a.contains("imessage") || a.contains("nachricht") || a.contains("messages") || a == "sms"
+    }
+
+    nonisolated static func messageChannel(_ input: JSON) -> String { isIMessage(input["app"]?.string) ? "iMessage" : "WhatsApp" }
+
     // MARK: - Was der Nutzer in dieser Anfrage ausdrücklich will
 
     /// Arten unumkehrbarer Aktionen, die ein ausdrücklicher Auftrag bereits erlaubt.
@@ -146,8 +156,7 @@ enum Safety {
             return "Empfänger: Chat „\(input["chat"]?.string ?? "")“ (WhatsApp)\nReaktion \(input["emoji"]?.string ?? "") auf die Nachricht „\(clip(input["match"]?.string ?? "", 120))“"
         case "send_message":
             if input["send"]?.bool != false {
-                let app = (input["app"]?.string ?? "whatsapp").lowercased().contains("imessage") ? "iMessage" : "WhatsApp"
-                return "Empfänger: \(input["to"]?.string ?? "der offene Chat") (\(app))\nNachricht: „\(clip(input["text"]?.string ?? "", 300))“"
+                return "Empfänger: \(input["to"]?.string ?? "der offene Chat") (\(messageChannel(input)))\nNachricht: „\(clip(input["text"]?.string ?? "", 300))“"
             }
         #if os(macOS)
         case "run_shortcut":
@@ -171,10 +180,10 @@ enum Safety {
             case "menu":
                 let path = input["path"]?.string ?? ""
                 if path.contains(">") || path.contains("›"), isRisky(path), !coveredByRequest(path) {
-                    return "In \(appName(input["app"]?.string)) den Menüpunkt „\(path)“ wählen."
+                    return "In \(actionTarget(name, input)?.localizedName ?? input["app"]?.string ?? "der App") den Menüpunkt „\(path)“ wählen."
                 }
             case "set_text":
-                if input["submit"]?.bool == true, let app = frontTarget(input["app"]?.string), isMessaging(app) {
+                if input["submit"]?.bool == true, let app = actionTarget(name, input), isMessaging(app) {
                     return "In \(app.localizedName ?? "der App") Text eingeben und abschicken:\n„\(clip(input["text"]?.string ?? "", 300))“"
                 }
             default: break
@@ -185,12 +194,24 @@ enum Safety {
                !coveredByRequest(info.label + " " + info.dialog) {
                 return "In \(info.app) auf „\(info.label)“ klicken." + (info.dialog.isEmpty ? "" : "\nDialog: „\(info.dialog)“")
             }
+        case "mac_drag":
+            guard let p = ToolBox.dragPoints(input) else { return nil } // wird gar nicht erst ausgeführt
+            let a = MacUI.safetyInfo(at: p.from), b = MacUI.safetyInfo(at: p.to)
+            let words = [b?.label, b?.dialog].compactMap { $0 }.joined(separator: " ")
+            let moves = [a?.app, b?.app].contains { ["Finder", "Dock"].contains($0) }
+            // Innerhalb einer App ziehen ist harmlos – Dateien bewegen, in eine andere App ablegen oder auf ein riskantes Ziel nicht
+            if let a, let b, a.app == b.app, !moves, !isRisky(words) || coveredByRequest(words) { return nil }
+            func side(_ i: MacUI.SafetyInfo?) -> String {
+                guard let i else { return "eine nicht erkannte Stelle" }
+                return (i.label.isEmpty ? "eine Stelle ohne Namen" : "„\(clip(i.label, 80))“") + " (\(i.app))"
+            }
+            return "Mit der Maus ziehen und ablegen.\nVon: \(side(a))\nNach: \(side(b))"
         case "mac_key":
             let combo = (input["combo"]?.string ?? "").lowercased().replacingOccurrences(of: " ", with: "")
             let mods = Set(combo.split(separator: "+").dropLast().map(String.init))
             let key = combo.split(separator: "+").last.map(String.init) ?? ""
             let cmd = mods.contains("cmd") || mods.contains("command")
-            let front = frontTarget(nil)
+            let front = actionTarget(name, input)
             let appText = front?.localizedName ?? "der vordersten App"
             if cmd, ["delete", "backspace"].contains(key) {
                 return "In \(appText) „\(combo)“ drücken – das löscht bzw. verschiebt in den Papierkorb."
@@ -203,7 +224,7 @@ enum Safety {
             }
         case "mac_type":
             let text = input["text"]?.string ?? ""
-            if text.contains("\n") || text.contains("\r"), let front = frontTarget(nil), isMessaging(front),
+            if text.contains("\n") || text.contains("\r"), let front = actionTarget(name, input), isMessaging(front),
                !MacUI.focusIsSearch(pid: front.processIdentifier) {
                 return "In \(front.localizedName ?? "der App") Text mit Zeilenumbruch tippen – das schickt ihn vermutlich ab:\n„\(clip(text, 300))“"
             }
@@ -235,13 +256,37 @@ enum Safety {
         return patterns.contains { s.range(of: $0, options: .regularExpression) != nil }
     }
 
-    private static func frontTarget(_ name: String?) -> NSRunningApplication? { try? MacUI.target(name) }
+    /// App, in der Tasten, Text oder Klick dieses Aufrufs landen – genau die nennt die Rückfrage, und genau die muss
+    /// danach wieder vorne sein. Folgt der Auswahl in `ToolBox.perform`. nil = kein solcher Aufruf oder keine App.
+    static func actionTarget(_ name: String, _ input: JSON) -> NSRunningApplication? {
+        switch name {
+        case "mac_type": return try? MacUI.target(nil)
+        case "mac_key":
+            if let app = ToolBox.inferredApp(), let hit = try? MacUI.target(app) { return hit }
+            return try? MacUI.target(nil)
+        case "mac_ui":
+            let ref = input["ref"]?.int ?? Int(input["ref"]?.string ?? "") ?? 0
+            switch input["action"]?.string ?? "" {
+            case "press": return listedApp
+            case "set_text" where ref > 0: return listedApp
+            case "set_text", "menu": return try? MacUI.target(input["app"]?.string ?? ToolBox.inferredApp())
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
+    /// App der letzten Fensterliste (Ziel von press/set_text über die Nummer).
+    private static var listedApp: NSRunningApplication? {
+        let name = MacUI.targetAppName()
+        let hits = NSWorkspace.shared.runningApplications.filter { $0.localizedName == name }
+        return hits.first { $0.activationPolicy == .regular } ?? hits.first
+    }
 
     private static func isMessaging(_ app: NSRunningApplication) -> Bool {
         messagingApps.contains(app.bundleIdentifier ?? "")
     }
 
-    private static func appName(_ name: String?) -> String { frontTarget(name)?.localizedName ?? name ?? "der App" }
     #endif
 
     private static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + " …" : s }

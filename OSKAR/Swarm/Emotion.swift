@@ -168,6 +168,8 @@ struct EmotionText {
     var plain = ""
     /// Emotion ab UTF-16-Position in `plain`.
     var marks: [(offset: Int, emotion: Emotion)] = []
+    /// „[unsicher]“ / „[sicher]“ ab UTF-16-Position in `plain` (gilt für den Satz dort, siehe `Certainty`).
+    var certainty: [(offset: Int, value: Certainty)] = []
     /// Abschnitte für die Chat-Anzeige: Emotion (falls an dieser Stelle markiert) + folgender Text.
     var segments: [(emotion: Emotion?, text: String)] = []
 
@@ -197,6 +199,11 @@ struct EmotionText {
         }
         for m in Self.regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
             appendText(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+            if let c = Certainty.from(tag: ns.substring(with: m.range(at: 1))) {
+                certainty.append(((plain as NSString).length, c))
+                cursor = m.range.location + m.range.length
+                continue
+            }
             guard let e = Emotion.from(tag: ns.substring(with: m.range(at: 1))) else {
                 cursor = m.range.location + m.range.length // unbekannte Anweisung: einfach weglassen
                 continue

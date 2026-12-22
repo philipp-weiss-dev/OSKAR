@@ -5,9 +5,28 @@ import simd
 /// und additiv geblendet, damit sich überlagernde Partikel zu Licht verdichten.
 struct SwarmView: View {
     var signal: SwarmSignal = .shared
-    @State private var engine = SwarmEngine()
+    /// Die Engine (560 Partikel) nur einmal bauen: `@State var engine = SwarmEngine()` würde sie bei jedem Neuaufbau
+    /// der Elternansicht neu erzeugen und gleich wieder verwerfen – z. B. bei jeder Reglerbewegung.
+    /// Kleine Vorschau (Einstellungen): wenige Partikel, 24 Bilder/s, verbraucht keine Gesten und keinen Pegel –
+    /// und der große Schwarm dahinter pausiert so lange.
+    var preview = false
+    /// Winzig und ohne Hintergrund (Eckfenster der Computersteuerung): läuft neben dem großen Schwarm her, zeigt dieselben
+    /// Zustände und Figuren, nimmt ihm aber weder Gesten noch Pegel weg. Wenige Partikel, 30 Bilder/s.
+    var compact = false
+    @MainActor private static var lastMainFrame = Date.distantPast
+    @State private var box = EngineBox()
+    /// Große Ansicht: Läuft gerade eine Vorschau, pausiert sie ganz (sie ist ohnehin verdeckt).
+    @State private var throttled = SwarmView.previews > 0
+    private var engine: SwarmEngine { box.engine(preview ? 120 : compact ? 200 : 560) }
+
+    @MainActor static var previews = 0 {
+        didSet { NotificationCenter.default.post(name: .swarmPreviewsChanged, object: nil) }
+    }
+
+    private var interval: Double { preview ? 1.0 / 24 : compact ? 1.0 / 30 : 0 }
+
     var body: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: interval == 0 ? nil : interval, paused: !preview && !compact && throttled)) { timeline in
             Canvas(rendersAsynchronously: false) { ctx, size in
                 let now = timeline.date
                 let dt = engine.lastFrame.map { now.timeIntervalSince($0) } ?? 1.0 / 60
@@ -18,12 +37,24 @@ struct SwarmView: View {
                 let next = cur.mix(target, min(1, dt * 2.5))
                 engine.shownColor = abs(next.r - target.r) + abs(next.g - target.g) + abs(next.b - target.b) < 0.003 ? target : next
 
-                // Pegel klingt von selbst ab (Wort-Impulse beim Sprechen)
-                signal.level *= Float(exp(-dt * 3))
+                // Pegel klingt von selbst ab (Wort-Impulse beim Sprechen) – während einer Vorschau pausiert die große Ansicht,
+                // dann übernimmt die Vorschau das (nie beide zugleich, sonst klänge er doppelt so schnell ab)
+                // Der kleine Schwarm im Eckfenster nur, wenn der große gerade nicht läuft (verdeckt, minimiert)
+                if !compact || now.timeIntervalSince(Self.lastMainFrame) > 0.5 { signal.level *= Float(exp(-dt * 3)) }
+                if !compact, !preview { Self.lastMainFrame = now }
                 // Abschnitt des laufenden Songs (kann an einem Drop kurz einen Gefühls-Akzent setzen → vor der Emotion lesen)
-                let music = signal.musicFrame()
-                let cues = SwarmEngine.Cues(gestures: signal.takeGestures(), look: signal.currentLook, face: signal.currentFace,
+                let music = compact ? nil : signal.musicFrame()
+                var cues = SwarmEngine.Cues(gestures: preview || compact ? [] : signal.takeGestures(), look: signal.currentLook, face: signal.currentFace,
                                             pitch: signal.pitch, stress: signal.stress, baseline: signal.baseline)
+                // Figuren, Gewissheit und Fortfliegen zeigt nur der große Schwarm – die Vorschau bleibt eine ruhige Kugel
+                if !preview {
+                    cues.now = Date()
+                    cues.figure = signal.currentFigure(at: cues.now)
+                    cues.certainty = signal.certainty(at: cues.now)
+                    if !compact { cues.presence = signal.currentPresence(at: cues.now) }
+                    let unit = max(1, Float(min(size.width, size.height)) * 0.30)
+                    engine.viewExtent = SIMD2(Float(size.width), Float(size.height)) / (2 * unit)
+                }
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
                             music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat, cues: cues)
                 draw(&ctx, size: size)
@@ -31,7 +62,12 @@ struct SwarmView: View {
                 GlowSprite(palette: palette).tag(0)
             }
         }
-        .background(Color.black)
+        .background(compact ? Color.clear : Color.black)
+        .onAppear { if preview { SwarmView.previews += 1 } }
+        .onDisappear { if preview { SwarmView.previews = max(0, SwarmView.previews - 1) } }
+        .onReceive(NotificationCenter.default.publisher(for: .swarmPreviewsChanged)) { _ in
+            if !preview { throttled = SwarmView.previews > 0 }
+        }
         .accessibilityLabel("OSKAR")
         .accessibilityValue(signal.mode.rawValue)
     }
@@ -49,6 +85,13 @@ struct SwarmView: View {
         let focal: Float = 3.0
         let think = engine.weight(.thinking)
         let speak = engine.weight(.speaking)
+        // Steht eine Figur, werden Lichtkern und Glühen kleiner, damit die Linien klar bleiben
+        let figure = engine.figureAmount
+        let fineGlow = compact ? 2.6 : min(15, max(5, scale * 0.075))
+        // Glühen und Punkte sind für die große Ansicht bemessen
+        let shrink: Float = compact ? 0.3 : 1
+        let veil = Double(engine.veil)
+        let visible = CGRect(origin: .zero, size: size)
 
         // Zentraler Lichtkern – rückt leicht in Blickrichtung, atmet mit dem Körper
         let look = engine.gazeOnScreen
@@ -56,6 +99,7 @@ struct SwarmView: View {
                                  y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift) * scale))
         let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor)
         let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost)
+            * Double((1 - 0.65 * figure) * (0.7 + 0.3 * engine.certainty) * engine.presence)
         let coreTint = Color(red: pal.core.r * Double(ft.x), green: pal.core.g * Double(ft.y), blue: pal.core.b * Double(ft.z))
         ctx.fill(Path(ellipseIn: CGRect(x: coreCenter.x - coreR, y: coreCenter.y - coreR, width: coreR * 2, height: coreR * 2)),
                  with: .radialGradient(Gradient(colors: [coreTint.opacity(coreAlpha), .clear]),
@@ -81,12 +125,15 @@ struct SwarmView: View {
             let depth = (z2 + 1.3) / 2.6 // 0 hinten … 1 vorne
             let b = max(0.05, min(1.6, p.brightness)) * (0.35 + 0.65 * depth)
 
-            let glow = CGFloat((15 + 10 * speak) * persp * (0.6 + b * 0.5))
-            ctx.opacity = Double(b) * 0.8
+            let wide = (15 + 10 * speak) * shrink
+            let glow = CGFloat((wide + (fineGlow - wide) * figure) * persp * (0.6 + b * 0.5))
+            // Aus dem Bild geflogen → nichts zu zeichnen
+            guard visible.insetBy(dx: -glow, dy: -glow).contains(CGPoint(x: sx, y: syP)) else { continue }
+            ctx.opacity = Double(b) * 0.8 * veil
             ctx.draw(sprite, in: CGRect(x: sx - glow, y: syP - glow, width: glow * 2, height: glow * 2))
 
-            let dot = CGFloat(1.1 * persp * (0.7 + b * 0.4))
-            ctx.opacity = Double(min(1, b))
+            let dot = CGFloat((compact ? 0.62 : 1.1) * persp * (0.7 + b * 0.4))
+            ctx.opacity = Double(min(1, b)) * veil
             ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(coreColor))
         }
         }
@@ -144,3 +191,54 @@ private struct SwarmPreview: View {
         .preferredColorScheme(.dark)
     }
 }
+
+
+private final class EngineBox {
+    private var made: SwarmEngine?
+    func engine(_ count: Int) -> SwarmEngine {
+        if let made { return made }
+        let e = SwarmEngine(count: count)
+        made = e
+        return e
+    }
+}
+
+extension Notification.Name {
+    static let swarmPreviewsChanged = Notification.Name("OSKAR.swarmPreviewsChanged")
+}
+
+/// Schwarm in einer eigenen Hosting-Ansicht: Seine 24–60 Bilder pro Sekunde laufen dann in einem eigenen SwiftUI-Graphen
+/// und stoßen nicht bei jedem Bild die ganze umgebende Seite neu an (Formulare, Texte, Regler) – sonst ruckelt etwa
+/// die Persönlichkeits-Seite samt Scrollen.
+struct IsolatedSwarmView: View {
+    var preview = false
+    var compact = false
+    var body: some View {
+        IsolatedHost(preview: preview, compact: compact)
+    }
+}
+
+#if os(macOS)
+private struct IsolatedHost: NSViewRepresentable {
+    let preview: Bool
+    let compact: Bool
+    func makeNSView(context: Context) -> NSHostingView<SwarmView> {
+        let v = NSHostingView(rootView: SwarmView(preview: preview, compact: compact))
+        v.sizingOptions = []
+        return v
+    }
+    func updateNSView(_ nsView: NSHostingView<SwarmView>, context: Context) {}
+}
+#else
+private struct IsolatedHost: UIViewControllerRepresentable {
+    let preview: Bool
+    let compact: Bool
+    func makeUIViewController(context: Context) -> UIHostingController<SwarmView> {
+        let c = UIHostingController(rootView: SwarmView(preview: preview, compact: compact))
+        c.view.backgroundColor = .clear
+        c.sizingOptions = []
+        return c
+    }
+    func updateUIViewController(_ c: UIHostingController<SwarmView>, context: Context) {}
+}
+#endif

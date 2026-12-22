@@ -11,6 +11,10 @@ enum MacUI {
     /// Elemente der letzten Beschreibung; Index = Nummer in der Liste.
     private static var refs: [AXUIElement] = []
     private static var refApp: pid_t = 0
+    /// Rolle und Name jedes Elements beim Auflisten – damit gebündelte Schritte nie ein inzwischen anderes Element treffen.
+    private static var refNames: [String] = []
+    /// Zählt hoch, sobald die Nummern neu vergeben werden.
+    private(set) static var listVersion = 0
 
     private static let maxElements = 350
     /// Web-/Electron-Apps verschachteln sehr tief (OpenVPN Connect: „Connect“ auf Ebene ~50). Die Anzahl begrenzt ohnehin maxElements.
@@ -26,7 +30,7 @@ enum MacUI {
         AXUIElementSetMessagingTimeout(axApp, 2)
         enableFullTree(axApp, pid: app.processIdentifier)
 
-        refs = []; refApp = app.processIdentifier
+        refs = []; refNames = []; listVersion += 1; refApp = app.processIdentifier
         var lines: [String] = []
         // Nur echte Fenster: Manche Electron-Apps (Termius) melden ohne offenes Fenster sich selbst als „Fenster“.
         var windows: [AXUIElement] = ((attr(axApp, kAXWindowsAttribute) as [AXUIElement]?) ?? []).filter { isRealWindow($0) }
@@ -80,6 +84,7 @@ enum MacUI {
             }
             for k in (attr(x, kAXChildrenAttribute) as [AXUIElement]?) ?? [] { walk(k, d + 1) }
         }
+        showTap(e)
         let app = AXUIElementCreateApplication(pid)
         // Sobald das Menü Einträge zeigt, weiter – höchstens 600 ms warten.
         let deadline = ContinuousClock.now + .milliseconds(600)
@@ -89,7 +94,7 @@ enum MacUI {
             for c in (attr(app, kAXChildrenAttribute) as [AXUIElement]?) ?? [] where (string(c, kAXRoleAttribute) ?? "") != "AXMenuBar" { walk(c, 0) }
         } while items.isEmpty && ContinuousClock.now < deadline
         guard !items.isEmpty else { return "Kontextmenü geöffnet, aber keine Einträge lesbar. Mit Escape schließen." }
-        refs = items; refApp = pid
+        refs = items; refNames = []; listVersion += 1; refApp = pid
         let lines = items.enumerated().map { "[\($0.offset + 1)] \(string($0.element, kAXTitleAttribute) ?? "")" }
         return "Kontextmenü (wähle mit press und der Nummer, Escape schließt):\n" + lines.joined(separator: "\n")
     }
@@ -105,13 +110,34 @@ enum MacUI {
         return texts.isEmpty ? "(Kein Text in Element \(ref).)" : String(texts.joined(separator: "\n").prefix(20000))
     }
 
+    /// Ist Element `ref` noch das, was in der Liste stand? (Listen verwenden Zeilen wieder, Fenster bauen sich um.)
+    static func isUnchanged(_ ref: Int) -> Bool {
+        guard ref >= 1, ref <= refs.count else { return false }
+        guard ref <= refNames.count else { return true }
+        return identity(refs[ref - 1]) == refNames[ref - 1]
+    }
+
+    private static func identity(_ e: AXUIElement) -> String {
+        let a = attrs(e, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+        let role = a.string(kAXRoleAttribute) ?? ""
+        var name = [a.string(kAXTitleAttribute), a.string(kAXDescriptionAttribute)].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        // Zeilen und unbenannte Tasten erkennt man nur am Text darin
+        if name.isEmpty, contentNamed.contains(role) {
+            var t: [String] = []; collectText(e, depth: 0, into: &t, limit: 3); name = t.joined(separator: " ")
+        }
+        return role + "|" + name
+    }
+    private static let contentNamed: Set<String> = ["AXRow", "AXCell", "AXButton", "AXLink", "AXMenuButton", "AXPopUpButton"]
+
     // MARK: - Handeln
 
     /// Drückt ein Element und prüft, ob sich danach etwas im Fenster ändert. Viele Web-/Electron-Apps melden
     /// AXPress als erfolgreich, tun aber nichts – dann wird zusätzlich echt geklickt.
     static func press(_ ref: Int, double: Bool = false) async throws -> String {
         let e = try element(ref)
+        if let c = center(of: e) { try await SwarmOverlay.shared.reach(c) }
         let before = fingerprint()
+        let valueBefore = toggleValue(e)
         if double {
             // Doppelklick öffnet bzw. verbindet in vielen Apps (Termius-Host, Finder-Datei, Listeneintrag)
             activateTargetApp()
@@ -120,7 +146,9 @@ enum MacUI {
             return try await waitForChange(from: before, timeout: 700) ? "Element \(ref) doppelt angeklickt." : "Element \(ref) doppelt angeklickt, aber nichts hat sich geändert."
         }
         let first = try pressOnce(e, ref)
-        if try await waitForChange(from: before, timeout: 450) { return first }
+        // Häkchen und Schalter ändern nur ihren eigenen Wert, keinen Text. Ohne diese Prüfung gälte das als „nichts passiert“
+        // und der Klick zur Sicherheit würde sie gleich wieder zurückschalten.
+        if try await waitForChange(from: before, timeout: 450, or: { valueBefore != nil && toggleValue(e) != valueBefore }) { return first }
         if let c = center(of: e) {
             try MacControl.click(screenPoint: c)
             if try await waitForChange(from: before, timeout: 450) { return "Element \(ref) angeklickt." }
@@ -128,19 +156,70 @@ enum MacUI {
         return "Element \(ref) ausgelöst, aber im Fenster hat sich nichts geändert. Vermutlich nicht klickbar – nimm ein anderes Element, return oder ein Tastenkürzel."
     }
 
+    private static func toggleValue(_ e: AXUIElement) -> NSNumber? {
+        let a = attrs(e, [kAXRoleAttribute, kAXValueAttribute])
+        guard ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXDisclosureTriangle"].contains(a.string(kAXRoleAttribute) ?? "") else { return nil }
+        return a.number(kAXValueAttribute)
+    }
+
+    /// Drücken über die Bedienungshilfen bewegt keine Maus – der Schwarm macht es sichtbar.
+    private static func showTap(_ e: AXUIElement) {
+        if let c = center(of: e) { SwarmOverlay.shared.tap(at: c) } else { SwarmOverlay.shared.tapHere() }
+    }
+
+    /// Wo gleich Text hineinläuft: Schreibmarke, sonst Anfang des Feldes; `room` = Platz bis zum rechten Rand.
+    private static func typingLine(in e: AXUIElement) -> (start: CGPoint, room: CGFloat)? {
+        guard let f = frame(of: e), f.width > 0, f.height > 0 else { return nil }
+        if let range: AXValue = attr(e, kAXSelectedTextRangeAttribute) {
+            var out: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(e, kAXBoundsForRangeParameterizedAttribute as CFString, range, &out) == .success,
+               let out, CFGetTypeID(out) == AXValueGetTypeID() {
+                var r = CGRect.zero
+                AXValueGetValue(out as! AXValue, .cgRect, &r)
+                // Manche Apps melden Unsinn – nur glauben, was im Feld liegt
+                if r.height > 0, f.insetBy(dx: -4, dy: -4).contains(CGPoint(x: r.minX, y: r.midY)) {
+                    return (CGPoint(x: r.minX, y: r.midY), max(0, f.maxX - r.minX - 8))
+                }
+            }
+        }
+        return (CGPoint(x: f.minX + 10, y: f.height < 60 ? f.midY : f.minY + 18), max(0, f.width - 20))
+    }
+
+    /// Dasselbe für das fokussierte Feld der vorderen App.
+    static func typingLine() -> (start: CGPoint, room: CGFloat)? {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.3) // nur für die Anzeige – nie lange aufhalten
+        guard let e: AXUIElement = attr(axApp, kAXFocusedUIElementAttribute) else { return nil }
+        return typingLine(in: e)
+    }
+
+    /// Vor dem Ziehen über Nummern: App der Liste nach vorne holen, damit Anfang und Ziel nicht verdeckt sind.
+    static func prepareDrag() async throws {
+        try requireAX()
+        guard let app = NSRunningApplication(processIdentifier: refApp), !app.isActive else { return }
+        app.activate()
+        try await wait(upTo: 300) { app.isActive }
+    }
+
+    /// Mittelpunkt eines Elements der letzten Liste, falls es noch da ist.
+    static func point(of ref: Int) -> CGPoint? { ref >= 1 && ref <= refs.count ? center(of: refs[ref - 1]) : nil }
+
     private static func pressOnce(_ e: AXUIElement, _ ref: Int) throws -> String {
         activateTargetApp()
         let actions: [String] = actionNames(e)
         if actions.contains(kAXPressAction), AXUIElementPerformAction(e, kAXPressAction as CFString) == .success {
+            showTap(e)
             return "Element \(ref) gedrückt."
         }
         // Zeilen in Listen/Tabellen (z. B. Notizliste) werden ausgewählt statt gedrückt.
         if isSettable(e, kAXSelectedAttribute),
            AXUIElementSetAttributeValue(e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+            showTap(e)
             return "Element \(ref) ausgewählt."
         }
         for a in [kAXConfirmAction, kAXPickAction, kAXShowMenuAction] where actions.contains(a) {
-            if AXUIElementPerformAction(e, a as CFString) == .success { return "Element \(ref) ausgelöst." }
+            if AXUIElementPerformAction(e, a as CFString) == .success { showTap(e); return "Element \(ref) ausgelöst." }
         }
         guard let center = center(of: e) else { throw err("Element \(ref) lässt sich nicht drücken.") }
         try MacControl.click(screenPoint: center)
@@ -151,6 +230,7 @@ enum MacUI {
     static func setText(_ ref: Int, _ text: String, submit: Bool, secret: Bool = false) async throws -> String {
         let e = try element(ref)
         activateTargetApp()
+        if let c = center(of: e) { try await SwarmOverlay.shared.reach(c) }
         let isSecure = (string(e, kAXSubroleAttribute) ?? "") == "AXSecureTextField"
         AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         var ok = false
@@ -159,15 +239,21 @@ enum MacUI {
             ok = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString) == .success
             if ok, let now = string(e, kAXValueAttribute), now != text { ok = false }
         }
+        if ok, let line = typingLine(in: e) {
+            // Marke steht jetzt am Ende – gestrichen wird vom Anfang des Feldes
+            let start = frame(of: e).map { CGPoint(x: $0.minX + 10, y: line.start.y) } ?? line.start
+            SwarmOverlay.shared.typing(at: start, room: max(line.room, (frame(of: e)?.width ?? 20) - 20),
+                                       characters: secret ? 10 : text.count, seconds: 0.4)
+        }
         var verified = ok
         if !ok {
             for attempt in 0..<2 {
                 if let c = center(of: e) { try MacControl.click(screenPoint: c) }
-                try await Task.sleep(for: .milliseconds(200))
+                try await wait(upTo: 200) { (attr(e, kAXFocusedAttribute) as NSNumber?)?.boolValue == true }
                 try MacControl.key("cmd+a")
                 try MacControl.key("delete")
                 try await MacControl.typeSlowly(text)
-                try await Task.sleep(for: .milliseconds(200))
+                try await wait(upTo: 200) { !isSecure && string(e, kAXValueAttribute) == text }
                 // Nachprüfen: sichtbarer Text bzw. bei Passwortfeldern die Zeichenzahl
                 if isSecure {
                     let count: Int? = attr(e, kAXNumberOfCharactersAttribute) ?? string(e, kAXValueAttribute)?.count
@@ -207,7 +293,7 @@ enum MacUI {
         let app = try target(name)
         if !app.isActive {
             app.activate()
-            try await Task.sleep(for: .milliseconds(200))
+            try await wait(upTo: 200) { app.isActive }
         }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 2)
@@ -226,6 +312,11 @@ enum MacUI {
             }
             trail.append(hit.title)
             let isLast = i == wanted.count - 1
+            // Das Menü klappt beim Auswählen nicht sichtbar auf – der Schwarm zeigt wenigstens, in welchem Menü es passiert
+            if i == 0, wanted.count > 1, let c = center(of: hit.element) {
+                try await SwarmOverlay.shared.reach(c)
+                SwarmOverlay.shared.tap(at: c)
+            }
             if isLast && (i > 0 || wanted.count > 1) {
                 guard AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success else {
                     throw err("„\(trail.joined(separator: " > "))“ ist gerade nicht verfügbar.")
@@ -253,7 +344,7 @@ enum MacUI {
         guard let focused: AXUIElement = attr(axApp, kAXFocusedUIElementAttribute) else {
             throw err("Kein Eingabefeld fokussiert – gib die Nummer (ref) des Felds aus der Fensterliste an.")
         }
-        if refApp != app.processIdentifier { refs = []; refApp = app.processIdentifier }
+        if refApp != app.processIdentifier { refs = []; refNames = []; listVersion += 1; refApp = app.processIdentifier }
         refs.append(focused)
         return refs.count
     }
@@ -284,10 +375,29 @@ enum MacUI {
     static func safetyInfo(at point: CGPoint) -> SafetyInfo? {
         let system = AXUIElementCreateSystemWide()
         var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success, let hit else { return nil }
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success, var hit else { return nil }
         var pid: pid_t = 0
         AXUIElementGetPid(hit, &pid)
+        // Falls doch der Schwarm getroffen wurde: das Fenster darunter fragen
+        if pid == ProcessInfo.processInfo.processIdentifier, let below = pidBelowSwarm(at: point), below != pid {
+            var under: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(below), Float(point.x), Float(point.y), &under) == .success,
+                  let under else { return nil }
+            hit = under; pid = below
+        }
         return safetyInfo(hit, pid: pid)
+    }
+
+    private static func pidBelowSwarm(at p: CGPoint) -> pid_t? {
+        let skip = SwarmOverlay.shared.windowNumbers
+        guard !skip.isEmpty else { return nil }
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in info {
+            guard let n = w[kCGWindowNumber as String] as? Int, !skip.contains(n), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b), r.contains(p) else { continue }
+            return w[kCGWindowOwnerPID as String] as? pid_t
+        }
+        return nil
     }
 
     private static func safetyInfo(_ e: AXUIElement, pid: pid_t) -> SafetyInfo {
@@ -332,23 +442,24 @@ enum MacUI {
 
     private static func walk(_ e: AXUIElement, depth: Int, into lines: inout [String]) {
         guard depth < maxDepth, refs.count < maxElements else { return }
-        let role = string(e, kAXRoleAttribute) ?? ""
+        let a = attrs(e, [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXVisibleChildrenAttribute])
+        let role = a.string(kAXRoleAttribute) ?? ""
         if skipRoles.contains(role) { return }
         // Ausgeblendete Bereiche (eingeklappte Seitenmenüs, Elemente außerhalb des Fensters) nicht listen –
         // sonst „sieht“ das Modell Menüs, die gar nicht da sind, und übersieht die echten Knöpfe.
-        if depth > 0, let f = frame(of: e) {
+        if depth > 0, let f = a.frame {
             // Eingeklappt (1 px breit/hoch, z. B. zugeklapptes Seitenmenü) oder außerhalb des Fensters → unsichtbar
             if (f.width <= 2 || f.height <= 2) && role != "AXStaticText" { return }
             if let wf = windowFrame, f.width > 0, f.height > 0, !wf.insetBy(dx: -2, dy: -2).intersects(f) { return }
         }
-        let subrole = string(e, kAXSubroleAttribute) ?? ""
-        let children: [AXUIElement] = attr(e, kAXVisibleChildrenAttribute) ?? attr(e, kAXChildrenAttribute) ?? []
+        let subrole = a.string(kAXSubroleAttribute) ?? ""
 
         if numbered.contains(role) || (role != "AXGroup" && actionNames(e).contains(kAXPressAction)) {
             let label = describe(e, role: role, subrole: subrole)
             // Reine Texte ohne Inhalt und Zellen, deren Text ohnehin als Kind kommt, überspringen.
             if !(label.isEmpty && (role == "AXStaticText" || role == "AXCell")) {
                 refs.append(e)
+                refNames.append(identity(e))
                 let indent = String(repeating: " ", count: min(depth, 12))
                 let name = roleNames[role] ?? role.replacingOccurrences(of: "AX", with: "")
                 lines.append("\(indent)[\(refs.count)] \(name)\(label.isEmpty ? "" : " \(label)")")
@@ -356,21 +467,23 @@ enum MacUI {
             // Bei Textbereichen ist der Inhalt im Wert – Kinder (einzelne Zeilen) nicht noch einmal listen.
             if ["AXTextArea", "AXTextField", "AXSearchField", "AXStaticText", "AXComboBox"].contains(role) { return }
         }
+        let children = a.elements(kAXVisibleChildrenAttribute) ?? attr(e, kAXChildrenAttribute) ?? []
         for c in children { walk(c, depth: depth + 1, into: &lines) }
     }
 
     private static func describe(_ e: AXUIElement, role: String, subrole: String) -> String {
         var bits: [String] = []
-        let title = string(e, kAXTitleAttribute) ?? ""
-        let desc = string(e, kAXDescriptionAttribute) ?? ""
-        let help = string(e, kAXHelpAttribute) ?? ""
-        let placeholder = string(e, kAXPlaceholderValueAttribute) ?? ""
+        let a = attrs(e, [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute,
+                          kAXValueAttribute, kAXSelectedAttribute, kAXEnabledAttribute, kAXFocusedAttribute])
+        let title = a.string(kAXTitleAttribute) ?? ""
+        let desc = a.string(kAXDescriptionAttribute) ?? ""
+        let help = a.string(kAXHelpAttribute) ?? ""
+        let placeholder = a.string(kAXPlaceholderValueAttribute) ?? ""
         let name = [title, desc].first { !$0.isEmpty } ?? (help.isEmpty ? "" : help)
         if !name.isEmpty { bits.append("„\(clip(name, 80))“") }
         if !placeholder.isEmpty && name.isEmpty { bits.append("(Platzhalter „\(clip(placeholder, 60))“)") }
 
-        var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(e, kAXValueAttribute as CFString, &value) == .success, let value {
+        if let value = a.values[kAXValueAttribute] {
             if let s = value as? String, !s.isEmpty {
                 let limit = role == "AXTextArea" ? 1500 : 200
                 bits.append(role == "AXStaticText" && name.isEmpty ? clip(s, limit) : "= „\(clip(s, limit))“")
@@ -394,21 +507,21 @@ enum MacUI {
             var texts: [String] = []
             collectText(e, depth: 0, into: &texts, limit: 4)
             if !texts.isEmpty { bits.append(clip(texts.joined(separator: " · "), 160)) }
-            if (attr(e, kAXSelectedAttribute) as NSNumber?)?.boolValue == true { bits.append("(ausgewählt)") }
+            if a.number(kAXSelectedAttribute)?.boolValue == true { bits.append("(ausgewählt)") }
         }
-        if let enabled: NSNumber = attr(e, kAXEnabledAttribute), !enabled.boolValue { bits.append("(inaktiv)") }
-        if (attr(e, kAXFocusedAttribute) as NSNumber?)?.boolValue == true { bits.append("(fokussiert)") }
+        if let enabled = a.number(kAXEnabledAttribute), !enabled.boolValue { bits.append("(inaktiv)") }
+        if a.number(kAXFocusedAttribute)?.boolValue == true { bits.append("(fokussiert)") }
         return bits.joined(separator: " ")
     }
 
     private static func collectText(_ e: AXUIElement, depth: Int, into texts: inout [String], limit: Int = 400) {
         guard depth < maxDepth, texts.count < limit else { return }
-        if let role = string(e, kAXRoleAttribute), ["AXStaticText", "AXTextArea", "AXTextField"].contains(role),
-           let v = string(e, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+        let a = attrs(e, [kAXRoleAttribute, kAXValueAttribute, kAXChildrenAttribute])
+        if let role = a.string(kAXRoleAttribute), ["AXStaticText", "AXTextArea", "AXTextField"].contains(role),
+           let v = a.string(kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
             texts.append(v); return
         }
-        let children: [AXUIElement] = attr(e, kAXChildrenAttribute) ?? []
-        for c in children { collectText(c, depth: depth + 1, into: &texts, limit: limit) }
+        for c in a.elements(kAXChildrenAttribute) ?? [] { collectText(c, depth: depth + 1, into: &texts, limit: limit) }
     }
 
     private struct MenuItem { let element: AXUIElement; let title: String; let enabled: Bool; let hasSubmenu: Bool; let shortcut: String }
@@ -502,14 +615,20 @@ enum MacUI {
     // MARK: - Warten auf Wirkung
 
     /// Wartet, bis sich das Fenster gegenüber `before` ändert – höchstens `timeout` ms. Statt fest zu schlafen
-    /// wird alle 50 ms nachgesehen; reagiert die App sofort, geht es sofort weiter.
-    static func waitForChange(from before: String, timeout: Int, pid: pid_t? = nil) async throws -> Bool {
+    /// wird alle 25 ms nachgesehen; reagiert die App sofort, geht es sofort weiter.
+    static func waitForChange(from before: String, timeout: Int, pid: pid_t? = nil, or changed: () -> Bool = { false }) async throws -> Bool {
         let deadline = ContinuousClock.now + .milliseconds(timeout)
         repeat {
-            try await Task.sleep(for: .milliseconds(50))
-            if fingerprint(pid: pid ?? refApp) != before { return true }
+            try await Task.sleep(for: .milliseconds(25))
+            if changed() || fingerprint(pid: pid ?? refApp) != before { return true }
         } while ContinuousClock.now < deadline
         return false
+    }
+
+    /// Wartet, bis `ready` zutrifft – höchstens `ms`.
+    static func wait(upTo ms: Int, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .milliseconds(ms)
+        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
     }
 
     /// Fingerabdruck des Fensters einer App (Name oder – ohne – die vordere fremde App); leer, wenn nicht lesbar.
@@ -579,6 +698,43 @@ enum MacUI {
         return refs[ref - 1]
     }
 
+    /// Mehrere Attribute eines Elements aus einer einzigen Anfrage. Jede Anfrage ist ein Sprung in den anderen Prozess –
+    /// einzeln abgefragt dauerte das Lesen großer Fenster ein Vielfaches.
+    private struct Attributes {
+        var values: [String: CFTypeRef] = [:]
+        func string(_ n: String) -> String? { (values[n] as? String) ?? (values[n] as? NSAttributedString)?.string }
+        func number(_ n: String) -> NSNumber? { values[n] as? NSNumber }
+        func elements(_ n: String) -> [AXUIElement]? { values[n] as? [AXUIElement] }
+        var frame: CGRect? {
+            guard let pv = values[kAXPositionAttribute], let sv = values[kAXSizeAttribute],
+                  CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+            var p = CGPoint.zero, s = CGSize.zero
+            guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &s) else { return nil }
+            return CGRect(origin: p, size: s)
+        }
+    }
+
+    private static func attrs(_ e: AXUIElement, _ names: [String]) -> Attributes {
+        var out = Attributes()
+        var raw: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(e, names as CFArray, AXCopyMultipleAttributeOptions(), &raw) == .success,
+           let list = raw as [AnyObject]?, list.count == names.count {
+            for (n, v) in zip(names, list) {
+                // Fehlende Attribute kommen als AXValue vom Typ „Fehler“ zurück
+                if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { continue }
+                if CFGetTypeID(v) == CFNullGetTypeID() { continue }
+                out.values[n] = v
+            }
+            return out
+        }
+        // Manche Apps beantworten die Sammelanfrage nicht → einzeln
+        for n in names {
+            var v: CFTypeRef?
+            if AXUIElementCopyAttributeValue(e, n as CFString, &v) == .success, let v { out.values[n] = v }
+        }
+        return out
+    }
+
     private static func attr<T>(_ e: AXUIElement, _ name: String) -> T? {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success else { return nil }
@@ -606,15 +762,8 @@ enum MacUI {
 
     /// Mittelpunkt in globalen Bildschirmkoordinaten (Ursprung oben links, wie CGEvent).
     private static func center(of e: AXUIElement) -> CGPoint? {
-        var pv: CFTypeRef?, sv: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &pv) == .success,
-              AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &sv) == .success,
-              let pv, let sv, CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
-        var p = CGPoint.zero, s = CGSize.zero
-        AXValueGetValue(pv as! AXValue, .cgPoint, &p)
-        AXValueGetValue(sv as! AXValue, .cgSize, &s)
-        guard s.width > 0, s.height > 0 else { return nil }
-        return CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
+        guard let f = frame(of: e), f.width > 0, f.height > 0 else { return nil }
+        return CGPoint(x: f.midX, y: f.midY)
     }
 
     private static func requireAX() throws {

@@ -16,7 +16,7 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 
 > **English summary:** OSKAR is a native SwiftUI personal assistant for iPhone, iPad and Mac. It routes between
 > Apple Intelligence (on-device), the KIT KI-Toolbox and Claude, speaks with an offline German voice (Thorsten/Piper),
-> runs a morning briefing with AlarmKit alarms and a "SafeWake" get-up check, controls Spotify and other apps,
+> runs a morning briefing with alarms (AlarmKit on iOS, its own on the Mac) and a "SafeWake" get-up check, controls Spotify and other apps,
 > has its own browser, and supports silent speech (lip reading) – trained phrases, English free reading fully
 > on-device (Auto-AVSR → Core ML) and German via a local MultiVSR server. UI and docs are German.
 > Source-available under the PolyForm Noncommercial License 1.0.0.
@@ -37,11 +37,11 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 
 | Bereich | Was OSKAR kann |
 |---|---|
-| **Drei Gehirne** | Apple Intelligence (auf dem Gerät, offline), KIT KI-Toolbox (OpenAI-kompatibel) und Claude. „Automatisch“ probiert lokal → KIT → Claude und springt bei Ausfall weiter. Alle teilen dieselben Werkzeuge. |
+| **Drei Gehirne** | Apple Intelligence (auf dem Gerät, offline; am Mac wahlweise Qwen3.5 4B), KIT KI-Toolbox (OpenAI-kompatibel) und Claude. „Automatisch“ probiert lokal → KIT → Claude und springt bei Ausfall weiter. Alle teilen dieselben Werkzeuge. |
 | **Stimme** | Spracherkennung auf dem Gerät; Antworten mit der Offline-Stimme **Thorsten** (Piper via sherpa-onnx) oder Apple-Stimmen. Satzweises Streaming, Aussprache-Wörterbuch mit Lautschrift (`[IPA]`), korrekte Daten, Uhrzeiten und Abkürzungen. Spricht weiter, wenn er eine andere App öffnet. |
 | **Schwarm** | 3D-Partikelschwarm als Gesicht: reagiert auf Zuhören, Denken, Sprechen, Emotionen – und auf Musik (Stimmungsmix der Emotionen, im Takt des Songs). |
-| **Morning Briefing** | Mehrere AlarmKit-Wecker (Uhrzeit, Datum, Wiederholung, Klingelton pro Runde). Danach erzählt OSKAR Termine („in 40 Minuten“), wann du losmusst, Wetter mit Kleidungstipp, Erinnerungen – mit Faktenprüfung gegen Halluzinationen – und startet Musik (passend zum Tag oder fester Song/Playlist). |
-| **SafeWake** | Prüft pro Wecker nach einstellbarer Zeit Schritte, Gehen, Entsperren, Ladekabel und Handylage. Nicht aufgestanden → Nachwecker. Aufgestanden → Mitteilung. Signale einzeln abschaltbar. |
+| **Morning Briefing** | Mehrere Wecker und Timer – auf iPhone und iPad über AlarmKit, auf dem Mac klingelt OSKAR selbst (Uhrzeit, Datum, Wiederholung, Klingelton pro Runde). Danach erzählt OSKAR Termine („in 40 Minuten“), wann du losmusst, Wetter mit Kleidungstipp, Erinnerungen – mit Faktenprüfung gegen Halluzinationen – und startet Musik (passend zum Tag oder fester Song/Playlist). |
+| **SafeWake** | Prüft pro Wecker nach einstellbarer Zeit Schritte, Gehen, Entsperren, Ladekabel und Handylage. Nicht aufgestanden → Nachwecker. Aufgestanden → Mitteilung. Signale einzeln abschaltbar. Auf dem Mac zählt, ob du Tastatur oder Maus benutzt. |
 | **Sprachsteuerung** | Wecker anlegen, ändern, löschen, SafeWake schalten, Nachwecker stoppen, Musik steuern – mit schnellen Direktwegen ohne Modellaufruf. |
 | **Apps & Orte** | Orte in der Nähe suchen (MapKit) und auf der Karte zeigen, Navigation (Apple Karten, Google Maps, Waze), WhatsApp, Telefon, Uber … Welche App für welche Aktion genutzt wird, ist einstellbar. |
 | **Browser** | Eigener, bildschirmfüllender Browser, den OSKAR selbst bedienen kann, wenn eine Aufgabe es braucht. |
@@ -52,7 +52,7 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 
 ## Schnellstart
 
-**Voraussetzungen:** Xcode 26, iOS/iPadOS 18+ bzw. macOS 15+. AlarmKit und Apple Intelligence brauchen iOS 26.
+**Voraussetzungen:** Xcode 26, iOS/iPadOS 18+ bzw. macOS 15+. AlarmKit und Apple Intelligence brauchen iOS 26. Für das eingebaute MLX einmalig Apples Metal Toolchain laden: `xcodebuild -downloadComponent MetalToolchain`.
 
 ```bash
 git clone https://github.com/Blumenkohl6/OSKAR.git
@@ -89,7 +89,7 @@ OSKAR/
 ├─ App/         AppModel, Einstellungen, Persönlichkeit, Gedächtnis, Profil-Export
 ├─ Browser/     eigener Browser (WebKit), den der Agent bedienen kann
 ├─ Mac/         Computersteuerung auf macOS
-├─ SafeWake/    Wecker (AlarmKit), Briefing, Aufstehkontrolle, Sprach-Direktwege
+├─ SafeWake/    Wecker (AlarmKit, eigener Mac-Wecker), Briefing, Aufstehkontrolle, Sprach-Direktwege
 ├─ Services/    Kalender, Wetter, Orte & Apps, Spotify, Musikbefehle
 ├─ Swarm/       3D-Schwarm, Emotionen, Musikstimmung
 ├─ UI/          Hauptansicht und Einstellungen
@@ -108,8 +108,9 @@ Tools/          Skripte: Stimme laden, Wecktöne, App-Icon, Lippenlese-Server, M
 ## Grenzen der Plattformen
 
 - **iPhone/iPad** können fremde Apps nicht „wie ein Mensch“ bedienen; OSKAR nutzt dort Systemdaten, URL-Schemata und App Intents. Volle Bedienung gibt es nur auf dem Mac.
-- **AlarmKit** gibt es nur auf iOS 26. Auf dem Mac: Kurzbefehle → Automation → Tageszeit → „Morning Briefing starten“.
-- **Apple Intelligence** ist ein kleines Modell (~3 Mrd. Parameter): gut für Termine, Wetter, Musik und Briefing, schwächer bei langen Gesprächen.
+- **AlarmKit** gibt es nur auf iOS 26. Auf dem Mac klingelt OSKAR selbst. Dafür muss OSKAR geöffnet und der Mac wach sein (offen, am Netzteil): Eine App kann einen schlafenden Mac nicht aufwecken. Ist OSKAR geschlossen, kommt nur eine Mitteilung mit Ton.
+- **Apple Intelligence** ist ein kleines Modell: gut für Termine, Wetter, Musik und Briefing, schwächer bei langen Gesprächen. OSKAR hilft ihm nach (`LocalTuning.swift`): wenige Werkzeuge je Anfrage, Datum und Uhrzeit rechnet die App, und ohne echten Werkzeugaufruf gilt nichts als erledigt.
+- **Qwen3.5 4B** (Mac, ab macOS 27, Apple-Chip) lässt sich in den Einstellungen unter „Gehirn“ laden (3,1 GB) und statt Apple Intelligence wählen. Es läuft über MLX (`LocalBrain.swift`) und braucht rund 3 GB Arbeitsspeicher.
 - **Lippenlesen** ist experimentell: frontal, gut beleuchtet, deutlich artikulieren.
 
 ## Lizenz

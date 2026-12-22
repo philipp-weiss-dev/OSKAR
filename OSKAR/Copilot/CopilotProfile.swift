@@ -164,8 +164,6 @@ struct CopilotTuning: Codable, Equatable {
     var stuck: Double?
     /// Von selbst aufhören nach so vielen Minuten ohne Person/Eingabe.
     var autoStopMinutes: Double?
-    /// Gesichter vor dem Upload verpixeln.
-    var blurFaces: Bool?
     /// Zusätzliche Anweisung an OSKAR für diese Aufgabe („sprich mich mit Namen an“, „Mengen immer in Tassen“ …).
     var extraInstruction: String?
 

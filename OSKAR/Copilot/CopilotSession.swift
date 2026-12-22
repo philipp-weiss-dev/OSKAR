@@ -254,7 +254,7 @@ final class CopilotSession {
         defer { inFlight = false; looking = false }
         SwarmSignal.shared.pulse(0.35)
         let crisp = profile.crisp
-        let blur = tuning.blurFaces ?? true
+        let blur = Prefs.blurFaces
         guard let image = await Task.detached(priority: .userInitiated, operation: {
             SceneEye.upload(frame, crisp: crisp, blurFaces: blur)
         }).value else { return nil }

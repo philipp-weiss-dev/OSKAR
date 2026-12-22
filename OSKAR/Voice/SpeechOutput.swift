@@ -45,6 +45,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var token = UUID()
     /// Gefühl am Ende des zuletzt aufgeteilten Stücks (gilt fürs nächste, wenn dort kein Tag steht).
     private var carryEmotion: Emotion?
+    /// Das zuletzt aufgeteilte Stück endete mitten in einem unsicheren Satz – der Rest gehört noch dazu.
+    private var carryUnsure = false
     /// Sprache der laufenden Ausgabe (am ersten Stück erkannt).
     private var language: String?
     /// Alles, was schon an die Stimme ging (ohne Tags) – fürs Herausfiltern des eigenen Echos.
@@ -88,6 +90,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var laugh: Laughter.Kind? = nil
         /// Erstes Stück der Antwort (für Atemzüge).
         var first = false
+        /// [unsicher]/[sicher]: Stimme zögert etwas, der Schwarm zeigt es, solange der Satz klingt.
+        var certainty: Certainty.Cue? = nil
     }
 
     /// Sprache der zuletzt gesprochenen Antwort – der Gesprächsmodus hört danach in dieser Sprache zu.
@@ -156,6 +160,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         streamFinished = false
         muted = false
         carryEmotion = nil
+        carryUnsure = false
         language = nil
         handedPlain = ""
         timeline = []
@@ -439,9 +444,11 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let clone = false
         #endif
         // Eigene Stimme: jeder Aufruf kostet ~2 s Grundzeit – kurze Sätze am Anfang zusammenfassen
-        guard let end = Self.cut(available, first: first, finished: streamFinished,
+        guard let cutEnd = Self.cut(available, first: first, finished: streamFinished,
                                  limit: clone && !first ? (partsHanded == 1 ? 100 : Self.cloneChunk) : nil,
                                  minSentence: clone ? 50 : 12, clauseCut: clone) else { return nil }
+        // Unsicherer Satz möglichst als eigenes Stück – sonst klänge der sichere davor oder danach auch zögernd
+        let end = Certainty.partEnd(available, end: cutEnd, minimum: clone ? 50 : 12, carried: carryUnsure)
         rawCursor = end
         let piece = String(available[..<end])
         if piece.contains(Emotion.silentMarker) { muted = true }
@@ -450,6 +457,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         let lead = parsed.plain.prefix { $0.isWhitespace }.utf16.count
         let emotion = parsed.emotion(at: lead) ?? carryEmotion
         carryEmotion = parsed.last ?? carryEmotion
+        let certainty = Certainty.cue(parsed.certainty, lead: lead, carried: carryUnsure)
+        carryUnsure = Certainty.carries(piece: piece, marks: parsed.certainty, carried: carryUnsure)
         // Gesetzte Pausen in den Rahmen der Persona bringen; über das Kontingent hinaus zählt nur die normale Satzpause
         var pause = SpeechPause.atEnd(piece)
         if let ms = pause {
@@ -471,7 +480,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         lastPlain = handedPlain
         let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
         return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause, language: partLanguage,
-                    laugh: Prefs.laughter ? Laughter.tag(in: piece) : nil, first: partsHanded == 1)
+                    laugh: Prefs.laughter ? Laughter.tag(in: piece) : nil, first: partsHanded == 1, certainty: certainty)
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
@@ -518,14 +527,45 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         return nil
     }
 
+    // MARK: Vorladen
+
+    /// Vorab berechnete Sätze, die vermutlich gleich gebraucht werden. Jeder wird höchstens einmal verwendet.
+    private var preloaded: [String: (key: String, audio: Task<AVAudioPCMBuffer?, Never>)] = [:]
+
+    private static func preloadKey(_ lang: String) -> String { "\(Personas.activeVoiceID)|\(Prefs.speechRate)|\(lang.prefix(2))" }
+
+    /// Satz schon jetzt berechnen; kommt er gleich genau so dran, ist er sofort zu hören.
+    func preload(_ text: String) {
+        guard preloaded[text] == nil else { return }
+        let lang = Self.detectLanguage(text, fallback: Prefs.language)
+        preloaded[text] = (Self.preloadKey(lang), Task { @MainActor in
+            Task.isCancelled ? nil : await self.synthesize(text, emotion: nil, language: lang)
+        })
+    }
+
+    /// Nicht gebrauchte Sätze verwerfen.
+    func discardPreloaded() {
+        for p in preloaded.values { p.audio.cancel() }
+        preloaded = [:]
+    }
+
+    func takePreloaded(_ part: Part, language lang: String) async -> AVAudioPCMBuffer? {
+        guard part.emotion == nil, part.certainty == nil, let p = preloaded[part.plain], p.key == Self.preloadKey(lang) else { return nil }
+        preloaded[part.plain] = nil
+        return await p.audio.value
+    }
+
     // MARK: Rendern
 
     private func render(_ part: Part) -> Task<AVAudioPCMBuffer?, Never> {
         let lang = part.language ?? language ?? Prefs.language
         return Task { @MainActor in
             if part.plain.isEmpty, let ms = part.pauseAfter { return Self.silence(ms) }
-            guard let raw = await self.synthesize(part.plain, emotion: part.emotion, language: lang) else { return nil }
+            var ready = await self.takePreloaded(part, language: lang)
+            if ready == nil { ready = await self.synthesize(part.plain, emotion: part.emotion, language: lang, certainty: part.certainty?.value) }
+            guard let raw = ready else { return nil }
             var buf = Self.polish(raw, endingWith: part.plain, pauseMs: part.pauseAfter)
+            if part.certainty?.hesitates == true { buf = Certainty.hesitate(buf) }   // kurz innehalten, bevor der unsichere Satz kommt
             Breaths.spoke(Double(buf.frameLength) / buf.format.sampleRate)
             #if os(macOS)
             // Eigene Stimme: Lachen bzw. echten Atemzug aus der Stimmprobe davorsetzen
@@ -553,25 +593,25 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Ein Stück Text als Audio in OSKARs aktueller Stimme (auch für vorab berechnete Füllwörter).
-    func synthesize(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
+    func synthesize(_ text: String, emotion: Emotion?, language lang: String, certainty: Certainty? = nil) async -> AVAudioPCMBuffer? {
         #if os(macOS)
         // Eigene (geklonte) Stimme – ist der Server noch nicht bereit, spricht solange die normale Stimme
         if let voice = CloneVoice.voice(for: Personas.activeVoiceID),
            let buf = await CloneVoiceServer.shared.synthesize(
                Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(text) : text, language: lang),
-               voice: voice, emotion: emotion, language: lang) {
+               voice: voice, emotion: certainty.map { $0.cloneEmotion(emotion) } ?? emotion, language: lang) {
             return Self.convert(buf)
         }
         #endif
         if Self.useThorsten(for: lang) {
             let style = (emotion ?? .neutral).thorstenStyle.style
-            let buf = await ThorstenVoice.shared.synthesize(Anglicisms.apply(text), speed: Self.thorstenSpeed(emotion), style: style)
+            let buf = await ThorstenVoice.shared.synthesize(Anglicisms.apply(text), speed: Self.thorstenSpeed(emotion) * (certainty?.pace ?? 1), style: style)
             return buf.flatMap { Self.convert($0) }
         }
-        return await renderApple(text, emotion: emotion, language: lang)
+        return await renderApple(text, emotion: emotion, language: lang, pace: certainty?.pace ?? 1)
     }
 
-    private func renderApple(_ text: String, emotion: Emotion?, language lang: String) async -> AVAudioPCMBuffer? {
+    private func renderApple(_ text: String, emotion: Emotion?, language lang: String, pace: Float = 1) async -> AVAudioPCMBuffer? {
         let spoken = lang.hasPrefix("de") ? Anglicisms.apply(text) : text   // englische Begriffe englisch aussprechen
         let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
         u.voice = Self.bestVoice(for: lang)
@@ -579,7 +619,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         // Minimal streuen (±15 Cent, ±2 % Tempo) – nie zweimal exakt gleich
         u.pitchMultiplier = Float(pow(2, (Double(v.pitchCents) + .random(in: -15...15)) / 1200))
         u.rate = min(AVSpeechUtteranceMaximumSpeechRate,
-                     AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate) * Float(MoodState.tempoFactor) * .random(in: 0.98...1.02))
+                     AVSpeechUtteranceDefaultSpeechRate * Self.appleRate(v.rate) * Float(MoodState.tempoFactor) * pace * .random(in: 0.98...1.02))
         let collector = BufferCollector()
         let ok: Bool = await withCheckedContinuation { cont in
             let once = OnceFlag()
@@ -730,6 +770,15 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 try? await Task.sleep(for: .seconds(delay))
                 guard let self, self.token == t else { return }
                 SwarmSignal.shared.feel(emotion, hold: 600)
+            }
+        }
+        // Unsicherheit zeigt der Schwarm nur, solange der Satz klingt (läuft über `hold` von selbst ab)
+        if let c = part.certainty {
+            let delay = seconds * Double(min(c.offset, length)) / Double(length)
+            Task { @MainActor [weak self] in
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard let self, self.token == t else { return }
+                c.value.show(for: seconds - delay + 0.3)
             }
         }
         pulseTask?.cancel()
@@ -961,12 +1010,45 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         return score
     }
 
-    /// Alle brauchbaren Stimmen einer Sprache, beste zuerst.
+    /// Alle brauchbaren Stimmen einer Sprache, beste zuerst. Zwischengespeichert: `speechVoices()` fragt synchron beim
+    /// System nach und blockiert dabei den Hauptthread – in einer Ansicht bei jedem Neuaufbau aufgerufen, ruckelt sonst
+    /// alles (z. B. die Persona-Seite, solange darüber die Persönlichkeit eingestellt wird).
     static func voices(for language: String) -> [AVSpeechSynthesisVoice] {
+        voiceLock.lock(); defer { voiceLock.unlock() }
+        if let v = rankedVoices[language] { return v }
         let prefix = String(language.prefix(2))
-        return AVSpeechSynthesisVoice.speechVoices()
+        let v = loadedVoices()
             .filter { $0.language.hasPrefix(prefix) && !isRobotic($0) }
             .sorted { rank($0, language: language) > rank($1, language: language) }
+        rankedVoices[language] = v
+        return v
+    }
+
+    /// Alle installierten Stimmen (zwischengespeichert, neu geladen, wenn das System Stimmen hinzufügt/entfernt).
+    nonisolated static var installedVoices: [AVSpeechSynthesisVoice] {
+        voiceLock.lock(); defer { voiceLock.unlock() }
+        return loadedVoices()
+    }
+
+    private static let voiceLock = NSRecursiveLock()
+    nonisolated(unsafe) private static var voiceCache: [AVSpeechSynthesisVoice]?
+    nonisolated(unsafe) private static var rankedVoices: [String: [AVSpeechSynthesisVoice]] = [:]
+    nonisolated(unsafe) private static var voiceObserver: NSObjectProtocol?
+
+    /// Nur unter `voiceLock` aufrufen.
+    nonisolated private static func loadedVoices() -> [AVSpeechSynthesisVoice] {
+        if let v = voiceCache { return v }
+        let v = AVSpeechSynthesisVoice.speechVoices()
+        voiceCache = v
+        if voiceObserver == nil {
+            voiceObserver = NotificationCenter.default.addObserver(
+                forName: AVSpeechSynthesizer.availableVoicesDidChangeNotification, object: nil, queue: nil) { _ in
+                voiceLock.lock(); defer { voiceLock.unlock() }
+                voiceCache = nil
+                rankedVoices = [:]
+            }
+        }
+        return v
     }
 
     static func bestVoice(for language: String) -> AVSpeechSynthesisVoice? { appleVoice(for: language) }
@@ -976,7 +1058,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         if !Personas.activeVoiceID.isEmpty, Personas.activeVoiceID != thorstenID, let v = AVSpeechSynthesisVoice(identifier: Personas.activeVoiceID),
            v.language.hasPrefix(String(language.prefix(2))) { return v }
         let prefix = String(language.prefix(2))
-        let all = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(prefix) }
+        let all = installedVoices.filter { $0.language.hasPrefix(prefix) }
         return all.max { rank($0, language: language) < rank($1, language: language) }
             ?? AVSpeechSynthesisVoice(language: language)
     }

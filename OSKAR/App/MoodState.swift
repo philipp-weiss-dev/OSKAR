@@ -93,5 +93,5 @@ enum MoodState {
     }
 
     /// Ruhe-Schwarm auf die aktuelle Stimmung setzen (beim Start, nach Gefühlen, ab und zu wegen des Abklingens).
-    static func refreshSwarm() { SwarmSignal.shared.baseline = feel }
+    static func refreshSwarm() { SwarmSignal.shared.baseline = QuietCompany.shared.mooded(feel) }
 }

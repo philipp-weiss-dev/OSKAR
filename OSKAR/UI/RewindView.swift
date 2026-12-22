@@ -97,6 +97,7 @@ struct RewindView: View {
         .confirmationDialog("Alle Rewind-Aufnahmen löschen?", isPresented: $confirmDelete) {
             Button("Alles löschen", role: .destructive) {
                 RewindStore.shared.deleteAll()
+                ThreadResume.shared.forget()
                 usage = (0, 0)
             }
         } message: { Text("Bildschirmfotos, erkannter Text und Zeitleiste werden endgültig gelöscht.") }

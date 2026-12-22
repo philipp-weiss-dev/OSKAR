@@ -25,6 +25,21 @@ enum MacApps {
 
     static func aliasBundleID(_ name: String) -> String? { aliases[MacUI.norm(name).lowercased()] }
 
+    /// iPhone-Synchronisierung: in der EU von Apple gesperrt, sie zeigt dort nur eine Fehlermeldung. OSKAR öffnet sie deshalb nie.
+    static let mirroringID = "com.apple.ScreenContinuity"
+    static let noMirroring = "Apps auf dem iPhone lassen sich vom Mac aus nicht bedienen: Die iPhone-Synchronisierung ist in dieser Region nicht verfügbar. "
+        + "Nicht öffnen und keinen Umweg über andere Apps suchen. Eine App dort nur öffnen oder abgleichen geht mit iphone. Wecker auf dem iPhone gehen mit manage_alarms (device iphone). Passt ein vorhandener "
+        + "Kurzbefehl (run_shortcut list), nimm den; sonst sag dem Nutzer gleich in einem Satz, dass das nur am iPhone selbst geht."
+
+    static func isMirroring(_ name: String) -> Bool {
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        if name.lowercased() == mirroringID.lowercased() || aliasBundleID(name) == mirroringID { return true }
+        if let url = find(name) { return Bundle(url: url)?.bundleIdentifier == mirroringID }
+        // Kurzformen wie „iPhone-Sync“, zu denen es keine App gibt
+        let n = name.lowercased()
+        return n.contains("iphone") && (n.contains("sync") || n.contains("mirror") || n.contains("spiegel"))
+    }
+
     private static let searchDirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
                                      "/Applications/Utilities", NSHomeDirectory() + "/Applications"]
 
@@ -49,18 +64,20 @@ enum MacApps {
     }
 
     static func open(_ name: String) async throws -> String {
+        guard !isMirroring(name) else { throw err(noMirroring) }
         guard let url = find(name) else { throw err("App „\(name)“ nicht gefunden.") }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         app.activate()
         // Kurz warten, bis das Fenster steht – sonst findet mac_ui inspect noch nichts.
-        for _ in 0..<15 where !app.isFinishedLaunching { try await Task.sleep(for: .milliseconds(200)) }
-        try await Task.sleep(for: .milliseconds(400))
+        // Lief sie schon, ist das sofort der Fall.
+        try await MacUI.wait(upTo: 3000) { app.isFinishedLaunching }
+        try await MacUI.wait(upTo: 400) { app.isActive && AXIsProcessTrusted() && MacUI.hasWindow(app) }
         // Läuft die App ohne Fenster (Fenster mit cmd+w geschlossen), ein Fenster zurückholen – wie ein Klick aufs Dock-Symbol.
         if AXIsProcessTrusted(), !MacUI.hasWindow(app), let id = app.bundleIdentifier {
             _ = NSAppleScript(source: "tell application id \"\(id)\" to reopen")?.executeAndReturnError(nil)
-            for _ in 0..<10 where !MacUI.hasWindow(app) { try await Task.sleep(for: .milliseconds(300)) }
+            try await MacUI.wait(upTo: 3000) { MacUI.hasWindow(app) }
             if !MacUI.hasWindow(app) { try? MacControl.key("cmd+n"); try await Task.sleep(for: .milliseconds(800)) }
         }
         return "\(FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")) ist geöffnet und vorne."
@@ -141,9 +158,9 @@ enum MacScript {
         return out.isEmpty ? "Kurzbefehl „\(name)“ ausgeführt." : "Ergebnis von „\(name)“: \(String(out.prefix(15000)))"
     }
 
-    private struct Result: Sendable { let status: Int32; let out: String; let err: String }
+    struct Result: Sendable { let status: Int32; let out: String; let err: String }
 
-    private static func run(_ exe: String, _ args: [String], timeout: Double) async throws -> Result {
+    static func run(_ exe: String, _ args: [String], timeout: Double) async throws -> Result {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let p = Process()

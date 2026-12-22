@@ -146,6 +146,104 @@ final class SwarmSignal: @unchecked Sendable {
     /// Der Schwarm hebt und senkt sich mit der Stimme, wie ein Kopf beim Reden.
     var pitch: Float = 0
     var stress: Float = 0
+
+    // MARK: Figuren
+
+    private var shown: (figure: SwarmFigure, until: Date)?
+    /// Laufender Timer, der hinter einer kürzer gezeigten Figur wartet und danach wiederkommt.
+    private var timerBehind: (figure: SwarmFigure, until: Date)?
+
+    /// Der Schwarm ordnet sich für `hold` Sekunden zu einer Figur und löst sich danach wieder zur Kugel auf.
+    /// Eine neue Figur ersetzt die alte; ein noch laufender Timer kommt danach zurück.
+    func show(_ figure: SwarmFigure, hold: TimeInterval) {
+        guard Prefs.swarmFigures else { return }
+        let now = Date()
+        var until = now.addingTimeInterval(hold.isFinite ? max(0.5, min(24 * 3600, hold)) : 5)
+        if case .timer(let end, _) = figure {
+            guard end > now else { return }
+            until = min(until, end.addingTimeInterval(0.8))   // den leeren Ring noch kurz stehen lassen
+            timerBehind = nil
+        } else if let s = shown, now < s.until, case .timer = s.figure {
+            timerBehind = s
+        }
+        shown = (figure, until)
+    }
+    /// Aktuelle Figur wegnehmen (ein dahinter laufender Timer wird wieder sichtbar).
+    func clearFigure() {
+        shown = timerBehind
+        timerBehind = nil
+    }
+    /// Timer gelöscht oder verschoben: seinen Ring nicht weiter zeigen, andere Figuren bleiben.
+    func endTimer() {
+        timerBehind = nil
+        if case .timer = shown?.figure { shown = nil }
+    }
+    /// Was gerade zu zeigen ist – vom Renderer pro Bild.
+    func currentFigure(at now: Date = Date()) -> SwarmFigure? {
+        if let s = shown, now < s.until { return s.figure }
+        if let t = timerBehind, now < t.until { return t.figure }
+        return nil
+    }
+
+    // MARK: Gewissheit
+
+    private var certaintyValue: Float = 1
+    private var certaintyUntil = Date.distantPast
+    /// So lange dauert die Rückkehr zu 1, wenn die Haltezeit um ist.
+    private static let certaintyEase: TimeInterval = 4
+    /// Wie sicher sich OSKAR gerade ist (0 unsicher … 1 sicher): unsicher = etwas lockerer und matter.
+    /// Kehrt nach der Haltezeit von selbst zu 1 zurück.
+    var certainty: Float {
+        get { certainty(at: Date()) }
+        set { setCertainty(newValue, hold: 8) }
+    }
+    func setCertainty(_ value: Float, hold: TimeInterval) {
+        certaintyValue = value.isFinite ? max(0, min(1, value)) : 1
+        certaintyUntil = Date().addingTimeInterval(hold.isFinite ? max(0, min(600, hold)) : 8)
+    }
+    func certainty(at now: Date) -> Float {
+        let over = max(0, now.timeIntervalSince(certaintyUntil)) / Self.certaintyEase
+        return over >= 1 ? 1 : certaintyValue + (1 - certaintyValue) * Float(over)
+    }
+
+    // MARK: Fortfliegen und Ankommen
+
+    /// Ob der Schwarm gerade hier ist. `trip` zählt jeden Aufbruch und jede Ankunft, damit der Renderer sie nur einmal ausführt.
+    struct Presence: Equatable {
+        var away = false
+        var arriving = false
+        var direction = SIMD2<Float>(1, 0)
+        var trip = 0
+    }
+    /// Spätestens dann ist der Schwarm wieder da, auch wenn niemand `arrive` oder `resetPresence` ruft – außer `stayAway`
+    /// schiebt es hinaus.
+    static let longestAbsence: TimeInterval = 30
+    private var presence = Presence()
+    private var awaySince = Date.distantPast
+
+    /// Der Schwarm strömt zum Bildschirmrand hinaus (x nach rechts, y nach oben) und bleibt weg, bis er zurückgeholt wird.
+    func depart(toward d: SIMD2<Float>) {
+        presence = Presence(away: true, direction: Self.unit(d), trip: presence.trip &+ 1)
+        awaySince = Date()
+    }
+    /// Er ist weiterhin auf dem anderen Gerät: Frist neu beginnen. Holt niemanden fort, der schon wieder da ist.
+    func stayAway() { if presence.away { awaySince = Date() } }
+    /// Der Schwarm kommt von diesem Rand herein.
+    func arrive(from d: SIMD2<Float>) {
+        presence = Presence(arriving: true, direction: Self.unit(d), trip: presence.trip &+ 1)
+    }
+    /// Zurück zum Normalzustand – war er fort, kommt er dorther zurück, wohin er geflogen ist.
+    func resetPresence() { presence.away = false; presence.arriving = false }
+    /// Vom Renderer pro Bild. Nach `longestAbsence` ohne `stayAway` gilt der Schwarm als zurück.
+    func currentPresence(at now: Date = Date()) -> Presence {
+        var p = presence
+        if p.away, now.timeIntervalSince(awaySince) > Self.longestAbsence || now < awaySince { p.away = false }
+        return p
+    }
+    private static func unit(_ d: SIMD2<Float>) -> SIMD2<Float> {
+        let len = simd_length(d)
+        return len.isFinite && len > 1e-4 ? d / len : SIMD2(1, 0)
+    }
 }
 
 /// Simuliert einen dreidimensionalen Partikelschwarm.
@@ -260,6 +358,39 @@ final class SwarmEngine {
     /// Blickrichtung in Schwarm-Koordinaten (für dieses Bild).
     private var gazeWorld = SIMD3<Float>(0, 0, 1)
 
+    // MARK: Figur, Gewissheit, Anwesenheit
+
+    /// Jeder achte Punkt bleibt als zarte Kugel um die Figur – darin sind Zuhören und Sprechen weiter zu sehen.
+    private static func staysSphere(_ i: Int) -> Bool { i % 8 == 0 }
+    /// Zeit zum Sammeln bzw. Auflösen einer Figur.
+    private static let gatherTime: Float = 1.3
+    private var figure: SwarmFigure?
+    /// Beim Zifferblatt: Minute, für die die Zeiger berechnet sind.
+    private var figureMinute = 0
+    /// Plätze je Partikel (Index wie `particles`): vorherige und aktuelle Figur und wie weit dazwischen überblendet ist.
+    private var placesFrom: [SwarmFigure.Point] = []
+    private var places: [SwarmFigure.Point] = []
+    private var morph: Float = 1
+    /// 0 = Kugel, 1 = Figur (linear; je Punkt etwas versetzt und weich).
+    private var gather: Float = 0
+    /// Wie weit die Figur steht, für Lichtkern und Glühgröße.
+    var figureAmount: Float { Self.smooth(gather) }
+
+    private(set) var certainty: Float = 1
+
+    /// Halbe Bildgröße in Schwarm-Einheiten (setzt der Renderer) – so weit müssen die Punkte fliegen, um draußen zu sein.
+    var viewExtent = SIMD2<Float>(2.7, 1.7)
+    private static let travelTime: Float = 1.7
+    private var awayAmount: Float = 0
+    private var awayDirection = SIMD2<Float>(1, 0)
+    private var lastTrip: Int?
+    /// Ankunft, obwohl der Schwarm noch da ist: erst kurz ausblenden, dann von außen hereinkommen.
+    private var pendingArrival: SIMD2<Float>?
+    /// Allgemeine Sichtbarkeit (nur beim Übergang vor einer Ankunft unter 1).
+    private(set) var veil: Float = 1
+    /// 1 = da, 0 = fort (für den Lichtkern).
+    var presence: Float { (1 - Self.smooth(min(1, awayAmount * 1.4))) * veil }
+
     /// Kamerawinkel (Gieren, Nicken), aus denen der Renderer projiziert.
     var cameraAngles: (yaw: Float, pitch: Float) {
         let t = Float(cameraTime)
@@ -310,6 +441,12 @@ final class SwarmEngine {
         var stress: Float = 0
         /// So sieht „neutral“ in der aktuellen Grundstimmung aus.
         var baseline = Emotion.Feel()
+        /// Figur, zu der sich der Schwarm ordnen soll (nil = Kugel).
+        var figure: SwarmFigure?
+        var certainty: Float = 1
+        var presence = SwarmSignal.Presence()
+        /// Für Timer und Uhr.
+        var now = Date()
     }
 
     /// `musicCut`: gerade über eine harte Song-Grenze (Drop, Break) gesprungen → Stimmung kurz schnell überblenden.
@@ -394,11 +531,28 @@ final class SwarmEngine {
         let follow = 1 - exp(-dt * (5.5 + 10 * motion.chaos * viz))
         let lvl = smoothedLevel
 
+        stepFigure(dt: dt, cues: cues)
+        stepPresence(dt: dt, cues.presence)
+        certainty += (max(0, min(1, cues.certainty)) - certainty) * (1 - exp(-dt * 1.6))
+        if certainty > 0.999 { certainty = 1 }
+        let unsure = 1 - certainty
+        let elapsed = figure?.elapsed(at: cues.now) ?? 0
+        let figured = gather > 0 && places.count == particles.count
+        // Zuhören und Sprechen: die Kugel um die Figur leuchtet auf, in Ruhe tritt sie zurück
+        let auraBright = 1 - figureAmount * (0.72 - 0.4 * (wL + wS) / total)
+
         for i in particles.indices {
             let p = particles[i]
             var sum = SIMD3<Float>(repeating: 0)
             var radius: Float = 0
             var bright: Float = 0
+            let gathered: Float = figured && !Self.staysSphere(i) ? Self.stagger(gather, delay: p.seed, spread: 0.35) : 0
+            if gathered > 0.999 {
+                // Punkt steht ganz in der Figur – die Kugelbewegung muss dafür nicht gerechnet werden
+                let (spot, light) = figureSpot(i, p, t, lvl, elapsed)
+                settle(i, to: spot, bright: light, follow)
+                continue
+            }
             func add(_ r: (SIMD3<Float>, Float), _ w: Float) {
                 sum += r.0 * w; radius += simd_length(r.0) * w; bright += r.1 * w
             }
@@ -412,10 +566,151 @@ final class SwarmEngine {
             var target = dirLen > 0.0001 ? sum / dirLen * (radius / total) : p.pos
             target = applyFeel(target, p, t, pulse)
             target = applyMusic(target, p, viz)
+            if unsure > 0 {
+                // Unsicher: die Schale lockert sich etwas und leuchtet weicher – es bleibt eine Kugel
+                target *= 1 + unsure * ((p.shell - 1) * 0.7 + 0.03 * sin(t * 0.8 + p.seed * 50))
+                bright *= 1 - 0.34 * unsure
+            }
             let (body, shine) = applyBody(target)
-            particles[i].pos += (body - p.pos) * follow
-            particles[i].brightness = bright / total * feel.bright * shine
+            var light = bright / total * feel.bright * shine
+            if gathered > 0 {
+                let (spot, figureLight) = figureSpot(i, p, t, lvl, elapsed)
+                settle(i, to: body + (spot - body) * gathered, bright: light + (figureLight - light) * gathered, follow)
+            } else {
+                if figured { light *= auraBright }
+                settle(i, to: body, bright: light, follow)
+            }
         }
+    }
+
+    // MARK: - Figur
+
+    private static func smooth(_ x: Float) -> Float { let c = max(0, min(1, x)); return c * c * (3 - 2 * c) }
+    /// Gemeinsamer Fortschritt, je Punkt um bis zu `spread` verzögert – ein Fließen statt eines Rucks.
+    private static func stagger(_ x: Float, delay: Float, spread: Float) -> Float {
+        smooth(x * (1 + spread) - delay * spread)
+    }
+
+    /// Bildschirm- in Schwarm-Koordinaten (Kameradrehung des Renderers rückwärts): Was hier flach liegt,
+    /// zeigt immer genau zum Betrachter, egal wie sich die Kamera dreht.
+    private var toWorld: (x: SIMD3<Float>, y: SIMD3<Float>, z: SIMD3<Float>) = (SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1))
+
+    private func stepFigure(dt: Float, cues: Cues) {
+        let (yaw, pitch) = cameraAngles
+        let cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
+        toWorld = (SIMD3(cy, 0, -sy), SIMD3(-sp * sy, cp, -sp * cy), SIMD3(cp * sy, sp, cp * cy))
+
+        if let next = cues.figure {
+            // Zeiger wandern weiter, wenn die Uhr länger steht
+            let minute = next == .clock ? Int(cues.now.timeIntervalSinceReferenceDate / 60) : 0
+            if next != figure || minute != figureMinute || places.isEmpty { arrange(next, now: cues.now); figureMinute = minute }
+        }
+        let goal: Float = cues.figure == nil ? 0 : 1
+        let stride = dt / Self.gatherTime
+        gather += max(-stride, min(stride, goal - gather))
+        morph = min(1, morph + stride)
+        if gather <= 0, goal == 0, figure != nil { figure = nil; places = []; placesFrom = [] }
+    }
+
+    /// Plätze der neuen Figur verteilen – einmal beim Wechsel, nicht pro Bild.
+    private func arrange(_ next: SwarmFigure, now: Date) {
+        let old = figure?.elapsed(at: now) ?? 0
+        let hadPlaces = gather > 0 && places.count == particles.count
+        // Jetziger Stand der alten Figur als Ausgangspunkt
+        let before = hadPlaces ? particles.indices.map { blendedPlace($0, elapsed: old) } : []
+        let members = particles.indices.filter { !Self.staysSphere($0) }
+        let spots = next.points(count: members.count, now: now)
+        let seen = members.map { SIMD2(simd_dot(particles[$0].pos, toWorld.x), simd_dot(particles[$0].pos, toWorld.y)) }
+        let order = SwarmFigure.assign(seen, to: spots.map(\.pos))
+        var fresh = [SwarmFigure.Point](repeating: .init(pos: .zero), count: particles.count)
+        for (k, i) in members.enumerated() { fresh[i] = spots[order[k]] }
+        placesFrom = hadPlaces ? before : fresh
+        places = fresh
+        morph = hadPlaces ? 0 : 1
+        figure = next
+    }
+
+    /// Platz eines Partikels samt Helligkeit; zwischen zwei Figuren überblendet.
+    private func blendedPlace(_ i: Int, elapsed: Float) -> SwarmFigure.Point {
+        let b = places[i]
+        let light = b.arc >= 0 ? SwarmFigure.timerBrightness(arc: b.arc, elapsed: elapsed) : b.bright
+        guard morph < 1 else { return .init(pos: b.pos, bright: light) }
+        let a = placesFrom[i], m = Self.smooth(morph)
+        return .init(pos: a.pos + (b.pos - a.pos) * m, bright: a.bright + (light - a.bright) * m)
+    }
+
+    /// Wo ein Punkt der Figur gerade ist: atmet minimal, hebt sich mit der Stimme und wellt sich leicht beim Sprechen.
+    private func figureSpot(_ i: Int, _ p: Particle, _ t: Float, _ lvl: Float, _ elapsed: Float) -> (SIMD3<Float>, Float) {
+        let place = blendedPlace(i, elapsed: elapsed)
+        let ripple = 1 + 0.035 * lvl * sin(simd_length(place.pos) * 8 - t * 6)
+        var v = place.pos * (1.05 * ripple * bodyScaleFactor)
+        v.x += 0.007 * sin(t * 1.1 + p.seed * 40)
+        v.y += 0.007 * sin(t * 0.9 + p.seed * 70) + bodyY.x + laughOffset
+        let depth = 0.05 * sin(t * 0.7 + p.seed * 30)
+        let light = 0.95 * place.bright * (1 + 0.35 * lvl) * (1 + glowBoost + laughShine) * feel.bright
+        return (toWorld.x * v.x + toWorld.y * v.y + toWorld.z * depth, light)
+    }
+
+    // MARK: - Fortfliegen
+
+    private func stepPresence(dt: Float, _ p: SwarmSignal.Presence) {
+        if lastTrip != p.trip {
+            // Eine neu geöffnete Ansicht holt vergangene Reisen nicht nach
+            if lastTrip != nil, p.arriving {
+                if awayAmount >= 0.98 { teleport(to: p.direction) } else if awayAmount < 0.02 { pendingArrival = p.direction }
+            }
+            if p.away { pendingArrival = nil }
+            lastTrip = p.trip
+        }
+        if let from = pendingArrival {
+            veil = max(0, veil - dt / 0.35)
+            if veil <= 0 { teleport(to: from); pendingArrival = nil; veil = 1 }
+            return
+        }
+        veil = min(1, veil + dt / 0.35)
+        // Unterwegs die Richtung nicht wechseln – sonst springt der Strom
+        if p.away, awayAmount < 0.02 { awayDirection = p.direction }
+        let stride = dt / Self.travelTime
+        awayAmount += max(-stride, min(stride, (p.away ? 1 : 0) - awayAmount))
+    }
+
+    /// Unsichtbar nach draußen setzen, um von dort hereinzukommen.
+    private func teleport(to d: SIMD2<Float>) {
+        awayDirection = d
+        awayAmount = 1
+        for i in particles.indices where !Self.staysBehind(i) {
+            particles[i].pos = flown(i, particles[i].home).0
+        }
+    }
+
+    /// Ein paar matte Punkte bleiben zurück, damit die Fläche nicht tot wirkt.
+    private static func staysBehind(_ i: Int) -> Bool { i % 40 == 20 }
+
+    /// Position und Helligkeitsfaktor eines Punkts auf dem Weg nach draußen: Die Punkte am Rand ziehen zuerst los,
+    /// der Rest folgt als schmaler werdender Strom.
+    private func flown(_ i: Int, _ v: SIMD3<Float>) -> (SIMD3<Float>, Float) {
+        if Self.staysBehind(i) { return (v, 1 - 0.7 * Self.smooth(awayAmount)) }
+        let p = particles[i]
+        let dir = toWorld.x * awayDirection.x + toWorld.y * awayDirection.y
+        let along = simd_dot(v, dir)
+        let delay = max(0, min(1, (1.2 - along) / 2.4)) * 0.7 + p.seed * 0.3
+        let e = Self.stagger(awayAmount, delay: delay, spread: 0.8)
+        let edge = min(viewExtent.x / max(0.001, abs(awayDirection.x)), viewExtent.y / max(0.001, abs(awayDirection.y)))
+        // Hinten liegende Punkte erscheinen perspektivisch näher an der Mitte → entsprechend weiter hinaus
+        let distance = (min(20, edge) + 1.6) * 1.5
+        let across = v - dir * along
+        return (across * (1 - 0.5 * sin(e * .pi)) + dir * (along + distance * e), 1 - 0.4 * e)
+    }
+
+    /// Punkt an sein Ziel ziehen – letzter Schritt für Kugel und Figur.
+    private func settle(_ i: Int, to target: SIMD3<Float>, bright: Float, _ follow: Float) {
+        var goal = target, light = bright
+        if awayAmount > 0 {
+            let (v, f) = flown(i, target)
+            goal = v; light *= f
+        }
+        particles[i].pos += (goal - particles[i].pos) * follow
+        particles[i].brightness = light
     }
 
     // MARK: - Körpersprache

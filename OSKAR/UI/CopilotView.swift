@@ -99,7 +99,7 @@ struct CopilotView: View {
             .disabled(source == nil || starting)
             if let error { Text(error).font(.footnote).foregroundStyle(.red) }
         } footer: {
-            Text("Halte mir etwas in die Kamera (ein Blatt, eine Zutat), dann gehe ich direkt darauf ein. Ich schaue nur an wichtigen Momenten genauer hin (Schritt fertig, etwas verändert, auf Frage, Hingehaltenes) und schicke dann ein einzelnes Bild an Claude – Gesichter werden vorher verpixelt, nichts wird gespeichert. Sag „schau mal“, „ist das richtig?“ oder „und jetzt?“, wenn du etwas wissen willst.")
+            Text("Halte mir etwas in die Kamera (ein Blatt, eine Zutat), dann gehe ich direkt darauf ein. Ich schaue nur an wichtigen Momenten genauer hin (Schritt fertig, etwas verändert, auf Frage, Hingehaltenes) und schicke dann ein einzelnes Bild an Claude; gespeichert wird nichts. Gesichter verpixeln: Einstellungen → Privatsphäre. Sag „schau mal“, „ist das richtig?“ oder „und jetzt?“, wenn du etwas wissen willst.")
         }
     }
 
@@ -295,7 +295,6 @@ struct CopilotView: View {
             optionalNumber("Von selbst aufhören nach", t.autoStopMinutes, standard: 5, unit: "min")
             Toggle("Fehler mit starkem Modell nachprüfen", isOn: Binding(get: { t.wrappedValue.verifyErrors ?? profile.verifyErrors },
                                                                       set: { t.wrappedValue.verifyErrors = $0 }))
-            Toggle("Gesichter verpixeln", isOn: Binding(get: { t.wrappedValue.blurFaces ?? true }, set: { t.wrappedValue.blurFaces = $0 }))
             TextField("Eigene Anweisung an OSKAR (z. B. „Mengen in Tassen“)", text: Binding(
                 get: { t.wrappedValue.extraInstruction ?? "" },
                 set: { t.wrappedValue.extraInstruction = $0.isEmpty ? nil : $0 }), axis: .vertical).lineLimit(1...3)

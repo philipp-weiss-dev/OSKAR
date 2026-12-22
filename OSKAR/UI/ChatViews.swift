@@ -60,11 +60,13 @@ struct ToolStepInfo {
         case "whatsapp_react":
             (icon, title, detail) = ("face.smiling", "WhatsApp", join("reagieren " + s("emoji"), q(s("chat"))))
         case "send_message":
-            (icon, title, detail) = ("paperplane", s("app").lowercased().contains("imessage") ? "iMessage" : "WhatsApp",
+            (icon, title, detail) = ("paperplane", Safety.messageChannel(i),
                                      join(s("to"), q(s("text"))))
         case "rewind":
             let verb = ["at": "zu einer Zeit", "summary": "Überblick", "audio": "letzte Sekunden"][s("action")] ?? q(s("query"))
             (icon, title, detail) = ("clock.arrow.circlepath", "Rewind", verb)
+        case "replace_pointed_text":
+            (icon, title, detail) = ("text.cursor", "Markierter Text", action == "undo" ? "zurückholen" : join("ersetzen", q(s("text"))))
         case "situation_reminder":
             let verb = ["list": "anzeigen", "delete": "löschen"][s("action")] ?? "merken"
             (icon, title, detail) = ("location.viewfinder", "Erinnerung an Situation", join(verb, q(s("text"))))
@@ -107,6 +109,7 @@ struct ToolStepInfo {
         case "mac_notes": (icon, title, detail) = ("note.text", "Notizen", join(Self.notesAction(action), q(s("query")), q(s("title")), q(s("folder"))))
         case "mac_screenshot": (icon, title, detail) = ("camera.viewfinder", "Bildschirm", "Screenshot")
         case "mac_click": (icon, title, detail) = ("cursorarrow.click", "Klick", "\(s("x")), \(s("y"))")
+        case "mac_drag": (icon, title, detail) = ("hand.draw", "Ziehen", "")
         case "mac_type": (icon, title, detail) = ("keyboard", "Tippen", q(s("text")))
         case "mac_key": (icon, title, detail) = ("command", "Taste", s("combo"))
         case "mac_scroll": (icon, title, detail) = ("arrow.up.and.down", "Scrollen", s("lines"))

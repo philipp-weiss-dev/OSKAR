@@ -4,6 +4,7 @@ import AlarmKit
 #endif
 
 /// Wecker per Sprache: stellen, ändern, an/aus, löschen, auflisten und laufende Nachwecker stoppen.
+/// Auf iPhone und iPad klingelt das System (AlarmKit), auf dem Mac OSKAR selbst (`MacAlarms`).
 /// Genutzt vom Werkzeug `manage_alarms` (alle Modelle) und vom Direktbefehl „stopp die Nachwecker“.
 @MainActor
 enum AlarmControl {
@@ -11,13 +12,31 @@ enum AlarmControl {
     // MARK: Werkzeug
 
     static func run(action: String, time: String?, repeatRule: String?, date: String?, label: String?, newTime: String?,
-                    briefing: Bool? = nil) async -> String {
-        #if os(iOS) && canImport(AlarmKit)
+                    briefing: Bool? = nil, exact: Date? = nil, wakeUp: Bool? = nil) async -> String {
+        #if os(macOS) || canImport(AlarmKit)
         guard #available(iOS 26.0, *) else { return "Wecker brauchen iOS 26." }
         let store = AlarmStore.shared
         switch action.lowercased() {
         case "list":
             return list()
+        #if os(macOS)
+        case "change", "disable", "delete", "safewake_on", "safewake_off", "briefing_on", "briefing_off":
+            // Springt der Wecker nur ein, bis das iPhone ihn hat, muss die Änderung auch dorthin
+            let hits = find(time), phone = hits.filter { PhoneAlarms.shared.isWaiting($0.id) }
+            if hits.count == 1, phone.count == 1 {
+                return await PhoneAlarms.shared.run(action: action, time: phone[0].timeText, repeatRule: repeatRule, date: date, label: label, newTime: newTime, briefing: briefing)
+            }
+            guard !phone.isEmpty, action == "delete" || action == "disable" else { break }
+            var said: [String] = []
+            for a in phone { said.append(await PhoneAlarms.shared.remove(a.id)) }
+            let own = hits.filter { a in !phone.contains { $0.id == a.id } }
+            for a in own { if action == "delete" { store.delete(a.id) } else { await store.setEnabled(a.id, false) } }
+            if !own.isEmpty { said.append("Am Mac \(own.map(\.timeText).joined(separator: ", ")) \(action == "delete" ? "gelöscht" : "ausgeschaltet").") }
+            return said.joined(separator: " ")
+        #endif
+        default: break
+        }
+        switch action {
         case "set":
             guard let (h, m) = time.flatMap(parseTime) else { return "Fehler: Uhrzeit fehlt (HH:mm)." }
             var a = WakeAlarm(hour: h, minute: m)
@@ -26,16 +45,19 @@ enum AlarmControl {
             a.label = label ?? ""
             // Morning Briefing nur, wenn ausdrücklich gewünscht
             a.briefing = briefing ?? false
+            a.exact = exact
+            a.wakeUp = wakeUp
             await store.upsert(a)
             if !store.lastError.isEmpty { return "Fehler: \(store.lastError)" }
-            let msg = "Wecker gestellt: \(a.timeText), \(a.repeatText), \(a.briefing ? "mit" : "ohne") Briefing."
+            let msg = "Wecker gestellt: \(a.timeText), \(a.repeatText), \(a.briefing ? "mit" : "ohne") Briefing." + riskNote(a)
             setThisTurn.append((a.timeText, msg))
             return msg
         case "enable", "disable":
             let hits = find(time)
             guard !hits.isEmpty else { return notFound(time) }
             for a in hits { await store.setEnabled(a.id, action == "enable") }
-            return "Wecker \(hits.map(\.timeText).joined(separator: ", ")) \(action == "enable" ? "eingeschaltet" : "ausgeschaltet")."
+            let note = action == "enable" ? hits.lazy.compactMap { store.alarm(id: $0.id) }.map(riskNote).first { !$0.isEmpty } ?? "" : ""
+            return "Wecker \(hits.map(\.timeText).joined(separator: ", ")) \(action == "enable" ? "eingeschaltet" : "ausgeschaltet")." + note
         case "safewake_on", "safewake_off":
             let hits = find(time)
             guard !hits.isEmpty else { return notFound(time) }
@@ -50,11 +72,11 @@ enum AlarmControl {
             // Nur die genannten Felder ändern, alles andere bleibt wie es ist
             guard var a = find(time).first else { return notFound(time) }
             var changed: [String] = []
-            if let (h, m) = newTime.flatMap(parseTime) { a.hour = h; a.minute = m; changed.append("Uhrzeit \(a.timeText)") }
+            if let (h, m) = newTime.flatMap(parseTime) { a.hour = h; a.minute = m; a.exact = nil; changed.append("Uhrzeit \(a.timeText)") }
             if let d = parseDate(date) {
-                a.days = []; a.date = d; changed.append("einmalig")
+                a.days = []; a.date = d; a.exact = nil; changed.append("einmalig")
             } else if let r = repeatRule, let days = parseDays(r) {
-                a.days = days; a.date = nil; changed.append(a.repeatText)
+                a.days = days; a.date = nil; a.exact = nil; changed.append(a.repeatText)
             }
             if let l = label {
                 let clean = l.trimmingCharacters(in: .whitespaces)
@@ -65,7 +87,7 @@ enum AlarmControl {
             guard !changed.isEmpty else { return "Fehler: Was soll am Wecker \(a.timeText) geändert werden?" }
             await store.upsert(a)
             if !store.lastError.isEmpty { return "Fehler: \(store.lastError)" }
-            let msg = "Wecker geändert – \(changed.joined(separator: ", "))."
+            let msg = "Wecker geändert – \(changed.joined(separator: ", "))." + (a.enabled ? riskNote(a) : "")
             setThisTurn.append((a.timeText, msg))
             return msg
         case "delete":
@@ -79,20 +101,36 @@ enum AlarmControl {
             return "Fehler: unbekannte Aktion „\(action)“."
         }
         #else
-        return "Wecker gibt es nur auf iPhone und iPad."
+        return "Wecker brauchen iOS 26."
+        #endif
+    }
+
+    /// Mac: ein kurzer Satz, wenn der Wecker gefährdet ist (Akku, Ruhezustand erlaubt). Sonst leer.
+    private static func riskNote(_ a: WakeAlarm) -> String {
+        #if os(macOS)
+        return MacAlarms.shared.riskNote(a)
+        #else
+        return ""
         #endif
     }
 
     static func list() -> String {
         let all = AlarmStore.shared.alarms
-        guard !all.isEmpty else { return "Keine Wecker gestellt." }
-        return all.map { a in
+        #if os(macOS)
+        // Wecker, die nur einspringen, bis das iPhone sie hat, stehen in dessen Liste
+        let phone = PhoneAlarms.shared.listText.map { " " + $0 } ?? ""
+        let own = all.filter { !PhoneAlarms.shared.isWaiting($0.id) }
+        #else
+        let phone = "", own = all
+        #endif
+        guard !own.isEmpty else { return phone.isEmpty ? "Keine Wecker gestellt." : "Am Mac ist kein Wecker gestellt." + phone }
+        return own.map { a in
             var s = "\(a.timeText), \(a.repeatText), \(a.enabled ? "an" : "aus")"
             s += a.briefing ? ", mit Briefing" : ", ohne Briefing"
             if a.safeWake { s += ", SafeWake" }
             if !a.label.isEmpty { s += ", „\(a.label)“" }
             return s
-        }.joined(separator: "; ")
+        }.joined(separator: "; ") + (phone.isEmpty ? "" : "." + phone)
     }
 
     // MARK: Direktbefehle für einzelne Änderungen
@@ -261,7 +299,25 @@ enum AlarmControl {
 
     // MARK: Direktbefehl „Timer auf 8 Minuten“
 
-    struct TimerRequest: Equatable { var minutes: Int; var briefing = false }
+    struct TimerRequest: Equatable {
+        var minutes: Int
+        var briefing = false
+        /// Nur auf dem Mac, wenn die Dauer keine vollen Minuten hat („90 Sekunden“) – `minutes` ist dann gerundet.
+        var seconds: Int?
+        /// Nur auf dem Mac: ausdrücklich ein Wecker, kein Timer („Weck mich in 20 Minuten“).
+        var wakeUp = false
+
+        /// Kurz für Anzeige und Bezeichnung: „8 Min.“, „1:30 Min.“, „45 Sek.“
+        var short: String {
+            guard let s = seconds else { return "\(minutes) Min." }
+            return s < 60 ? "\(s) Sek." : String(format: "%d:%02d Min.", s / 60, s % 60)
+        }
+        @MainActor var spoken: String {
+            guard let s = seconds else { return AlarmControl.durationText(minutes) }
+            let rest = s % 60 == 1 ? "einer Sekunde" : "\(s % 60) Sekunden"
+            return s < 60 ? rest : AlarmControl.durationText(s / 60) + " und " + rest
+        }
+    }
 
     /// Erkennt relative Zeitangaben: „Stell einen Timer auf 8 Minuten“, „Timer 1 Stunde 20“, „Weck mich in 20 Minuten“,
     /// „Wecker in einer halben Stunde“. Die Uhrzeit rechnet OSKAR selbst aus – nicht das Modell.
@@ -279,11 +335,26 @@ enum AlarmControl {
                    options: .regularExpression) != nil { return nil }
         if mentionsFollowUp(t) { return nil }
         guard let minutes = durationMinutes(in: t), (1...(24 * 60 - 1)).contains(minutes) else { return nil }
-        return TimerRequest(minutes: minutes, briefing: wantsBriefing(t, timer: isTimer))
+        var r = TimerRequest(minutes: minutes, briefing: wantsBriefing(t, timer: isTimer))
+        #if os(macOS)
+        // Der Mac klingelt sekundengenau, AlarmKit-Wecker nur zur vollen Minute
+        if let m = duration(in: t) {
+            let s = Int((m * 60).rounded())
+            if s >= 1, s % 60 != 0 { r.seconds = s }
+        }
+        // Wer geweckt werden will, braucht die eingebauten Lautsprecher, nicht den Kopfhörer auf dem Nachttisch
+        r.wakeUp = !isTimer && t.range(of: #"\bweck"#, options: .regularExpression) != nil
+        #endif
+        return r
     }
 
     /// Dauer in Minuten aus „8 minuten“, „1 stunde 20“, „eineinhalb stunden“, „einer halben stunde“, „90 sekunden“.
     static func durationMinutes(in t: String) -> Int? {
+        duration(in: t).map { max(1, Int($0.rounded())) }
+    }
+
+    /// Dieselbe Dauer ungerundet, in Minuten.
+    private static func duration(in t: String) -> Double? {
         let words = ["ein": 1, "eine": 1, "einen": 1, "einer": 1, "einem": 1, "eins": 1, "zwei": 2, "drei": 3, "vier": 4,
                      "fünf": 5, "sechs": 6, "sieben": 7, "acht": 8, "neun": 9, "zehn": 10, "elf": 11, "zwölf": 12,
                      "dreizehn": 13, "vierzehn": 14, "fünfzehn": 15, "sechzehn": 16, "siebzehn": 17, "achtzehn": 18,
@@ -303,15 +374,14 @@ enum AlarmControl {
             total += Double(n) * 60; found = true
             // „1 Stunde 20“ ohne „Minuten“
             if let r = t.range(of: #"\b(stunden?|std) (und )?(\d+|\p{L}+)$"#, options: .regularExpression),
-               let m = t[r].split(separator: " ").last.flatMap(num) { return Int(total) + m }
+               let m = t[r].split(separator: " ").last.flatMap(num) { return total + Double(m) }
         }
         if let p = first(#"\b(\d+|\p{L}+) (minuten?|min)\b"#), let n = num(p[0]) { total += Double(n); found = true }
         if let p = first(#"\b(\d+|\p{L}+) (sekunden?|sek)\b"#), let n = num(p[0]) { total += Double(n) / 60; found = true }
         // „Timer auf 8“ ohne Einheit → Minuten
         if !found, t.range(of: #"\b(timer|countdown)\b"#, options: .regularExpression) != nil,
            let p = first(#"\b(auf|für|von) (\d+|\p{L}+)$"#), let n = num(p[1]) { total = Double(n); found = true }
-        guard found else { return nil }
-        return max(1, Int(total.rounded()))
+        return found ? total : nil
     }
 
     static func durationText(_ minutes: Int) -> String {
@@ -322,22 +392,36 @@ enum AlarmControl {
         return parts.joined(separator: " und ")
     }
 
-    /// Stellt einen einmaligen Wecker auf jetzt + Dauer (auf die volle Minute gerundet) und sagt die selbst
-    /// berechnete Uhrzeit an.
+    /// Stellt einen einmaligen Wecker auf jetzt + Dauer und sagt die selbst berechnete Uhrzeit an.
+    /// AlarmKit-Wecker klingeln nur zur vollen Minute, dort wird gerundet; auf dem Mac endet der Timer sekundengenau.
     static func runTimer(_ r: TimerRequest, now: Date = Date()) async -> String {
         let cal = Calendar.current
+        #if os(macOS)
+        let target = now.addingTimeInterval(Double(r.seconds ?? r.minutes * 60))
+        let exact: Date? = target
+        #else
+        let exact: Date? = nil
         let raw = now.addingTimeInterval(Double(r.minutes) * 60)
         // Auf die nächstgelegene volle Minute, aber nie in der Vergangenheit
         var target = cal.date(bySetting: .second, value: 0, of: raw) ?? raw
         if target > raw { target = cal.date(byAdding: .minute, value: -1, to: target) ?? target }
         if raw.timeIntervalSince(target) >= 30 { target = cal.date(byAdding: .minute, value: 1, to: target) ?? target }
+        #endif
         let c = cal.dateComponents([.hour, .minute], from: target)
         let time = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
         let date = cal.isDate(target, inSameDayAs: now) ? "heute" : "morgen"
-        let label = "Timer \(r.minutes) Min."
-        let result = await run(action: "set", time: time, repeatRule: nil, date: date, label: label, newTime: nil, briefing: r.briefing)
-        if result.hasPrefix("Fehler") { return confirm(result) }
-        return "Okay, \(r.briefing ? "Wecker" : "Timer") gestellt: in \(durationText(r.minutes)), also um \(time) Uhr\(date == "morgen" ? " morgen früh" : "")\(r.briefing ? ", mit Briefing" : "")."
+        let label = "Timer \(r.short)"
+        let result = await run(action: "set", time: time, repeatRule: nil, date: date, label: label, newTime: nil, briefing: r.briefing, exact: exact,
+                               wakeUp: r.wakeUp ? true : nil)
+        // Vor iOS 26 kommt hier „Wecker brauchen iOS 26.“ – dann nicht behaupten, der Timer liefe
+        guard result.hasPrefix("Wecker gestellt") else { return confirm(result) }
+        SwarmSignal.shared.showTimer(end: target, now: now)
+        #if os(macOS)
+        let note = riskNote(WakeAlarm(days: [], exact: target))
+        #else
+        let note = ""
+        #endif
+        return "Okay, \(r.briefing || r.wakeUp ? "Wecker" : "Timer") gestellt: in \(r.spoken), also um \(time) Uhr\(date == "morgen" ? " morgen früh" : "")\(r.briefing ? ", mit Briefing" : "")." + note
     }
 
     // MARK: Modell-Antworten absichern
@@ -361,7 +445,11 @@ enum AlarmControl {
     // MARK: Nachwecker
 
     /// Gibt es gerade eine laufende SafeWake-Kontrolle oder einen gestellten Nachwecker?
+    /// Auf dem Mac zählt auch ein Wecker, der gerade schlummert.
     static var hasFollowUps: Bool {
+        #if os(macOS)
+        return MacAlarms.shared.hasPending
+        #else
         #if os(iOS) && canImport(AlarmKit)
         if #available(iOS 26.0, *) {
             if WakeCheck.shared.active || UserDefaults.standard.string(forKey: "safeWakeFallbackID") != nil { return true }
@@ -370,11 +458,15 @@ enum AlarmControl {
         }
         #endif
         return false
+        #endif
     }
 
     /// Stoppt alle Nachwecker – auch einen, der gerade klingelt – und beendet die laufende Kontrolle.
     @discardableResult
     static func stopFollowUps() -> String {
+        #if os(macOS)
+        return MacAlarms.shared.stopAll()
+        #else
         #if os(iOS) && canImport(AlarmKit)
         if #available(iOS 26.0, *) {
             var count = WakeCheck.shared.stopAll() ? 1 : 0
@@ -387,7 +479,8 @@ enum AlarmControl {
             return count == 0 ? "Es sind gerade keine Nachwecker aktiv." : "Alle Nachwecker sind gestoppt."
         }
         #endif
-        return "Nachwecker gibt es nur auf iPhone und iPad."
+        return "Nachwecker brauchen iOS 26."
+        #endif
     }
 
     /// Direktbefehl ohne Modell: „Stopp die Nachwecker“, „Nachwecker aus“, „keine Nachwecker mehr“.
@@ -399,7 +492,7 @@ enum AlarmControl {
     }
 
     /// Die Spracherkennung schreibt „SafeWake“ gern als „Safe Wake“, „Save Wake“, „Safe-Wake“, „Seif Wake“ …
-    static func normalizeSafeWake(_ t: String) -> String {
+    nonisolated static func normalizeSafeWake(_ t: String) -> String {
         t.replacingOccurrences(of: #"\b(safe|save|safes|saves|seif|sef|säf|sejf|seyf|safety)\s*-?\s*(wake|wakes|weak|wäik|weik|wejk|wake ?up|way|weg|weck|wek|weg's)\b"#, with: "safewake",
                                options: [.regularExpression, .caseInsensitive])
     }
