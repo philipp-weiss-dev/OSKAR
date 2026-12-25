@@ -12,7 +12,7 @@ enum AlarmControl {
     // MARK: Werkzeug
 
     static func run(action: String, time: String?, repeatRule: String?, date: String?, label: String?, newTime: String?,
-                    briefing: Bool? = nil, exact: Date? = nil, wakeUp: Bool? = nil) async -> String {
+                    briefing: Bool? = nil, safeWake: Bool? = nil, exact: Date? = nil, wakeUp: Bool? = nil) async -> String {
         #if os(macOS) || canImport(AlarmKit)
         guard #available(iOS 26.0, *) else { return "Wecker brauchen iOS 26." }
         let store = AlarmStore.shared
@@ -45,6 +45,7 @@ enum AlarmControl {
             a.label = label ?? ""
             // Morning Briefing nur, wenn ausdrücklich gewünscht
             a.briefing = briefing ?? false
+            if let safeWake { a.safeWake = safeWake }
             a.exact = exact
             a.wakeUp = wakeUp
             await store.upsert(a)
@@ -178,6 +179,8 @@ enum AlarmControl {
         func has(_ p: String) -> Bool { t.range(of: p, options: .regularExpression) != nil }
 
         if mentionsSafeWake {
+            // „Stell einen Wecker um 7 mit SafeWake“ ist ein neuer Wecker, kein Umschalten (→ matchSet, ohne Uhrzeit → Modell)
+            if wantsNewAlarm(t) { return nil }
             // „SafeWake für alle Wecker an“ → alle; ohne Uhrzeit sonst der einzige Wecker
             let target = first ?? (has(#"\balle[nm]?\b"#) ? "*" : nil)
             if has(#"\b(aus|ab|deaktivier\w*|ausschalt\w*|weg|ohne|entfern\w*)\b"#) { return ("safewake_off", target, nil, nil, nil, nil) }
@@ -219,6 +222,15 @@ enum AlarmControl {
         return nil
     }
 
+    /// Neuer Wecker („einen Wecker“, „weck mich“, „Wecker um 7 mit SafeWake“) statt Einstellung an einem bestehenden
+    /// („SafeWake beim Wecker um 7 an“, „den Wecker um 7 mit SafeWake“)? `t` klein geschrieben und mit „safewake“ in einem Wort.
+    private static func wantsNewAlarm(_ t: String) -> Bool {
+        func has(_ p: String) -> Bool { t.range(of: p, options: .regularExpression) != nil }
+        if has(#"\b(lösch\w*|entfern\w*|deaktivier\w*|aktivier\w*)\b|\b(für|bei|von|an) (einen|einem|nen) (\w+ )?wecker"#) { return false }
+        if has(#"\bweck\w* mich\b|\b(einen|nen|neue[nr]?) (\w+ )?wecker\b"#) { return true }
+        return has(#"^(oskar |bitte )*wecker (für|um|auf)\b.*\b(mit|ohne) (safewake|aufstehkontrolle)\b"#) && !has(#"\b(an|aus|ein)$"#)
+    }
+
     static func confirm(_ result: String) -> String {
         result.hasPrefix("Fehler") ? result.replacingOccurrences(of: "Fehler: ", with: "Das hat nicht geklappt: ") : result
     }
@@ -239,7 +251,7 @@ enum AlarmControl {
     /// Erkennt eindeutige Weckwünsche ohne Modell: „Stell mir einen Wecker für morgen um 9“, „Weck mich um halb sieben“,
     /// „Wecker um 6:30 werktags mit SafeWake“. Alles andere (ändern, löschen, unklar) geht ans Modell.
     static func matchSet(_ raw: String) -> SetRequest? {
-        let t = raw.lowercased()
+        let t = normalizeSafeWake(raw.lowercased())
             .replacingOccurrences(of: "[,!?„“\"]", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
@@ -283,7 +295,8 @@ enum AlarmControl {
             if t.contains("übermorgen") { date = "übermorgen" } else if t.contains("morgen") && !t.contains("morgens") { date = "morgen" }
             else if t.contains("heute") { date = "heute" }
         }
-        let safe = t.contains("safewake") || t.contains("safe wake")
+        let safe = t.range(of: #"safewake|aufstehkontrolle"#, options: .regularExpression) != nil
+            && t.range(of: #"\b(ohne|kein\w*) (briefing (und|oder) |musik (und|oder) )?(safewake|aufstehkontrolle)|\b(safewake|aufstehkontrolle) (aus|weg)\b"#, options: .regularExpression) == nil
         return SetRequest(time: String(format: "%02d:%02d", hh, minute), repeatRule: rule, date: date, safeWake: safe,
                           briefing: wantsBriefing(t, timer: false))
     }
@@ -291,8 +304,7 @@ enum AlarmControl {
     /// Führt einen erkannten Weckwunsch aus und liefert eine kurze Bestätigung.
     static func runSet(_ r: SetRequest) async -> String {
         let result = await run(action: "set", time: r.time, repeatRule: r.repeatRule, date: r.date, label: nil, newTime: nil,
-                               briefing: r.briefing)
-        if r.safeWake, !result.hasPrefix("Fehler") { _ = await run(action: "safewake_on", time: r.time, repeatRule: nil, date: nil, label: nil, newTime: nil) }
+                               briefing: r.briefing, safeWake: r.safeWake)
         return result.hasPrefix("Fehler") ? result.replacingOccurrences(of: "Fehler: ", with: "Das hat nicht geklappt: ")
             : result.replacingOccurrences(of: "Wecker gestellt: ", with: "Okay, Wecker gestellt: ") + (r.safeWake ? " Mit SafeWake." : "")
     }
