@@ -10,10 +10,10 @@ final class SwarmOverlayRenderer {
     struct Dot {
         var center: SIMD2<Float>
         var radius: Float
-        /// 0 = Glühen, 1 = Punkt, 2 = Ring
+        /// 0 = Glühen, 1 = Punkt, 2 = Ring, 3 = Lichtspur, 4 = weiche Druckwelle
         var kind: Float
         var color: SIMD4<Float>
-        /// x: 0 = deckt ab, 1 = leuchtet nur (addiert)
+        /// x: 0 = deckt ab, 1 = leuchtet nur (addiert); y, z: bei der Lichtspur halbe Länge samt Richtung
         var extra: SIMD4<Float> = .zero
     }
 
@@ -32,7 +32,12 @@ final class SwarmOverlayRenderer {
     vertex Out dotVertex(uint v [[vertex_id]], uint i [[instance_id]], constant Dot *dots [[buffer(0)]], constant float2 &size [[buffer(1)]]) {
         float2 c = float2(v & 1, v >> 1) * 2 - 1;
         Dot d = dots[i];
-        float2 p = (d.center + c * d.radius) / size * 2 - 1;
+        float2 q = c * d.radius;
+        if (d.kind > 2.5 && d.kind < 3.5) {
+            float len = length(d.extra.yz); float2 dir = len > 0.01 ? d.extra.yz / len : float2(1, 0);
+            q = dir * c.x * (d.radius + len) + float2(-dir.y, dir.x) * c.y * d.radius;
+        }
+        float2 p = (d.center + q) / size * 2 - 1;
         Out o; o.pos = float4(p.x, -p.y, 0, 1); o.uv = c; o.kind = d.kind; o.color = d.color; o.light = d.extra.x; return o;
     }
     fragment float4 dotFragment(Out in [[stage_in]]) {
@@ -40,6 +45,12 @@ final class SwarmOverlayRenderer {
         float a;
         if (in.kind < 0.5) { float k = saturate(1 - r); a = k * k * (3 - 2 * k); }
         else if (in.kind < 1.5) { a = 1 - smoothstep(0.55, 1.0, r); }
+        else if (in.kind > 2.5 && in.kind < 3.5) {
+            // Zum Kopf hin (rechts) hell, nach hinten auslaufend
+            float side = saturate(1 - abs(in.uv.y)), ahead = saturate((in.uv.x + 1) * 0.5), tip = saturate((1 - abs(in.uv.x)) * 5);
+            a = side * side * (3 - 2 * side) * (0.12 + 0.88 * ahead * ahead) * tip;
+        }
+        else if (in.kind > 3.5) { float k = (r - 0.78) / (r > 0.78 ? 0.09 : 0.13); a = exp(-k * k) * saturate((1 - r) * 8); }
         else { a = smoothstep(0.72, 0.86, r) * (1 - smoothstep(0.86, 1.0, r)); }
         a *= in.color.a;
         return float4(in.color.rgb * a, a * (1 - in.light));

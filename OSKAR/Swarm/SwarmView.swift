@@ -17,7 +17,7 @@ struct SwarmView: View {
     @State private var box = EngineBox()
     /// Große Ansicht: Läuft gerade eine Vorschau, pausiert sie ganz (sie ist ohnehin verdeckt).
     @State private var throttled = SwarmView.previews > 0
-    private var engine: SwarmEngine { box.engine(preview ? 120 : compact ? 200 : 560) }
+    private var engine: SwarmEngine { box.engine(preview ? 120 : compact ? 200 : 560, dust: preview || compact ? 0 : EngineBox.dust) }
 
     @MainActor static var previews = 0 {
         didSet { NotificationCenter.default.post(name: .swarmPreviewsChanged, object: nil) }
@@ -43,9 +43,14 @@ struct SwarmView: View {
                 if !compact || now.timeIntervalSince(Self.lastMainFrame) > 0.5 { signal.level *= Float(exp(-dt * 3)) }
                 if !compact, !preview { Self.lastMainFrame = now }
                 // Abschnitt des laufenden Songs (kann an einem Drop kurz einen Gefühls-Akzent setzen → vor der Emotion lesen)
-                let music = compact ? nil : signal.musicFrame()
+                var heard = compact || preview ? nil : signal.danceFrame()
+                heard?.titled = signal.musicTimeline != nil
+                let music = compact ? nil : signal.musicFrame(heard: heard)
                 var cues = SwarmEngine.Cues(gestures: preview || compact ? [] : signal.takeGestures(), look: signal.currentLook, face: signal.currentFace,
                                             pitch: signal.pitch, stress: signal.stress, baseline: signal.baseline)
+                if heard?.titled == true { heard?.mood = music?.mix }
+                cues.dance = heard
+                cues.danceOptions = signal.danceOptions
                 // Figuren, Gewissheit und Fortfliegen zeigt nur der große Schwarm – die Vorschau bleibt eine ruhige Kugel
                 if !preview {
                     cues.now = Date()
@@ -58,10 +63,17 @@ struct SwarmView: View {
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
                             music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat, cues: cues)
                 draw(&ctx, size: size)
+                #if os(macOS)
+                if !preview, !compact { box.lights.draw(engine, base: palette, second: secondPalette, size: size) }
+                #endif
             } symbols: {
                 GlowSprite(palette: palette).tag(0)
+                GlowSprite(palette: secondPalette).tag(1)
             }
         }
+        #if os(macOS)
+        .overlay { if !preview, !compact { DanceLights(view: box.lights).allowsHitTesting(false) } }
+        #endif
         .background(compact ? Color.clear : Color.black)
         .onAppear { if preview { SwarmView.previews += 1 } }
         .onDisappear { if preview { SwarmView.previews = max(0, SwarmView.previews - 1) } }
@@ -95,10 +107,10 @@ struct SwarmView: View {
 
         // Zentraler Lichtkern – rückt leicht in Blickrichtung, atmet mit dem Körper
         let look = engine.gazeOnScreen
-        let coreCenter = CGPoint(x: center.x + CGFloat(look.x * scale * 0.14),
-                                 y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift) * scale))
-        let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor)
-        let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost)
+        let coreCenter = CGPoint(x: center.x + CGFloat((look.x * 0.14 + engine.danceShift.x) * scale),
+                                 y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift + engine.danceShift.y) * scale))
+        let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor * engine.dance.coreSize)
+        let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost + engine.dance.shine)
             * Double((1 - 0.65 * figure) * (0.7 + 0.3 * engine.certainty) * engine.presence)
         let coreTint = Color(red: pal.core.r * Double(ft.x), green: pal.core.g * Double(ft.y), blue: pal.core.b * Double(ft.z))
         ctx.fill(Path(ellipseIn: CGRect(x: coreCenter.x - coreR, y: coreCenter.y - coreR, width: coreR * 2, height: coreR * 2)),
@@ -106,6 +118,10 @@ struct SwarmView: View {
                                        center: coreCenter, startRadius: 0, endRadius: coreR))
 
         guard let sprite = ctx.resolveSymbol(id: 0) else { return }
+        // Beim Tanzen trägt jeder zweite Punkt die Farbe der Song-Stimmung
+        let dance = engine.dance.visible, second = signal.danceOptions.colors && dance > 0.01 ? ctx.resolveSymbol(id: 1) : nil
+        let secondDot = secondPalette.dot, dotShare = Double(dance)
+        let secondColor = Color(red: pal.dot.r + (secondDot.r - pal.dot.r) * dotShare, green: pal.dot.g + (secondDot.g - pal.dot.g) * dotShare, blue: pal.dot.b + (secondDot.b - pal.dot.b) * dotShare)
 
         // Farbe: Ruhe = Tiefblau, Sprechen = Cyan, Denken = leicht violett; Emotion färbt über den Filter
         let coreColor = Color(red: min(1, pal.dot.r + Double(think) * 0.1), green: max(0, pal.dot.g - Double(think) * 0.1), blue: pal.dot.b)
@@ -113,7 +129,7 @@ struct SwarmView: View {
         ctx.drawLayer { ctx in
         ctx.addFilter(.colorMultiply(tint))
         ctx.blendMode = .plusLighter
-        for p in engine.particles {
+        for (i, p) in engine.particles.enumerated() {
             // Kamera-Rotation
             let x1 = p.pos.x * cy - p.pos.z * sy
             let z1 = p.pos.x * sy + p.pos.z * cy
@@ -125,16 +141,24 @@ struct SwarmView: View {
             let depth = (z2 + 1.3) / 2.6 // 0 hinten … 1 vorne
             let b = max(0.05, min(1.6, p.brightness)) * (0.35 + 0.65 * depth)
 
-            let wide = (15 + 10 * speak) * shrink
+            let wide = (15 + 10 * speak - 4 * dance) * shrink
             let glow = CGFloat((wide + (fineGlow - wide) * figure) * persp * (0.6 + b * 0.5))
             // Aus dem Bild geflogen → nichts zu zeichnen
             guard visible.insetBy(dx: -glow, dy: -glow).contains(CGPoint(x: sx, y: syP)) else { continue }
-            ctx.opacity = Double(b) * 0.8 * veil
-            ctx.draw(sprite, in: CGRect(x: sx - glow, y: syP - glow, width: glow * 2, height: glow * 2))
+            let place = CGRect(x: sx - glow, y: syP - glow, width: glow * 2, height: glow * 2)
+            let other = second != nil && i % 2 == 1
+            if other, let second {
+                ctx.opacity = Double(b) * 0.8 * veil * Double(dance)
+                ctx.draw(second, in: place)
+            }
+            if !other || dance < 0.99 {
+                ctx.opacity = Double(b) * 0.8 * veil * (other ? Double(1 - dance) : 1)
+                ctx.draw(sprite, in: place)
+            }
 
             let dot = CGFloat((compact ? 0.62 : 1.1) * persp * (0.7 + b * 0.4))
             ctx.opacity = Double(min(1, b)) * veil
-            ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(coreColor))
+            ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(other ? secondColor : coreColor))
         }
         }
     }
@@ -158,6 +182,7 @@ extension SwarmView {
     }
 
     var palette: Palette { Palette(engine.shownColor ?? signal.previewColor ?? signal.color) }
+    var secondPalette: Palette { signal.danceOptions.colors ? Palette(engine.dance.accent) : palette }
 }
 
 private struct GlowSprite: View {
@@ -194,10 +219,17 @@ private struct SwarmPreview: View {
 
 
 private final class EngineBox {
+    /// Feine Punkte, die beim Tanzen dazukommen (nur auf dem Mac, dort hört OSKAR mit).
+    #if os(macOS)
+    static let dust = 1500
+    @MainActor lazy var lights = DanceLightsView()
+    #else
+    static let dust = 0
+    #endif
     private var made: SwarmEngine?
-    func engine(_ count: Int) -> SwarmEngine {
+    func engine(_ count: Int, dust: Int) -> SwarmEngine {
         if let made { return made }
-        let e = SwarmEngine(count: count)
+        let e = SwarmEngine(count: count, dust: dust)
         made = e
         return e
     }

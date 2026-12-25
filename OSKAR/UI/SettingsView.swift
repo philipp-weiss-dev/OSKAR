@@ -39,6 +39,13 @@ struct SettingsView: View {
     @AppStorage("chatFontSize") private var chatFontSize: Double = 15
     @AppStorage("chatFontDesign") private var chatFontDesign = "default"
     @State private var musicVisualizer = Prefs.musicVisualizer
+    #if os(macOS)
+    @State private var danceToSound = Prefs.danceToSound
+    @State private var danceOffset = Double(Prefs.danceOffset)
+    @State private var danceStyle = Prefs.danceStyle
+    @State private var danceSpecials = Prefs.danceSpecials
+    @State private var danceColors = Prefs.danceColors
+    #endif
     @State private var voiceID = Prefs.voiceID
     @State private var cloneVoices = CloneVoice.all()
     @State private var speechRate = Prefs.speechRate
@@ -255,6 +262,34 @@ struct SettingsView: View {
                 } header: { Text("Spotify") } footer: {
                     Text("Für automatisches Abspielen (Spotify Premium): auf developer.spotify.com eine App anlegen, als Redirect-URI \(SpotifyAuth.redirectURI) eintragen, „Web API“ aktivieren, Client-ID hier einfügen und anmelden. Für die Song-Stimmung fragt OSKAR das eingestellte Modell einmal pro Song nach Titel und Interpret.")
                 }
+
+                #if os(macOS)
+                if DanceListener.available {
+                    Section {
+                        Toggle("Zum echten Ton tanzen", isOn: $danceToSound)
+                            .onChange(of: danceToSound) { _, on in Prefs.danceToSound = on; DanceListener.shared.refresh() }
+                        if danceToSound {
+                            Text(DanceListener.shared.status).font(.footnote).foregroundStyle(.secondary)
+                            Picker("Tanzstil", selection: $danceStyle) {
+                                ForEach(DanceStyle.allCases, id: \.self) { Text($0.label).tag($0) }
+                            }
+                            .onChange(of: danceStyle) { _, v in Prefs.danceStyle = v }
+                            Text(danceStyle.detail).font(.footnote).foregroundStyle(.secondary)
+                            Toggle("Specials: zusammenziehen und explodieren", isOn: $danceSpecials)
+                                .onChange(of: danceSpecials) { _, v in Prefs.danceSpecials = v }
+                            Toggle("Farben passend zur Stimmung", isOn: $danceColors)
+                                .onChange(of: danceColors) { _, v in Prefs.danceColors = v }
+                            VStack(alignment: .leading) {
+                                Text("Feineinstellung: \(danceOffset > 0 ? "+" : "")\(Int(danceOffset)) ms")
+                                Slider(value: $danceOffset, in: -200...500, step: 10)
+                                    .onChange(of: danceOffset) { _, v in Prefs.danceOffset = Int(v) }
+                            }
+                        }
+                    } header: { Text("Tanz") } footer: {
+                        Text("OSKAR hört mit, was Spotify und Apple Music ausgeben, und tanzt dazu: Der Schwarm wogt im Takt als lebendige Kugel, zieht sich vor Höhepunkten zusammen und explodiert, selten wächst eine Figur daraus. Bewegungen, Kraft und Farben richten sich nach der Stimmung des Songs. Der Ton bleibt auf dem Mac, nur die letzten 12 Sekunden im Arbeitsspeicher. macOS fragt einmal um Erlaubnis und zeigt an, solange OSKAR mithört. Tanzt er mit Bluetooth-Kopfhörern zu früh, schieb den Regler nach rechts.")
+                    }
+                }
+                #endif
 
                 Section {
                     NavigationLink {

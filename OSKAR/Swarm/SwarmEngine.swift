@@ -35,6 +35,20 @@ final class SwarmSignal: @unchecked Sendable {
         set { musicTimeline = newValue.map { MoodTimeline(single: $0) } }
     }
 
+    /// Was aus dem echten Ton herausgehört wird (nur Mac, wenn eingeschaltet). Hat Vorrang vor geschätztem Takt und Umschwüngen.
+    /// Wird pro Bild gefragt, damit ein Drop sofort ankommt.
+    var danceSource: (@Sendable () -> DanceState)?
+    /// So viel später kommt der Ton im Ohr an.
+    var danceDelay: Double = 0
+    /// Tanzstil aus den Einstellungen.
+    var danceOptions = DanceShow.Options()
+    var dance: DanceState? {
+        guard var d = danceSource?() else { return nil }
+        d.delay = danceDelay
+        return d
+    }
+    func danceFrame(at now: Date = Date()) -> DanceFrame? { dance?.frame(at: now.timeIntervalSinceReferenceDate) }
+
     /// Anzeige der aktuellen Song-Stimmung (Abschnitt, falls der Song einen Verlauf hat).
     var musicLabel: String? { musicTimeline?.label(at: songPosition.map { $0.seconds + Date().timeIntervalSince($0.at) }) }
 
@@ -70,8 +84,14 @@ final class SwarmSignal: @unchecked Sendable {
     private var accentAt = Date.distantPast
     /// Wie `musicNow`, setzt aber an einer harten Grenze einmal einen kurzen, zur neuen Stimmung passenden
     /// Gefühls-Akzent – nur im Ruhemodus und wenn OSKAR nicht gerade selbst ein Gefühl zeigt. Vom Renderer pro Frame.
-    func musicFrame() -> MusicNow? {
+    /// `heard`: Ist der echte Ton bekannt, gelten dessen Takt und Umschwünge statt der geschätzten.
+    func musicFrame(heard: DanceFrame? = nil) -> MusicNow? {
         let now = Date()
+        if let heard {
+            let m = musicNow(at: now)
+            guard let mix = m?.mix ?? dance?.mix else { return nil }
+            return MusicNow(mix: mix, index: m?.index ?? -1, cut: false, beat: heard.beat)
+        }
         guard let m = musicNow(at: now) else { return nil }
         let key = timelineID &* 64 &+ m.index
         if m.cut, mode == .idle, currentEmotion == .neutral,
@@ -253,6 +273,8 @@ final class SwarmSignal: @unchecked Sendable {
 final class SwarmEngine {
     struct Particle {
         var pos: SIMD3<Float>
+        /// Platz ohne Tanz: folgt seinem Ziel weich. `pos` ist derselbe Punkt in der Tanzhaltung dieses Bildes.
+        var rest = SIMD3<Float>(repeating: 0)
         let home: SIMD3<Float>   // Punkt auf Einheitskugel
         let seed: Float
         let shell: Float          // individueller Radius 0.82…1.18
@@ -403,7 +425,9 @@ final class SwarmEngine {
     var bodyLift: Float { bodyY.x }
     var glowBoost: Float { max(-0.3, glow.x) }
 
-    init(count: Int = 560) {
+    /// `dust`: feine Punkte, die nur beim Tanzen dazukommen.
+    init(count: Int = 560, dust: Int = 0) {
+        dance = DanceShow(count: count, dust: dust)
         let golden = Float.pi * (3 - sqrt(5))
         particles = (0..<count).map { i in
             let y = 1 - (Float(i) / Float(count - 1)) * 2
@@ -419,6 +443,7 @@ final class SwarmEngine {
                 speed: .random(in: 0.6...1.4)
             )
         }
+        for i in particles.indices { particles[i].rest = particles[i].pos }
     }
 
     var level: Float { smoothedLevel }
@@ -445,6 +470,9 @@ final class SwarmEngine {
         var figure: SwarmFigure?
         var certainty: Float = 1
         var presence = SwarmSignal.Presence()
+        /// Drop, Break und Gesang aus dem echten Ton.
+        var dance: DanceFrame?
+        var danceOptions = DanceShow.Options()
         /// Für Timer und Uhr.
         var now = Date()
     }
@@ -480,13 +508,14 @@ final class SwarmEngine {
             let drift = 0.5 * sin(tm * 0.37) + 0.3 * sin(tm * 0.91 + 1.3) + 0.2 * sin(tm * 2.3 + 0.4)
             beatPhase = (beatPhase + dt * feel.rate * (1 + 0.08 * drift)).truncatingRemainder(dividingBy: 1000)
         }
-        fieldTime += Double(dt * feel.speed)
+        fieldTime += Double(dt * feel.speed * (1 - 0.5 * rest))
         cameraTime += Double(dt * (0.6 + 0.4 * feel.speed))
         let t = Float(fieldTime.truncatingRemainder(dividingBy: 10_000))
         let pulse = emotionPulse()
         // Song-Stimmung langsam überblenden (ca. 2 s), damit Song- und Abschnittswechsel weich wirken;
         // an einer harten Grenze (Drop, Break) in ca. 0,4 s, damit der Umschwung sichtbar sitzt
-        motion.approach(music?.motion ?? MusicMood.Motion(), 1 - exp(-dt * (musicCut ? 7 : 0.8)))
+        let turned = musicCut || (cues.dance?.dropAge ?? 9) < 0.45 || (cues.dance?.resting == true && rest < 0.5)
+        motion.approach(style(music, cues.dance), 1 - exp(-dt * (turned ? 7 : 0.8)))
 
         // Pegel glätten (schnell rauf, langsam runter)
         let k: Float = level > smoothedLevel ? 18 : 4
@@ -509,10 +538,11 @@ final class SwarmEngine {
 
         // Song-Stimmung wirkt nur im Ruhemodus. Alle Winkel/Phasen werden aufsummiert (nie Zeit × Tempo).
         let viz = wI / total
-        let idleSpeed = 1 + viz * (motion.speed - 1)
+        // Im Break kommt die Drehung fast zur Ruhe (Stand vom letzten Bild – ändert sich langsam)
+        let idleSpeed = (1 + viz * (motion.speed - 1)) * (1 - 0.7 * rest)
         idleSpin += dt * feel.speed * idleSpeed * 0.12 * mood.twist
         speakSpin += dt * feel.speed * 0.22 * mood.twist
-        musicTime += dt * motion.chaosRate * viz
+        musicTime += dt * motion.chaosRate * viz * (1 - 0.7 * rest)
         if let beat, viz > 0.01 {
             // Wogen der Musik ebenfalls im Takt (ganze Takte bzw. halbe/doppelte)
             let k = Self.beatMultiple(for: motion.swayRate, beatHz: beat.hz, options: [0.125, 0.25, 0.5, 1])
@@ -524,11 +554,14 @@ final class SwarmEngine {
         } else {
             swayPhase += dt * motion.swayRate * 2 * .pi * viz
         }
-        swirlPhase += dt * motion.swirl * 0.8 * viz
+        stepDance(dt: dt, cues.dance, viz, cues.danceOptions)
+        swirlPhase += dt * (motion.swirl * 0.8 * (1 - 0.8 * rest) + 1.5 * dropGlow) * viz
         // Denk-Ringe: langsamer als ein Ladekreisel und im Tempo unregelmäßig – mal stockend, mal flüssiger
         let tm = Float(time.truncatingRemainder(dividingBy: 100_000))
         thinkPhase += dt * feel.speed * (0.62 + 0.28 * (0.6 * sin(tm * 0.21) + 0.4 * sin(tm * 0.57 + 2)))
-        let follow = 1 - exp(-dt * (5.5 + 10 * motion.chaos * viz))
+        // Getanzt wird darüber (`DanceShow`); hier geht es nur um die Kugel darunter
+        let pull = 5.5 + 10 * motion.chaos * viz + 2.5 * dancing * viz
+        let follow = 1 - exp(-dt * pull)
         let lvl = smoothedLevel
 
         stepFigure(dt: dt, cues: cues)
@@ -550,7 +583,7 @@ final class SwarmEngine {
             if gathered > 0.999 {
                 // Punkt steht ganz in der Figur – die Kugelbewegung muss dafür nicht gerechnet werden
                 let (spot, light) = figureSpot(i, p, t, lvl, elapsed)
-                settle(i, to: spot, bright: light, follow)
+                settle(i, to: spot, bright: light, follow, dances: 0)
                 continue
             }
             func add(_ r: (SIMD3<Float>, Float), _ w: Float) {
@@ -563,7 +596,7 @@ final class SwarmEngine {
             // Richtung mitteln, Abstand zur Mitte separat mitteln → beim Moduswechsel
             // fällt die Wolke nicht in sich zusammen (Mittel gegenüberliegender Punkte ≈ 0).
             let dirLen = simd_length(sum)
-            var target = dirLen > 0.0001 ? sum / dirLen * (radius / total) : p.pos
+            var target = dirLen > 0.0001 ? sum / dirLen * (radius / total) : p.rest
             target = applyFeel(target, p, t, pulse)
             target = applyMusic(target, p, viz)
             if unsure > 0 {
@@ -575,10 +608,10 @@ final class SwarmEngine {
             var light = bright / total * feel.bright * shine
             if gathered > 0 {
                 let (spot, figureLight) = figureSpot(i, p, t, lvl, elapsed)
-                settle(i, to: body + (spot - body) * gathered, bright: light + (figureLight - light) * gathered, follow)
+                settle(i, to: body + (spot - body) * gathered, bright: light + (figureLight - light) * gathered, follow, dances: 1 - gathered)
             } else {
                 if figured { light *= auraBright }
-                settle(i, to: body, bright: light, follow)
+                settle(i, to: body, bright: light, follow, dances: 1)
             }
         }
     }
@@ -679,7 +712,8 @@ final class SwarmEngine {
         awayDirection = d
         awayAmount = 1
         for i in particles.indices where !Self.staysBehind(i) {
-            particles[i].pos = flown(i, particles[i].home).0
+            particles[i].rest = flown(i, particles[i].home).0
+            particles[i].pos = particles[i].rest
         }
     }
 
@@ -703,14 +737,17 @@ final class SwarmEngine {
     }
 
     /// Punkt an sein Ziel ziehen – letzter Schritt für Kugel und Figur.
-    private func settle(_ i: Int, to target: SIMD3<Float>, bright: Float, _ follow: Float) {
+    /// `dances`: wie sehr er mittanzt (Punkte einer Figur gar nicht, damit sie lesbar bleibt).
+    private func settle(_ i: Int, to target: SIMD3<Float>, bright: Float, _ follow: Float, dances: Float) {
         var goal = target, light = bright
         if awayAmount > 0 {
             let (v, f) = flown(i, target)
             goal = v; light *= f
         }
-        particles[i].pos += (goal - particles[i].pos) * follow
-        particles[i].brightness = light
+        particles[i].rest += (goal - particles[i].rest) * follow
+        let (p, shown) = dance.pose(i, rest: particles[i].rest, light: light, toWorld.x, toWorld.y, toWorld.z, share: dances * (1 - awayAmount))
+        particles[i].pos = p
+        particles[i].brightness = shown
     }
 
     // MARK: - Körpersprache
@@ -780,6 +817,12 @@ final class SwarmEngine {
             target = faceDir ?? SIMD3(0.06 * sin(tm * 0.31), 0.03 * sin(tm * 0.43), 1); focusTarget = 0.85
         case .idle:
             target = SIMD3(0.45 * sin(tm * 0.071) + 0.2 * sin(tm * 0.23), 0.25 * sin(tm * 0.053 + 1), 1); focusTarget = 0.35
+            // Gesang: wendet sich dem Nutzer zu, als sänge er mit
+            if song > 0.01 {
+                let toUser = faceDir ?? SIMD3(0.12 * sin(tm * 0.31), 0.05, 1)
+                target += (toUser - target) * song
+                focusTarget += 0.5 * song
+            }
         }
         if breath > 0.3, mode != .speaking { target = faceDir ?? SIMD3(0, 0.03, 1); focusTarget = max(focusTarget, 0.9) }
         if let look = cues.look, mode != .thinking {
@@ -864,16 +907,44 @@ final class SwarmEngine {
         v *= 1 + (p.shell - 1) * (m.spread - 1) * 1.5 * w
         // Weiches Wogen über die Oberfläche
         let lat = simd_dot(dir, mood.axis)
-        v *= 1 + m.sway * w * sin(lat * 3 + swayPhase + p.seed * 0.4)
+        v *= 1 + m.sway * (1 - 0.6 * rest) * w * sin(lat * 3 + swayPhase + p.seed * 0.4)
+        // Break: etwas lockerer, schwebt langsam
+        if rest > 0.01 { v *= 1 + rest * w * ((p.shell - 1) * 0.35 + 0.02 * sin(Float(time.truncatingRemainder(dividingBy: 1000)) * 0.9 + p.seed * 6)) }
         // Durcheinanderwirbeln (schnelle Songs)
         if m.chaos > 0.002 {
             let q = p.home * 2.3 + SIMD3(repeating: musicTime + p.seed * 9)
             let n = SIMD3(noise(q), noise(q + SIMD3(5.2, 1.3, 7.7)), noise(q + SIMD3(2.9, 8.1, 3.4)))
-            v += n * (m.chaos * w * len)
+            v += n * (m.chaos * w * len * (1 - 0.8 * rest))
         }
         // Schweben und Heben/Senken
-        v.y += (m.bob * sin(swayPhase * 1.3 + p.home.y * 1.5) + m.lift) * w
+        v.y += (m.bob * (1 - 0.5 * rest) * sin(swayPhase * 1.3 + p.home.y * 1.5) + m.lift) * w
         return v
+    }
+
+    // MARK: - Tanz zum echten Ton
+
+    /// Break (0…1), Gesang (0…1), Leuchten nach dem Drop (1 → 0) – weich überblendet.
+    private var rest: Float = 0, song: Float = 0, dropGlow: Float = 0
+    /// Wie sehr gerade nach echtem Ton getanzt wird (0…1).
+    private var dancing: Float = 0
+    /// Gestalten, Sammeln und Explodieren (siehe `DanceShow`).
+    private(set) var dance: DanceShow
+    /// Verschiebung des tanzenden Körpers (für den Lichtkern).
+    var danceShift: SIMD2<Float> { dance.shift * dance.visible }
+
+    private func stepDance(dt: Float, _ d: DanceFrame?, _ w: Float, _ options: DanceShow.Options) {
+        rest += ((d?.resting == true ? 1 : 0) - rest) * (1 - exp(-dt * (d?.resting == true ? 1.8 : 6)))
+        song += ((d.map { $0.vocals > 0.25 ? min(1, $0.vocals * 1.5) : 0 } ?? 0) - song) * (1 - exp(-dt * 1.8))
+        dancing += ((d == nil ? 0 : 1) - dancing) * (1 - exp(-dt * 2))
+        dropGlow = d?.dropAge.map { exp(-$0 * 1.6) * (d?.dropSize ?? 1) } ?? 0
+        dance.step(dt: dt, d, weight: w, options: options)
+    }
+
+    /// Zielstil: Klang des Songs, dazu seine Stimmung laut Titel, falls bekannt.
+    private func style(_ music: MoodMix?, _ d: DanceFrame?) -> MusicMood.Motion {
+        var m = music?.motion ?? MusicMood.Motion()
+        if let d { m.approach(d.character.motion(bpm: d.bpm), d.character.known * (d.titled ? 0.5 : 1)) }
+        return m
     }
 
     // MARK: - Modus-Felder

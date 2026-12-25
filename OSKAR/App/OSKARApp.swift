@@ -10,7 +10,12 @@ struct OSKARApp: App {
             RootView()
                 .environment(model)
                 .preferredColorScheme(.dark)
-                .onAppear { model.onLaunch() }
+                .onAppear {
+                    model.onLaunch()
+                    #if os(macOS)
+                    DanceListener.shared.refresh()
+                    #endif
+                }
                 .onChange(of: scenePhase) { _, phase in if phase == .active { model.didBecomeActive() } }
                 #if os(iOS) && canImport(SpotifyiOS)
                 .onOpenURL { SpotifyRemote.shared.handle($0) }
