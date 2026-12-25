@@ -125,6 +125,14 @@ enum ToolBox {
                            "send": bool("true (Standard) = abschicken; false = nur ins Eingabefeld legen, wenn der Nutzer selbst schicken will"),
                            "current_chat": bool("Nur wenn das Werkzeug es verlangt (keine Nummer in den Kontakten): in den gerade offenen WhatsApp-Chat einfügen")],
                           required: ["to", "text"]))
+        tools.append(tool("phone_call", "OSKAR ruft selbst an und führt das Gespräch für den Nutzer: Termin beim Arzt, Friseur oder Amt vereinbaren, Tisch reservieren, etwas erfragen. Den Kalender kennt er dabei, freie Zeiten also NICHT vorher nachsehen und danach NICHT create_calendar_event aufrufen – einen vereinbarten Termin trägt er selbst ein. Nur, wenn OSKAR sprechen soll; will der Nutzer selbst telefonieren, open_app mit Telefon. Der Nutzer gibt den Anruf in einer Vorschau frei. Das Werkzeug kehrt sofort zurück, das Ergebnis meldet OSKAR nach dem Auflegen von allein.",
+                          ["to": str("Wen anrufen: Name aus den Kontakten, Praxis oder Geschäft (mit Ort), oder Nummer aus find_places"),
+                           "number": str("Nur wenn der Nutzer oder eine gelesene Seite sie nennt: Telefonnummer. Nie raten – sonst weglassen, OSKAR schlägt sie nach"),
+                           "request": str("Vervollständigt „Ich möchte gern …“, z. B. „einen Termin zur Zahnreinigung vereinbaren“"),
+                           "title": str("Kurzer Kalendertitel, z. B. „Zahnreinigung“"),
+                           "wishes": str("Zeitwünsche und Grenzen des Nutzers, z. B. „ab nächster Woche, am liebsten nachmittags“"),
+                           "details": str("Angaben, die OSKAR auf Nachfrage nennen darf, nur vom Nutzer genannte, z. B. „gesetzlich versichert, war schon Patient“"),
+                           "minutes": num("Dauer des Termins in Minuten (Standard 60)")], required: ["to", "request", "title"]))
         tools.append(tool("run_shortcut", "Führt einen Kurzbefehl (Apple Shortcuts) des Nutzers aus und liefert sein Ergebnis. Brücke zu allem, was Kurzbefehle können: HomeKit, iPhone-Funktionen, Fokus, Apps mit App Intents. Mit action=list zuerst die vorhandenen Namen holen.",
                           ["action": str("run (Standard) oder list"),
                            "name": str("Bei run: exakter Name des Kurzbefehls"),
@@ -247,6 +255,7 @@ enum ToolBox {
         case "replace_pointed_text": return "Ändere den markierten Text …"
         case "remember_moment": return "Einen Moment …"
         case "send_message": return "Schreibe die Nachricht …"
+        case "phone_call": return "Bereite den Anruf vor …"
         case "whatsapp_react": return "Reagiere auf die Nachricht …"
         case "learned_routine": return "Mache den gelernten Ablauf nach …"
         case "create_reminder": return "Lege Erinnerung an …"
@@ -818,6 +827,13 @@ enum ToolBox {
         }
         #endif
         #if os(macOS)
+        // Nummer und Voraussetzungen VOR der Freigabe klären – die Vorschau zeigt, wen OSKAR wirklich anruft
+        if name == "phone_call" {
+            switch await CallTool.resolve(input) {
+            case .failure(let problem): return .error(problem.message)
+            case .success(let resolved): input = resolved
+            }
+        }
         if let hint = dedicatedToolHint(name, input) { return .error(hint) }
         // Gebündelte Schritte: Die Nummer muss noch dasselbe Element meinen wie in der Liste, die das Modell gesehen hat –
         // vor der Sicherheitsfrage, damit auch die das richtige Element nennt.
@@ -948,6 +964,8 @@ enum ToolBox {
                 }
                 let out = await RoutinePlayer.run(r, values: values)
                 return out.hasPrefix("Fehler") || out.hasPrefix("Abgebrochen") || out.hasPrefix("Angehalten") ? .error(out) : .text(out)
+            case "phone_call":
+                return CallTool.start(input)
             case "whatsapp_react":
                 return await MacMessages.react(chat: input["chat"]?.string ?? "", match: input["match"]?.string ?? "", emoji: input["emoji"]?.string ?? "👍")
             case "send_message":

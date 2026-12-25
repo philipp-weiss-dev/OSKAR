@@ -49,6 +49,7 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 | **Persönlichkeit** | Charakter, Ton und Wissen über dich frei einstellbar; Gedächtnis für Fakten. Profil inkl. Schlüssel verschlüsselt exportieren/importieren. |
 | **Lautlos sprechen** | Lippenlesen über die Frontkamera ([SilentSpeechKit](Packages/SilentSpeechKit)): eigene Sätze anlernen, **freies englisches Lippenlesen komplett auf dem Gerät** oder Deutsch über einen lokalen Server. |
 | **Mac** | Vollbild und Computersteuerung: OSKAR bedient jede App selbstständig – Fenster über die Bedienungshilfen lesen und bedienen, Menüs, Apple Notizen durchsuchen/lesen/anlegen, AppleScript, Kurzbefehle, notfalls Screenshot und Klicks. In den Einstellungen freizuschalten. |
+| **Telefonieren (Mac)** | OSKAR ruft selbst an und führt das Gespräch, z. B. für einen Arzttermin: über die Telefon-App des Macs und das iPhone, mit Blick in den Kalender. Er stellt sich als KI vor, liest den Termin zur Bestätigung vor und trägt ihn erst dann ein. Mitlesen, Rückfragen beantworten, übernehmen und auflegen geht jederzeit. Braucht ein virtuelles Audiogerät ([BlackHole 2ch](https://existential.audio/blackhole/)). |
 
 ## Schnellstart
 

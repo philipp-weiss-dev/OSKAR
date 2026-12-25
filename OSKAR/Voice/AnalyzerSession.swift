@@ -82,12 +82,13 @@ final class AnalyzerSession {
 
     /// Liefert eine Sitzung, wenn Gerät und Sprache unterstützt werden und das Sprachmodell installiert ist.
     /// Fehlt das Modell, startet der Download im Hintergrund und es gibt `nil` (dieses Mal greift der alte Erkenner).
-    static func make(language: String) async -> AnalyzerSession? {
+    /// `fast`: Zwischenergebnisse sofort statt nach mehreren Sekunden (etwas ungenauer) – fürs Telefonat, wo jede Pause zählt.
+    static func make(language: String, fast: Bool = false) async -> AnalyzerSession? {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language))
         else { return nil }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                            reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
+                                            reportingOptions: fast ? [.volatileResults, .fastResults] : [.volatileResults], attributeOptions: [.transcriptionConfidence])
         switch await AssetInventory.status(forModules: [transcriber]) {
         case .installed:
             break
@@ -126,6 +127,9 @@ final class AnalyzerSession {
         self.stream = stream
         self.feeder = Feeder(input: input, target: format)
     }
+
+    /// Alles bisher Gehörte sofort fertig auswerten, ohne die Sitzung zu beenden.
+    func flush() async { try? await analyzer.finalize(through: nil) }
 
     /// Startet Ergebnis-Empfang und Analyse im Hintergrund; Fehler kommen über `onError`.
     func start() {

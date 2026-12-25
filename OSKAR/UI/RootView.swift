@@ -20,6 +20,7 @@ struct RootView: View {
     #endif
     #if os(macOS)
     @State private var demo = Demonstrator.shared
+    @State private var call = CallSession.shared
     #endif
     @State private var inputHeight: CGFloat = 0
     @AppStorage("chatHeight") private var chatHeight: Double = 460
@@ -66,10 +67,18 @@ struct RootView: View {
                 if copilot.active { copilotBanner.padding(.top, 6).transition(.opacity) }
                 QuietCompanyBanner(accent: accent).padding(.top, 6)
                 #if os(macOS)
+                if call.isActive { CallCard(accent: accent).padding(.top, 6).transition(.opacity) }
                 if demo.isRecording || demo.playing != nil { demoBanner.padding(.top, 6).transition(.opacity) }
                 #endif
-                Spacer()
+                if Self.isPhone {
+                    // Unter Titel und Bannern am rechten Rand – die freie Fläche bleibt zum Antippen des Schwarms frei
+                    Color.clear.overlay(alignment: .topTrailing) { iconColumn }
+                } else {
+                    Spacer()
+                }
                 transcript
+                    // Offener Chat reicht bis nach oben: Platz für die Icon-Spalte lassen
+                    .padding(.trailing, Self.isPhone && showInput ? 44 : 0)
                 if showInput {
                     inputBar
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -147,23 +156,51 @@ struct RootView: View {
                         .foregroundStyle(.white.opacity(0.4))
                 }
             }
-            HStack {
-                iconButton("sun.horizon", label: "Morning Briefing") { showSafeWake = true }
-                iconButton(model.voiceMode ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
-                           label: model.voiceMode ? "Gespräch beenden" : "Gesprächsmodus") { model.toggleVoiceMode() }
-                iconButton("theatermasks", label: "Simulation") { showSimulation = true }
-                iconButton(copilot.active ? "eye.fill" : "eye", label: "Mitschauen") { showCopilot = true }
-                Spacer()
-                #if os(iOS)
-                iconButton("camera", label: "Kamera-Fernauslöser") { Task { _ = await camera.run(.open(nil)) } }
-                #endif
-                if browser.used {
-                    iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
+            // Auf dem iPhone ist die Zeile zu schmal, die Icons lägen über dem Titel → dort `iconColumn`
+            if !Self.isPhone {
+                HStack {
+                    modeIcons
+                    Spacer()
+                    toolIcons
                 }
-                iconButton("gearshape", label: "Einstellungen") { showSettings = true }
             }
         }
         .padding(.top, 8)
+    }
+
+    private static var isPhone: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    /// iPhone: alle Icons untereinander.
+    private var iconColumn: some View {
+        VStack(spacing: 0) {
+            modeIcons
+            toolIcons
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder private var modeIcons: some View {
+        iconButton("sun.horizon", label: "Morning Briefing") { showSafeWake = true }
+        iconButton(model.voiceMode ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
+                   label: model.voiceMode ? "Gespräch beenden" : "Gesprächsmodus") { model.toggleVoiceMode() }
+        iconButton("theatermasks", label: "Simulation") { showSimulation = true }
+        iconButton(copilot.active ? "eye.fill" : "eye", label: "Mitschauen") { showCopilot = true }
+    }
+
+    @ViewBuilder private var toolIcons: some View {
+        #if os(iOS)
+        iconButton("camera", label: "Kamera-Fernauslöser") { Task { _ = await camera.run(.open(nil)) } }
+        #endif
+        if browser.used {
+            iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
+        }
+        iconButton("gearshape", label: "Einstellungen") { showSettings = true }
     }
 
     private var bannerText: String {

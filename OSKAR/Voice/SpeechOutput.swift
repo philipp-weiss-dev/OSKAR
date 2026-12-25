@@ -611,7 +611,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         return await renderApple(text, emotion: emotion, language: lang, pace: certainty?.pace ?? 1)
     }
 
-    private func renderApple(_ text: String, emotion: Emotion?, language lang: String, pace: Float = 1) async -> AVAudioPCMBuffer? {
+    func renderApple(_ text: String, emotion: Emotion?, language lang: String, pace: Float = 1) async -> AVAudioPCMBuffer? {
         let spoken = lang.hasPrefix("de") ? Anglicisms.apply(text) : text   // englische Begriffe englisch aussprechen
         let u = AVSpeechUtterance(attributedString: Pronunciation.prepareAttributed(spoken, german: lang.hasPrefix("de")))
         u.voice = Self.bestVoice(for: lang)

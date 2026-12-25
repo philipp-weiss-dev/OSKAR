@@ -145,11 +145,14 @@ final class KitToolboxAgent {
         }
     }
 
+    /// Anderes Modell als das eingestellte, z. B. ein schnelleres fürs Telefonat.
+    private var modelOverride: String?
+
     private func complete(withTools: Bool = Prefs.kitToolsEnabled) async throws -> JSON {
         guard !key.isEmpty else { throw err("Kein KI-Toolbox-API-Key hinterlegt.") }
         guard let url = URL(string: baseURL + "/chat/completions") else { throw err("Ungültige KI-Toolbox-URL.") }
         var body: [String: JSON] = [
-            "model": .string(Personas.active.kitModel),
+            "model": .string(modelOverride ?? Personas.active.kitModel),
             "messages": .array([["role": "system", "content": .string(systemOverride ?? OskarAgent.systemPrompt)]] + history),
         ]
         if withTools { body["tools"] = .array(tools) }
@@ -199,8 +202,9 @@ final class KitToolboxAgent {
     }
 
     /// Freies Gespräch mit eigenem System-Prompt, ohne Werkzeuge (Verlauf im OpenAI-Format: role/content).
-    static func chat(system: String, messages: [JSON]) async throws -> String {
+    static func chat(system: String, messages: [JSON], model: String? = nil) async throws -> String {
         let agent = KitToolboxAgent()
+        agent.modelOverride = model
         agent.systemOverride = system
         agent.history = messages
         return try await agent.complete(withTools: false)["content"]?.string ?? ""

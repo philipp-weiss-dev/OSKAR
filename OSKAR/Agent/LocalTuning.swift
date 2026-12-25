@@ -55,7 +55,20 @@ enum LocalTuning {
 
     static func extraTools(for text: String) -> Set<String> {
         let t = text.lowercased()
-        return Set(extraRules.filter { matches(t, $0.pattern) }.flatMap(\.tools))
+        return Set(extraRules.filter { matches(t, $0.pattern) }.flatMap(\.tools)).union(wantsCall(t) ? ["phone_call"] : [])
+    }
+
+    /// Soll OSKAR selbst anrufen und etwas regeln („Ruf beim Zahnarzt an und mach einen Termin“)? Nur am Mac.
+    /// Ein bloßes „Ruf Anna an“ meint, dass der Nutzer selbst sprechen will.
+    static func wantsCall(_ t: String) -> Bool {
+        #if os(macOS)
+        let calls = #"\bruf\w*\b.*\ban\b|\banruf\w*\b|\btelefonier\w*\b|\btelefonisch\b"#
+        let errand = #"\btermin\w*|\bvereinbar\w*|\breservier\w*|\bbestell\w*|\bfrag\w*|\babsag\w*|\bverschieb\w*|\bverleg\w*|\bfür mich\b"#
+        let arrange = #"\bvereinbar\w*\b.*\btermin\b.*\b(bei|beim|mit)\b|\btermin\b.*\b(bei|beim|mit)\b.*\bvereinbar\w*"#
+        return matches(t, calls) && matches(t, errand) || matches(t, arrange)
+        #else
+        return false
+        #endif
     }
 
     /// Nach diesen Werkzeugen liegen Folgewünsche nahe („zeig mir die zweite“, „öffne den ersten Treffer“).
@@ -101,6 +114,7 @@ enum LocalTuning {
     static func neededTools(for request: String) -> Set<String> {
         let t = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if matches(t, justAsking) { return [] }
+        if wantsCall(t) { return ["phone_call"] }
         return Set(needRules.filter { matches(t, $0.pattern) }.flatMap(\.tools))
     }
 
@@ -108,6 +122,7 @@ enum LocalTuning {
     static func primaryTool(for request: String, available: Set<String>) -> String? {
         guard !neededTools(for: request).isEmpty else { return nil }
         let t = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if wantsCall(t), available.contains("phone_call") { return "phone_call" }
         return needRules.filter { matches(t, $0.pattern) }.flatMap(\.tools).first(where: available.contains)
     }
 
@@ -128,7 +143,7 @@ enum LocalTuning {
 
     /// Verändern etwas oder gehen nach außen – danach nie einfach noch einmal versuchen, sonst passiert es doppelt.
     static let acting: Set<String> = [
-        "create_calendar_event", "create_reminder", "edit_reminder", "complete_reminder", "delete_reminder", "move_reminder", "situation_reminder", "send_message", "manage_alarms",
+        "create_calendar_event", "create_reminder", "edit_reminder", "complete_reminder", "delete_reminder", "move_reminder", "situation_reminder", "send_message", "phone_call", "manage_alarms",
         "play_music", "music_control", "remember_fact", "forget_fact", "replace_pointed_text", "navigate", "open_app", "browser",
     ]
     private static let silent: Set<String> = ["note_thread", "remember_self", "remember_moment"]

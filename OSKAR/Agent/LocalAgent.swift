@@ -90,7 +90,7 @@ final class LocalAgent {
         if Prefs.sharedMoments { all.append(RememberMomentTool()) }
         // Kein switch_persona fürs kleine lokale Modell – es ruft das Werkzeug sonst ohne Anlass (Wechsel per Name geht trotzdem)
         #if os(macOS)
-        all += [SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool()] as [any Tool]
+        all += [SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool(), PhoneCallTool()] as [any Tool]
         if Prefs.computerControl, Prefs.pointContext { all.append(ReplacePointedTextAgentTool()) }
         #endif
         let chosen = all.filter { LocalTuning.coreTools.contains($0.name) || extras.contains($0.name) }
@@ -405,6 +405,26 @@ struct CreateEventTool: Tool {
         return await runTool(name, .object(input))
     }
 }
+
+#if os(macOS)
+@available(macOS 26.0, *)
+struct PhoneCallTool: Tool {
+    let name = "phone_call"
+    let description = "OSKAR ruft selbst an und regelt etwas für den Nutzer, z. B. einen Arzttermin vereinbaren. Kennt den Kalender und trägt den Termin selbst ein."
+    @Generable struct Arguments {
+        @Guide(description: "Wen anrufen, z. B. Zahnarzt Müller Karlsruhe") var to: String
+        @Guide(description: "Telefonnummer, nur wenn der Nutzer sie nennt, sonst leer") var number: String
+        @Guide(description: "Vervollständigt 'Ich möchte gern …', z. B. 'einen Termin zur Zahnreinigung vereinbaren'") var request: String
+        @Guide(description: "Kurzer Kalendertitel, z. B. Zahnreinigung") var title: String
+        @Guide(description: "Zeitwünsche des Nutzers, sonst leer") var wishes: String
+        @Guide(description: "Angaben des Nutzers für die Gegenseite, z. B. Versicherung, sonst leer") var details: String
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        await runTool(name, ["to": .string(a.to), "number": .string(a.number), "request": .string(a.request), "title": .string(a.title),
+                             "wishes": .string(a.wishes), "details": .string(a.details)])
+    }
+}
+#endif
 
 @available(iOS 26.0, macOS 26.0, *)
 struct RemindersTool: Tool {

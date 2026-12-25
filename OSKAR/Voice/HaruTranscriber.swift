@@ -46,15 +46,17 @@ final class HaruTranscriber {
     nonisolated func append(_ buffer: AVAudioPCMBuffer) { sink.append(buffer) }
 
     /// Einmal pro Sitzung (nach `stop()` nicht wiederverwenden).
-    func start(language: String) async {
+    func start(language: String, fast: Bool = false) async {
+        self.fast = fast
         guard !stopped else { return }
-        if #available(macOS 26.0, *), let session = await AnalyzerSession.make(language: language) {
+        if #available(macOS 26.0, *), let session = await AnalyzerSession.make(language: language, fast: fast) {
             guard !stopped else { session.cancel(); return }
             session.onText = { [weak self] text in self?.analyzerText(text) }
             session.onError = { error in SpotifyService.log("Haru: Spracherkennung (Analyzer) – \(error.localizedDescription)") }
             let feeder = session.feeder
             sink.set { feeder.append($0) }
             analyzerCancel = { session.cancel() }
+            analyzerFlush = { await session.flush() }
             session.start()
             available = true
             SpotifyService.log("Haru: Mitschrift über SpeechAnalyzer (\(language)).")
@@ -77,6 +79,16 @@ final class HaruTranscriber {
         SpotifyService.log("Haru: Mitschrift über SFSpeechRecognizer (\(language)\(r.supportsOnDeviceRecognition ? ", lokal" : "")).")
     }
 
+    private var fast = false
+    private var analyzerFlush: (() async -> Void)?
+
+    /// Sprechpause: das bisher Gehörte sofort fertig auswerten. false = kann diese Erkennung nicht.
+    func flush() async -> Bool {
+        guard let analyzerFlush else { return false }
+        await analyzerFlush()
+        return true
+    }
+
     /// Neuer Abschnitt – das bisher Erkannte ist verarbeitet.
     func cut() {
         if analyzerCancel != nil {
@@ -92,6 +104,7 @@ final class HaruTranscriber {
         sink.set(nil)
         analyzerCancel?()
         analyzerCancel = nil
+        analyzerFlush = nil
         generation += 1
         request?.endAudio()
         task?.cancel()
@@ -110,8 +123,10 @@ final class HaruTranscriber {
         fullText = text
         guard text.count > consumed else { return }
         var rest = Substring(text.dropFirst(consumed))
-        // Hat sich das Ende des schon Verarbeiteten noch verschoben, nicht mitten im Wort beginnen
-        if consumed > 0, let first = rest.first, !first.isWhitespace,
+        // Hat sich das Ende des schon Verarbeiteten noch verschoben, nicht mitten im Wort beginnen.
+        // Nicht bei `fast`: Dort ist vor dem Schnitt fertig ausgewertet, und ein neuer Satz beginnt ohne Leerzeichen –
+        // sonst ginge sein erstes Wort verloren („Nein, …“).
+        if !fast, consumed > 0, let first = rest.first, !first.isWhitespace,
            let prev = text.dropFirst(consumed - 1).first, !prev.isWhitespace {
             rest = rest.drop { !$0.isWhitespace }
         }

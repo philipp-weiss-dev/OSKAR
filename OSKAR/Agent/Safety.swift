@@ -159,6 +159,8 @@ enum Safety {
                 return "Empfänger: \(input["to"]?.string ?? "der offene Chat") (\(messageChannel(input)))\nNachricht: „\(clip(input["text"]?.string ?? "", 300))“"
             }
         #if os(macOS)
+        case "phone_call":
+            return "\(input["to"]?.string ?? "") anrufen (\(input["number"]?.string ?? "")): \(input["request"]?.string ?? "")"
         case "run_shortcut":
             if input["action"]?.string != "list" {
                 let arg = input["input"]?.string.map { " mit Eingabe „\(clip($0, 120))“" } ?? ""

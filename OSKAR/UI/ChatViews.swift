@@ -59,6 +59,7 @@ struct ToolStepInfo {
             (icon, title, detail) = ("checklist", "Erinnerungen", join(verb, q(s("match"))))
         case "whatsapp_react":
             (icon, title, detail) = ("face.smiling", "WhatsApp", join("reagieren " + s("emoji"), q(s("chat"))))
+        case "phone_call": (icon, title, detail) = ("phone", "Anruf", join(s("to"), q(s("request"))))
         case "send_message":
             (icon, title, detail) = ("paperplane", Safety.messageChannel(i),
                                      join(s("to"), q(s("text"))))

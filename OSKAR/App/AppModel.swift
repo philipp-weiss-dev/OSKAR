@@ -78,6 +78,7 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["OSKAR_SPEECH_TEST"] != nil { SpeechOutput.selfTest() }
         #if os(macOS)
         if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
+        if ProcessInfo.processInfo.environment["OSKAR_CALL_TEST"] != nil { CallSelfTest.run() }
         if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
         if ProcessInfo.processInfo.environment["OSKAR_PRON_TEST"] != nil {
             Task { @MainActor in
@@ -171,6 +172,19 @@ final class AppModel {
         // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
         HaruServer.cleanUpOrphans()
         if CloneVoiceServer.neededByAnyPersona { CloneVoiceServer.shared.start() }
+        // Nach einem Absturz mitten im Anruf stünde das Mikrofon sonst noch auf dem virtuellen Gerät
+        CallDevices.restoreInput()
+        CallSession.shared.onBegin = { [weak self] in
+            if self?.haruActive == true { self?.stopConversation() }
+            AudioRewind.shared.stop() // Telefonate landen auch nicht im 60-Sekunden-Puffer
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { CallSession.shared.quit() }
+        }
+        CallSession.shared.onFinished = { [weak self] said in
+            AudioRewind.shared.start()
+            self?.announce(said, .due)
+        }
         #endif
         #if DEBUG
         // Diagnose: App mit Startargument „-oskarTestSpotify <Song>“ starten → spielt den Song und protokolliert.
@@ -407,7 +421,7 @@ final class AppModel {
         // Nachtschicht: macht Platz, solange hier gesprochen, zugehört oder gedacht wird
         NightShift.shared.isForegroundBusy = { [weak self] in
             guard let self else { return false }
-            return self.isBusy || self.isListening || self.voiceMode || self.haruActive || self.simulation != nil || SpeechOutput.shared.isSpeaking
+            return self.isBusy || self.isListening || self.voiceMode || self.haruActive || self.simulation != nil || SpeechOutput.shared.isSpeaking || Self.cameraOpen
         }
         NightShift.shared.start()
         #if os(macOS)
@@ -1006,6 +1020,7 @@ final class AppModel {
         case "rewind": return "Hier ist es."
         case "replace_pointed_text": return action == "undo" ? "Zurückgeholt." : "Ersetzt."
         case "send_message": return "Gesendet."
+        case "phone_call": return "Ich rufe an."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
         case "forget_fact": return "Vergessen."
         case "navigate": return "Navigation gestartet."
@@ -1019,12 +1034,12 @@ final class AppModel {
     }
 
     /// Direktweg ausführen und als Arbeitsschritt im Verlauf zeigen.
-    /// Ist der Kamera-Fernauslöser offen? Dann spricht OSKAR nicht und das Gespräch pausiert.
+    /// Ist der Kamera-Fernauslöser offen (iPhone) oder telefoniert OSKAR gerade (Mac)? Dann spricht OSKAR nicht und das Gespräch pausiert.
     static var cameraOpen: Bool {
         #if os(iOS)
         return CameraRemote.shared.isOpen
         #else
-        return false
+        return CallSession.shared.isActive
         #endif
     }
 
@@ -1676,6 +1691,9 @@ final class AppModel {
     /// Spricht OSKAR gerade, unterbricht das Tippen ihn und er hört zu.
     func tapToTalk() {
         Handoff.shared.userIsHere()
+        #if os(macOS)
+        if CallSession.shared.isActive { return } // Mikrofon gehört gerade dem Anruf
+        #endif
         if isListening { SpeechInput.shared.stop(); silent.cancel(); return }
         if voiceMode {
             // Gesprächsmodus hört selbst wieder zu – Antippen unterbricht nur OSKAR

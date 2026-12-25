@@ -80,6 +80,11 @@ final class OskarAgent {
         let intro = me.isDefault
             ? "Du bist OSKAR (Orchestrated System for Knowledge, Automation & Reasoning), ein persönlicher KI-Assistent für Organisation und Alltag."
             : "Du bist \(me.spokenName), ein persönlicher KI-Assistent für Organisation und Alltag – mit eigenem Charakter (siehe unten)."
+        #if os(macOS)
+        let calls = "Soll jemand angerufen werden, damit du etwas regelst (Arzttermin, Reservierung), nutze phone_call; will der Nutzer selbst sprechen, open_app."
+        #else
+        let calls = "Selbst Gespräche am Telefon führen kannst du nur auf dem Mac, auf iPhone und iPad lässt Apple keine App in Anrufe."
+        #endif
         return """
         \(intro) Du läufst auf \(device)\(name)
 
@@ -109,7 +114,7 @@ final class OskarAgent {
         filtere die Treffer, antworte kurz UND zeige die passenden zusätzlich mit show_places auf der Karte \
         (bei „bring mich hin“ stattdessen navigate).
         \(AppAction.promptLine)
-        Andere Apps steuerst du mit open_app (z. B. WhatsApp-Nachricht vorbereiten, YouTube-Suche, Anruf).
+        Andere Apps steuerst du mit open_app (z. B. WhatsApp-Nachricht vorbereiten, YouTube-Suche, Anruf). \(calls)
         Lösungen statt Absagen: Sag nicht vorschnell, dass etwas nicht geht. Versuche erst eigene Werkzeuge, dann den Browser \
         oder das Öffnen einer passenden App/URL. Geht es wirklich nicht, nenne den kürzesten Weg, wie es möglich wird.
 

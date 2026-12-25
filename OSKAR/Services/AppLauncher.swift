@@ -55,10 +55,25 @@ enum AppLauncher {
             var s = "\(i + 1). \(p.name)"
             if let d = p.distanceKm { s += String(format: ", %.1f km", d) }
             if !p.address.isEmpty { s += ", \(p.address)" }
+            if let t = p.phone { s += ", Tel. \(t)" }
             if let u = p.url { s += ", Website \(u.absoluteString)" }
             return s
         }.joined(separator: "\n")
             + "\nBewertungen liefert die Suche nicht – bei „am besten“ ggf. mit dem browser nachsehen (z. B. „<Name> <Ort> Bewertungen“)."
+    }
+
+    /// Telefonnummer eines Ortes: aus der letzten Suche, sonst in den Karten nachgeschlagen (in der Nähe, wenn der Standort bekannt ist).
+    static func phone(of name: String) async -> (name: String, address: String, phone: String)? {
+        func hit(_ p: Place) -> Bool { p.phone != nil && (p.name.localizedCaseInsensitiveContains(name) || name.localizedCaseInsensitiveContains(p.name)) }
+        if let n = Int(name), (1...max(1, lastPlaces.count)).contains(n), n <= lastPlaces.count, let t = lastPlaces[n - 1].phone { return (lastPlaces[n - 1].name, lastPlaces[n - 1].address, t) }
+        if let p = lastPlaces.first(where: hit), let t = p.phone { return (p.name, p.address, t) }
+        let req = MKLocalSearch.Request()
+        req.naturalLanguageQuery = name
+        req.resultTypes = .pointOfInterest
+        if let here = await LocationService.shared.current() { req.region = MKCoordinateRegion(center: here.coordinate, latitudinalMeters: 30_000, longitudinalMeters: 30_000) }
+        guard let item = try? await MKLocalSearch(request: req).start().mapItems.first(where: { $0.phoneNumber != nil }), let t = item.phoneNumber else { return nil }
+        let pm = item.placemark
+        return (item.name ?? name, [pm.thoroughfare.map { $0 + (pm.subThoroughfare.map { " " + $0 } ?? "") }, pm.locality].compactMap { $0 }.joined(separator: ", "), t)
     }
 
     /// Zeigt ausgewählte Orte aus der letzten Suche zusätzlich in Apple Karten an (mehrere Stecknadeln).

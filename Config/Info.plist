@@ -12,6 +12,8 @@
 	<string>OSKAR nutzt deinen Standort für Wetter und Wegzeiten zu Terminen.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OSKAR hört zu, wenn du ihn per Sprache steuerst.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Wenn OSKAR für dich telefoniert, hört er über den Ton des Macs, was die Gegenseite sagt. Er wandelt es auf dem Gerät in Text um und speichert keinen Ton. Tanzt sein Schwarm zur Musik, hört er mit, was Spotify und Apple Music abspielen; auch dieser Ton bleibt auf deinem Mac und wird nicht gespeichert.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OSKAR wandelt deine Sprache in Text um, um deine Anweisungen zu verstehen.</string>
 	<key>NSAppTransportSecurity</key>

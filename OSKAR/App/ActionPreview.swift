@@ -66,6 +66,10 @@ struct ActionPreview: Identifiable, Equatable {
                          allowLabel: "Senden", denyLabel: "Nicht senden",
                          // Nur, wenn OSKAR den Empfänger selbst nachgeschlagen hat und er samt Text wirklich dasteht
                          voiceMayAllow: recipientResolved && !secret && !to.isEmpty && !text("text").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        case "phone_call":
+            return .init(kind: .other, title: "Hier würde ich anrufen",
+                         rows: [.init(label: "Bei", value: text("to")), .init(label: "Nummer", value: text("number")), .init(label: "Quelle", value: text("source"))],
+                         body: text("preview"), note: text("note"), allowLabel: "Anrufen", denyLabel: "Nicht anrufen")
         case "whatsapp_react":
             return .init(kind: .message, title: "So würde ich reagieren",
                          rows: [.init(label: "Chat", value: text("chat")), .init(label: "Reaktion", value: text("emoji")),
