@@ -286,7 +286,7 @@ struct SettingsView: View {
                             }
                         }
                     } header: { Text("Tanz") } footer: {
-                        Text("OSKAR hört mit, was Spotify und Apple Music ausgeben, und tanzt dazu: Der Schwarm wogt im Takt als lebendige Kugel, zieht sich vor Höhepunkten zusammen und explodiert, selten wächst eine Figur daraus. Bewegungen, Kraft und Farben richten sich nach der Stimmung des Songs. Der Ton bleibt auf dem Mac, nur die letzten 12 Sekunden im Arbeitsspeicher. macOS fragt einmal um Erlaubnis und zeigt an, solange OSKAR mithört. Tanzt er mit Bluetooth-Kopfhörern zu früh, schieb den Regler nach rechts.")
+                        Text("OSKAR hört mit, was Spotify und Apple Music ausgeben, und tanzt dazu: Der Schwarm wogt im Takt als lebendige Kugel und windet sich in sich selbst, zieht sich vor Höhepunkten zusammen und explodiert, selten wächst eine Figur daraus. Bewegungen, Kraft und Farben richten sich nach der Stimmung des Songs. Der Ton bleibt auf dem Mac, nur die letzten 12 Sekunden im Arbeitsspeicher. macOS fragt einmal um Erlaubnis und zeigt an, solange OSKAR mithört. Tanzt er mit Bluetooth-Kopfhörern zu früh, schieb den Regler nach rechts.")
                     }
                 }
                 #endif

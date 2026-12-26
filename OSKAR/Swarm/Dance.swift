@@ -65,14 +65,15 @@ struct SignatureMoves: Sendable, Equatable {
     /// Eigene Vorliebe dieses Songs (0 = gern … 1 = ungern).
     func taste(_ f: DanceFormation) -> Float { Float((mix &* UInt64(2 * f.rawValue + 1)) >> 59) / 31 }
 
-    /// Womit dieser Song tanzt: fünf Schwarm-Bewegungen oder drei Figuren, passend zu Stimmung und Antrieb, bei jedem Song anders gemischt.
+    /// Womit dieser Song tanzt: drei Arten, sich in sich selbst zu winden, und drei weitere Schwarm-Bewegungen – oder drei Figuren –, passend zu Stimmung und Antrieb, bei jedem Song anders gemischt.
     func formations(drive: Float, mood: DanceMood, figures: Bool) -> [DanceFormation] {
         func cost(_ f: DanceFormation) -> Float {
             // Ein Herz nur, wenn der Song wirklich romantisch ist
             if f == .heart, mood.likes(f) < 0.3 { return 99 }
             return 0.7 * abs(f.energy - drive) + 1.0 * taste(f) - 0.75 * mood.likes(f)
         }
-        return Array(DanceFormation.allCases.filter { $0.isFigure == figures }.sorted { cost($0) < cost($1) }.prefix(figures ? 3 : 5))
+        func best(_ fits: (DanceFormation) -> Bool) -> [DanceFormation] { Array(DanceFormation.allCases.filter(fits).sorted { cost($0) < cost($1) }.prefix(3)) }
+        return figures ? best { $0.isFigure } : best { $0.isWinding } + best { !$0.isWinding && !$0.isFigure }
     }
 
     /// Fester Wert aus Titel und Interpret (`Hasher` wäre bei jedem Start anders).

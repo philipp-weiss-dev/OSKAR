@@ -4,10 +4,14 @@ import simd
 /// Wie der Schwarm gerade tanzt. Meist bleibt er eine lebendige Kugel (`orb` … `storm`), selten wächst eine Figur aus ihr heraus.
 enum DanceFormation: Int, CaseIterable, Sendable {
     case orb, flock, tide, bloom, orbit, streamers, split, storm
+    case coil, knot, evert, braid, swirl, tangle
     case galaxy, helix, ring, aurora, couple, blossom, vortex, infinity, heart
 
     /// Eine Figur statt einer Bewegung der Kugel.
     var isFigure: Bool { rawValue >= Self.galaxy.rawValue }
+
+    /// Der Schwarm windet sich in sich selbst: Stränge gleiten durch- und umeinander, der Umriss bleibt die Kugel.
+    var isWinding: Bool { rawValue >= Self.coil.rawValue && !isFigure }
 
     /// Wie viel Antrieb zu ihr passt (0 = ruhig, 1 = wild).
     var energy: Float {
@@ -18,6 +22,12 @@ enum DanceFormation: Int, CaseIterable, Sendable {
         case .split: 0.55
         case .streamers: 0.68
         case .storm: 0.92
+        case .swirl: 0.2
+        case .coil: 0.32
+        case .evert: 0.45
+        case .braid: 0.55
+        case .knot: 0.66
+        case .tangle: 0.82
         case .aurora: 0.12
         case .blossom: 0.25
         case .heart: 0.3
@@ -304,7 +314,7 @@ struct DanceShow {
         // Aus dem Vorrat dieses Songs: passend zur Stelle, möglichst lange nicht gezeigt
         func cost(_ f: DanceFormation) -> Float {
             let ago = played.lastIndex(of: f).map { played.count - $0 } ?? 9
-            return abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) + max(0, 1.1 - 0.22 * Float(ago))
+            return abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) - (f.isWinding && !formation.isWinding ? 0.35 : 0) + max(0, 1.1 - 0.22 * Float(ago))
                 + (shown.lastIndex(of: f).map { 3 / Float(shown.count - $0) } ?? 0)
         }
         if morph < 1 { join = 2; stiff = min(stiff, 2.5) }   // mitten im Übergang: von dort weiter, wo er gerade ist
@@ -451,6 +461,11 @@ struct DanceShow {
             let (v, light) = shape(.orb, i, p)
             return (v * 0.62, light * 0.85)
         }
+        // Um die Stränge herum hält ein lockerer Teil die Kugel
+        if f.isWinding, f != .swirl, stay - stay.rounded(.down) < 0.20 {
+            let (v, light) = shape(.orb, i, p)
+            return (v * 0.94, light * 0.5)
+        }
         return shape(f, i, p)
     }
 
@@ -463,6 +478,12 @@ struct DanceShow {
         func turn(_ v: SIMD3<Float>, _ a: Float) -> SIMD3<Float> { let c = cos(a), s = sin(a); return SIMD3(v.x * c + v.z * s, v.y, v.z * c - v.x * s) }
         // Gefüllte Kugel: außen dichter, innen locker
         let ball = p.home * (0.42 + 0.66 * p.a.squareRoot())
+        // Weitere feste Zufallswerte und ein Platz im Querschnitt eines Strangs, zur Mitte hin dichter
+        func chance(_ x: Float) -> Float { x - x.rounded(.down) }
+        func puff(_ r: Float) -> SIMD3<Float> {
+            let z: Float = 2 * chance(p.b * 61.7) - 1, q: Float = tau * chance(p.c * 47.3), w: Float = (1 - z * z).squareRoot()
+            return SIMD3<Float>(cos(q) * w, sin(q) * w, z) * (r * chance(p.a * 83.1).squareRoot())
+        }
         switch f {
         case .orb:
             // Kugel aus zwei gegenläufig gleitenden Schalen
@@ -516,6 +537,48 @@ struct DanceShow {
             let gust: Float = 0.12 * flat * sin(atan2(p.home.z, p.home.x) * 3 + phase * 3)
             let v = turn(p.home, spin * layer * 1.5) * (r + 0.10 * flat + gust)
             return (roll(tilt(v, 0.45 + 0.25 * sin(phase * 0.6)), 0.5 * sin(phase * 0.5) * side), 1)
+        case .coil:
+            // Eingerollte Schlange: Der Körper liegt in Windungen auf der Kugel, zieht sie enger und wieder weiter, Wülste laufen hindurch
+            let k: Float = p.u - 0.5, high: Float = .pi * (0.5 + 0.80 * k), turns: Float = 3.1 + 0.8 * sin(phase * 0.6)
+            let q: Float = tau * turns * k * side + spin * 0.8, push: Float = sin(k * 14 - phase * 2)
+            let r: Float = 0.90 + 0.09 * push
+            let v = SIMD3<Float>(sin(high) * cos(q), cos(high) * 1.02, sin(high) * sin(q)) * r + puff(0.19 + 0.06 * push)
+            return (roll(tilt(v, 0.5 + 0.25 * sin(phase * 0.4)), 0.6 * side * sin(phase * 0.25)), 0.95 + 0.2 * push)
+        case .knot:
+            // Ein langer Körper kriecht als Knoten durch seine eigenen Schlingen, vorn dick, hinten dünn
+            let q: Float = tau * p.u * 0.90 + spin * 0.7, fat: Float = 0.12 + 0.16 * sin(.pi * min(1, 0.12 + p.u * 0.95))
+            let r: Float = 0.70 + 0.36 * cos(3 * q), z: Float = 0.52 * sin(3 * q) + 0.12 * sin(q * 2 + phase)
+            let v = SIMD3<Float>(cos(2 * q) * r, sin(2 * q) * r * side, z) + puff(fat)
+            return (roll(tilt(v, 0.55 * sin(phase * 0.5)), phase * 0.2 * side), 0.8 + 0.4 * p.u)
+        case .evert:
+            // Stülpt sich um: strömt durch die Mitte nach oben und außen herum zurück, in vier Strängen, die sich dabei eindrehen
+            let q: Float = tau * p.b + spin * 1.1, k: Float = (0.45 + 0.55 * p.a).squareRoot() * 0.985
+            let w: Float = 0.5 - 0.5 * k * cos(q), r: Float = w.squareRoot(), y: Float = k * sin(q) / (2 * r)
+            let arm: Float = Float(Int(p.c * 3.999)), loose: Float = chance(p.c * 3.999) - 0.5
+            let g: Float = tau * (arm + 0.28 * loose) / 4 + 1.1 * side * sin(q) + spin * 0.4
+            let v = SIMD3<Float>(cos(g) * r, y, sin(g) * r) * 1.12
+            return (roll(tilt(v, 0.65 + 0.3 * sin(phase * 0.4)), 0.45 * side * sin(phase * 0.3)), 0.8 + 0.35 * (1 - r))
+        case .braid:
+            // Drei Stränge flechten sich zu einer Kugel und gleiten dabei umeinander
+            let y: Float = p.u * 2 - 1, wide: Float = (1.02 - 0.92 * y * y).squareRoot()
+            let q: Float = y * 2.5 * side + spin + tau * Float(Int(p.a * 2.999)) / 3
+            let v = SIMD3<Float>(sin(q) * 0.88 * wide, y * 1.12, sin(q * 2) * 0.50 * wide) + puff(0.07 + 0.10 * wide)
+            return (roll(tilt(v, 0.3 * sin(phase * 0.5)), phase * 0.25 * side), 0.95 + 0.2 * cos(q * 2))
+        case .swirl:
+            // Zwei Hälften in zwei Farben rühren sich ineinander, mal enger, mal weiter: innen dreht er weiter als außen
+            let half = SIMD3<Float>(abs(ball.x) * pair, ball.y, ball.z), r: Float = min(1, (half.x * half.x + half.y * half.y).squareRoot())
+            let q: Float = (4.2 + 3 * sin(phase * 0.5)) * (1 - r) * side + spin * 0.6
+            let v = roll(half, q), lift: Float = 0.16 * pair * sin(phase * 0.8 + r * 3)
+            return (tilt(SIMD3<Float>(v.x, v.y, v.z * 0.85 + lift), 0.45 * sin(phase * 0.35)), 0.85 + 0.25 * r)
+        case .tangle:
+            // Knäuel: Sieben Aale ziehen kreuz und quer über die Kugel, tauchen untereinander durch und schlängeln sich dabei
+            let n: Float = Float(Int(p.a * 6.999)), way: Float = Int(n) % 2 == 0 ? 1 : -1, k: Float = p.b * 2 - 1
+            let up: Float = 1 - 2 * (n + 0.5) / 7, flat: Float = (1 - up * up).squareRoot(), g: Float = n * 2.4
+            let pole = SIMD3<Float>(cos(g) * flat, up, sin(g) * flat)
+            let one = simd_normalize(simd_cross(pole, SIMD3<Float>(0.31, 0.52, 0.80))), two = simd_cross(pole, one)
+            let q: Float = k * 1.5 + spin * way + n, dive: Float = 0.80 + 0.24 * sin(q * 2 + phase * 0.8 + n * 1.7)
+            let v = (one * cos(q) + two * sin(q)) * dive + pole * (0.24 * sin(k * 5 - phase * 3 * way + n)) + puff(0.17 - 0.08 * k * k)
+            return (turn(v, spin * 0.3), 1.1 - 0.3 * k * k)
         case .galaxy:
             let core = p.c < 0.2
             let root = p.a.squareRoot(), r: Float = core ? 0.3 * root : 0.18 + 1.2 * root

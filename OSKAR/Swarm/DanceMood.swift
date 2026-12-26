@@ -29,16 +29,16 @@ struct DanceMood {
     }
     private static func traits(_ m: MusicMood) -> Traits {
         switch m {
-        case .entspannt: .init(energy: 0.18, burst: 0.4, bounce: 0.6, lift: 0, color: (0.10, 0.80, 0.75), shapes: [.tide, .bloom, .flock, .aurora, .blossom])
-        case .vertraeumt: .init(energy: 0.22, burst: 0.5, bounce: 0.6, lift: 0.02, color: (0.78, 0.36, 1.0), shapes: [.bloom, .tide, .flock, .galaxy, .aurora])
-        case .elegant: .init(energy: 0.42, burst: 0.55, bounce: 0.75, lift: 0.02, color: (0.60, 0.30, 1.0), shapes: [.flock, .orbit, .split, .infinity, .helix])
-        case .romantisch: .init(energy: 0.32, burst: 0.55, bounce: 0.85, lift: 0, color: (1.0, 0.32, 0.58), shapes: [.split, .bloom, .tide, .heart, .couple])
-        case .froehlich: .init(energy: 0.62, burst: 0.85, bounce: 1.35, lift: 0.05, color: (1.0, 0.68, 0.22), shapes: [.orb, .bloom, .streamers, .infinity, .blossom])
-        case .festlich: .init(energy: 0.62, burst: 1.1, bounce: 1.1, lift: 0.04, color: (1.0, 0.76, 0.30), shapes: [.streamers, .bloom, .orb, .blossom, .ring])
-        case .episch: .init(energy: 0.66, burst: 1.3, bounce: 0.9, lift: 0.02, color: (1.0, 0.46, 0.20), shapes: [.orbit, .flock, .streamers, .galaxy, .ring])
-        case .energisch: .init(energy: 0.82, burst: 1.15, bounce: 1.2, lift: 0, color: (1.0, 0.22, 0.68), shapes: [.storm, .streamers, .orb, .helix, .ring])
-        case .wild: .init(energy: 0.95, burst: 1.35, bounce: 1.3, lift: 0, color: (1.0, 0.18, 0.24), shapes: [.storm, .streamers, .split, .vortex, .ring])
-        case .melancholisch: .init(energy: 0.15, burst: 0.3, bounce: 0.5, lift: -0.09, color: (0.16, 0.62, 0.86), shapes: [.tide, .flock, .bloom, .aurora, .galaxy])
+        case .entspannt: .init(energy: 0.18, burst: 0.4, bounce: 0.6, lift: 0, color: (0.10, 0.80, 0.75), shapes: [.tide, .bloom, .flock, .swirl, .evert, .coil, .aurora, .blossom])
+        case .vertraeumt: .init(energy: 0.22, burst: 0.5, bounce: 0.6, lift: 0.02, color: (0.78, 0.36, 1.0), shapes: [.bloom, .tide, .flock, .evert, .swirl, .coil, .galaxy, .aurora])
+        case .elegant: .init(energy: 0.42, burst: 0.55, bounce: 0.75, lift: 0.02, color: (0.60, 0.30, 1.0), shapes: [.flock, .orbit, .split, .braid, .coil, .evert, .infinity, .helix])
+        case .romantisch: .init(energy: 0.32, burst: 0.55, bounce: 0.85, lift: 0, color: (1.0, 0.32, 0.58), shapes: [.split, .bloom, .tide, .swirl, .braid, .coil, .heart, .couple])
+        case .froehlich: .init(energy: 0.62, burst: 0.85, bounce: 1.35, lift: 0.05, color: (1.0, 0.68, 0.22), shapes: [.orb, .bloom, .streamers, .braid, .knot, .evert, .infinity, .blossom])
+        case .festlich: .init(energy: 0.62, burst: 1.1, bounce: 1.1, lift: 0.04, color: (1.0, 0.76, 0.30), shapes: [.streamers, .bloom, .orb, .evert, .braid, .tangle, .blossom, .ring])
+        case .episch: .init(energy: 0.66, burst: 1.3, bounce: 0.9, lift: 0.02, color: (1.0, 0.46, 0.20), shapes: [.orbit, .flock, .streamers, .evert, .knot, .braid, .galaxy, .ring])
+        case .energisch: .init(energy: 0.82, burst: 1.15, bounce: 1.2, lift: 0, color: (1.0, 0.22, 0.68), shapes: [.storm, .streamers, .orb, .knot, .tangle, .braid, .helix, .ring])
+        case .wild: .init(energy: 0.95, burst: 1.35, bounce: 1.3, lift: 0, color: (1.0, 0.18, 0.24), shapes: [.storm, .streamers, .split, .tangle, .knot, .evert, .vortex, .ring])
+        case .melancholisch: .init(energy: 0.15, burst: 0.3, bounce: 0.5, lift: -0.09, color: (0.16, 0.62, 0.86), shapes: [.tide, .flock, .bloom, .coil, .swirl, .evert, .aurora, .galaxy])
         }
     }
 }
