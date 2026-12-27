@@ -19,9 +19,12 @@ final class DanceEar: @unchecked Sendable {
     private var end: Double = 0
     private var silent = 0
     private var hearing: DanceHearing
+    private var recall: DanceRecall
     private var state = DanceState()
-    /// So oft hintereinander lag die neue Takt-Eins anders als die bisherige bzw. war gar kein Takt zu finden.
-    private var doubts = 0, misses = 0
+    /// Takt und Takt-Eins über den ganzen Song hinweg.
+    private var count = DanceCount()
+    /// So oft hintereinander war gar kein Takt zu finden.
+    private var misses = 0
     /// Break, den nur die Instrumentenerkennung bemerkt hat (der Bassbereich war nie leer).
     private var quietDrums = false
     /// Zählt Neuanfänge: Ergebnisse aus dem vorigen Song werden verworfen.
@@ -33,6 +36,7 @@ final class DanceEar: @unchecked Sendable {
         self.rate = rate
         ring = [Float](repeating: 0, count: Int(rate * Self.window))
         hearing = DanceHearing(rate: rate)
+        recall = DanceRecall(rate: rate)
     }
 
     var current: DanceState { lock.withLock { state } }
@@ -43,13 +47,15 @@ final class DanceEar: @unchecked Sendable {
 
     /// Neuer Song: alles neu lernen. `seed` legt seine Moves fest (nil = unbekannt, dann nach Klang).
     func begin(seed: UInt64?) {
-        lock.withLock { reset(); if let seed { state.moves = SignatureMoves(seed: seed); seeded = true } }
+        lock.withLock { recall.forget(); reset(song: true); if let seed { state.moves = SignatureMoves(seed: seed); seeded = true } }
     }
 
-    private func reset() {
-        filled = 0; doubts = 0; misses = 0; quietDrums = false; keyAt = nil; seeded = false; era += 1
-        hearing = DanceHearing(rate: rate)
-        state = DanceState(heardAt: state.heardAt)
+    /// `song`: Es beginnt ein neuer Song. Nach einer Pause gilt der Vergleich mit seinen lautesten Stellen weiter.
+    private func reset(song: Bool) {
+        filled = 0; misses = 0; count = DanceCount(); quietDrums = false; keyAt = nil; seeded = false; era += 1
+        hearing = DanceHearing(rate: rate, energy: song ? DanceEnergy(from: hearing.energy.value) : hearing.energy)
+        recall.pause()   // die Abschnitte gehören zum Song und bleiben über eine Pause bekannt
+        state = DanceState(energy: state.energy, heardAt: state.heardAt)
     }
 
     /// Vom Audio-Thread. `endsAt`: wann der letzte Wert gespielt wird.
@@ -62,13 +68,15 @@ final class DanceEar: @unchecked Sendable {
             loud = max(loud, abs(v))
             if hearing.push(v) { take(hearing.step(at: endsAt - Double(p.count - 1 - i) / rate)) }
         }
+        recall.hear(p, endsAt: endsAt, grid: state.grid)
+        state.section = recall.section
         filled = min(ring.count, filled + p.count)
         end = endsAt
         if loud > 0.0005 { silent = 0; state.heardAt = endsAt } else { silent += p.count }
         // Pause: Beim Weiterspielen neu lernen, statt über die Lücke hinweg zu rechnen. Die Moves gehören zum Song und bleiben.
         if silent > Int(rate), filled > 0 {
             let moves = state.moves, known = seeded
-            reset(); state.moves = moves; seeded = known
+            reset(song: false); state.moves = moves; seeded = known
         }
     }
 
@@ -82,7 +90,7 @@ final class DanceEar: @unchecked Sendable {
             }
         }
         guard let l = r.level else { return }
-        state.levels.append(l)
+        state.levels.append(l); state.energy = l.energy
         if state.levels.count > 100 { state.levels.removeFirst(50) }
         if let first = state.hits.first, l.at - first.at > 1.5 { state.hits.removeAll { l.at - $0.at > 1.2 } }
         let major = state.character.major
@@ -133,6 +141,10 @@ final class DanceEar: @unchecked Sendable {
         let grid = r.rhythm.flatMap { BeatGrid.fit(beats: $0.beats.map { $0.seconds + s.start }, bars: $0.bars.map { $0.seconds + s.start }) }
         let now = (vocal: mean(.vocal, length - 0.6, length + 1), drum: mean(.drum, length - 0.5, length + 1), bass: mean(.bass, length - 0.6, length + 1))
         let wereDrums = mean(.drum, max(0, length - 8), length - 2)
+        // Außerhalb der Sperre mitzählen, damit der Ton nicht warten muss
+        var count = lock.withLock { self.count }
+        if !quick { count.listen(grid, bars: r.rhythm?.bars.map { $0.seconds + s.start } ?? [], drums: mean(.drum, length - 4, length + 1), samples: s.samples, start: s.start, rate: rate) }
+        let counted = count
         let minor = r.key?.ranges.max { $0.range.duration.seconds < $1.range.duration.seconds }.map { $0.value.mode == .minor }
 
         lock.withLock {
@@ -145,7 +157,12 @@ final class DanceEar: @unchecked Sendable {
             } else if state.breakAt == nil, !quick, wereDrums > 0.3, now.drum < 0.2 * wereDrums, now.bass < 0.2 {
                 state.breakAt = end; quietDrums = true
             } else if quietDrums, now.drum > 0.3 { state.breakAt = nil; quietDrums = false }
-            if !quick { adopt(grid) }
+            if !quick {
+                // Kein Takt zu finden (Übergang, Rubato): altes Raster behalten
+                misses = grid == nil ? (misses + 1) % 5 : 0
+                self.count = counted; state.grid = counted.grid; state.oneSure = counted.sure
+                hearing.grid = counted.grid; hearing.oneSure = counted.sure
+            }
         }
         return true
     }
@@ -174,19 +191,6 @@ final class DanceEar: @unchecked Sendable {
         if first + count <= ring.count { out += ring[first..<first + count] }
         else { out += ring[first...]; out += ring[..<(first + count - ring.count)] }
         return (out, end - Double(count) / rate, era)
-    }
-
-    private func adopt(_ grid: BeatGrid?) {
-        guard let grid else { misses += 1; if misses > 4 { misses = 0 }; return }   // ungleichmäßig (Übergang, Rubato): altes Raster behalten
-        misses = 0
-        guard let old = state.grid, old.sameBeat(as: grid) else { state.grid = grid; doubts = 0; return }
-        let d = Int(((grid.origin - old.origin) / old.period).rounded())
-        let agrees = old.meter == grid.meter && d % old.meter == 0
-        doubts = agrees ? 0 : doubts + 1
-        // Ein einzelner Ausreißer verschiebt die Takt-Eins noch nicht
-        let keep = !agrees && doubts < 2
-        state.grid = old.adopting(grid, keepOne: keep)
-        if !keep { doubts = 0 }
     }
 }
 #endif

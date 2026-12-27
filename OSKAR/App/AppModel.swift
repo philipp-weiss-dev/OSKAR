@@ -1049,6 +1049,7 @@ final class AppModel {
             text = await work()
             return text.hasPrefix("Fehler") ? .error(text) : .text(text)
         }
+        SwarmSignal.shared.gesture(text.hasPrefix("Fehler") ? .failed : .done)
         return text
     }
 
@@ -1442,6 +1443,7 @@ final class AppModel {
                 problem = await cmd.run()
                 return problem.map { .error($0) } ?? .text("Erledigt.")
             }
+            SwarmSignal.shared.gesture(problem == nil ? .done : .failed)
             if let problem {
                 lines.append(.init(role: .system, text: problem))
                 if speak { await SpeechOutput.shared.speak(problem) }
@@ -1626,6 +1628,7 @@ final class AppModel {
                 AgentJournal.answer("(vom Nutzer abgebrochen)")
             } else {
                 lines.append(.init(role: .system, text: error.localizedDescription))
+                SwarmSignal.shared.gesture(.failed)
             }
             SwarmSignal.shared.mode = .idle
             return nil

@@ -51,6 +51,7 @@ struct SwarmView: View {
                 if heard?.titled == true { heard?.mood = music?.mix }
                 cues.dance = heard
                 cues.danceOptions = signal.danceOptions
+                cues.liveliness = signal.liveliness
                 // Figuren, Gewissheit und Fortfliegen zeigt nur der große Schwarm – die Vorschau bleibt eine ruhige Kugel
                 if !preview {
                     cues.now = Date()
@@ -107,8 +108,8 @@ struct SwarmView: View {
 
         // Zentraler Lichtkern – rückt leicht in Blickrichtung, atmet mit dem Körper
         let look = engine.gazeOnScreen
-        let coreCenter = CGPoint(x: center.x + CGFloat((look.x * 0.14 + engine.danceShift.x) * scale),
-                                 y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift + engine.danceShift.y) * scale))
+        let coreCenter = CGPoint(x: center.x + CGFloat((look.x * 0.14 + engine.danceShift.x + engine.lifeShift.x) * scale),
+                                 y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift + engine.danceShift.y + engine.lifeShift.y) * scale))
         let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor * engine.dance.coreSize)
         let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost + engine.dance.shine)
             * Double((1 - 0.65 * figure) * (0.7 + 0.3 * engine.certainty) * engine.presence)

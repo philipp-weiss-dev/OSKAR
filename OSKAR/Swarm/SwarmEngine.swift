@@ -42,6 +42,8 @@ final class SwarmSignal: @unchecked Sendable {
     var danceDelay: Double = 0
     /// Tanzstil aus den Einstellungen.
     var danceOptions = DanceShow.Options()
+    /// Wie lebendig er außerhalb des Tanzes ist (Einstellungen).
+    var liveliness = Prefs.liveliness
     var dance: DanceState? {
         guard var d = danceSource?() else { return nil }
         d.delay = danceDelay
@@ -133,6 +135,10 @@ final class SwarmSignal: @unchecked Sendable {
         case perk
         /// Lachen: ein paar leichte, schnelle Hüpfer.
         case laugh
+        /// Etwas ist erledigt: reckt sich kurz.
+        case done
+        /// Etwas ging schief: sackt kurz zusammen und fängt sich.
+        case failed
     }
     private var gestures: [Gesture] = []
     func gesture(_ g: Gesture) {
@@ -399,6 +405,8 @@ final class SwarmEngine {
     var figureAmount: Float { Self.smooth(gather) }
 
     private(set) var certainty: Float = 1
+    /// Atem, Haltung und kleine Handlungen außerhalb des Tanzes.
+    private(set) var life = SwarmLife()
 
     /// Halbe Bildgröße in Schwarm-Einheiten (setzt der Renderer) – so weit müssen die Punkte fliegen, um draußen zu sein.
     var viewExtent = SIMD2<Float>(2.7, 1.7)
@@ -422,6 +430,8 @@ final class SwarmEngine {
     var gazeOnScreen: SIMD2<Float> { SIMD2(gaze.x, gaze.y) * max(0, focus.x) }
     /// Größe und Höhe des Körpers (für den Lichtkern).
     var bodyScaleFactor: Float { 1 + bodyScale.x }
+    /// Verschiebung durch die Haltung (für den Lichtkern).
+    var lifeShift: SIMD2<Float> { life.shift * (1 - dance.visible) * (1 - figureAmount) }
     var bodyLift: Float { bodyY.x }
     var glowBoost: Float { max(-0.3, glow.x) }
 
@@ -473,6 +483,7 @@ final class SwarmEngine {
         /// Drop, Break und Gesang aus dem echten Ton.
         var dance: DanceFrame?
         var danceOptions = DanceShow.Options()
+        var liveliness = Liveliness.natuerlich
         /// Für Timer und Uhr.
         var now = Date()
     }
@@ -566,6 +577,13 @@ final class SwarmEngine {
 
         stepFigure(dt: dt, cues: cues)
         stepPresence(dt: dt, cues.presence)
+        life.step(dt, .init(mode: mode, level: lvl, pitch: cues.pitch, emotion: emotion, feel: feel,
+                            company: !cues.gestures.isEmpty || cues.look != nil || cues.face != nil,
+                            idea: cues.gestures.contains(.aha), done: cues.gestures.contains(.done), failed: cues.gestures.contains(.failed),
+                            busy: dance.visible > 0.01 || music != nil || cues.figure != nil || awayAmount > 0), cues.liveliness)
+        // Tanzt er ganz, bestimmt der Tanz die Haltung
+        let posture = dance.visible < 0.999 ? life.pose(toWorld.x, toWorld.y, toWorld.z) : nil
+        let rings = cues.liveliness == .ruhig
         certainty += (max(0, min(1, cues.certainty)) - certainty) * (1 - exp(-dt * 1.6))
         if certainty > 0.999 { certainty = 1 }
         let unsure = 1 - certainty
@@ -591,7 +609,7 @@ final class SwarmEngine {
             }
             if wI > 0.005 { add(idle(p, t), wI) }
             if wL > 0.005 { add(listening(p, t, lvl), wL) }
-            if wT > 0.005 { add(thinking(p, t), wT) }
+            if wT > 0.005 { add(rings ? thinking(p, t) : musing(p, t), wT) }
             if wS > 0.005 { add(speaking(p, t, lvl), wS) }
             // Richtung mitteln, Abstand zur Mitte separat mitteln → beim Moduswechsel
             // fällt die Wolke nicht in sich zusammen (Mittel gegenüberliegender Punkte ≈ 0).
@@ -604,8 +622,9 @@ final class SwarmEngine {
                 target *= 1 + unsure * ((p.shell - 1) * 0.7 + 0.03 * sin(t * 0.8 + p.seed * 50))
                 bright *= 1 - 0.34 * unsure
             }
+            if let posture { target = posture(target) }
             let (body, shine) = applyBody(target)
-            var light = bright / total * feel.bright * shine
+            var light = bright / total * feel.bright * shine * life.light
             if gathered > 0 {
                 let (spot, figureLight) = figureSpot(i, p, t, lvl, elapsed)
                 settle(i, to: body + (spot - body) * gathered, bright: light + (figureLight - light) * gathered, follow, dances: 1 - gathered)
@@ -774,6 +793,8 @@ final class SwarmEngine {
             case .aha: glow.v += 2.6; bodyScale.v += 0.25
             case .perk: bodyY.v += 0.35; bodyScale.v += 0.2; glow.v += 1.0
             case .laugh: laughAge = 0
+            case .done: glow.v += 0.8
+            case .failed: glow.v -= 0.9
             }
         }
         // Luft holen: in ~0,4 s einziehen, halten bis zum ersten Ton (der danach beginnt) oder bis die Zeit um ist, dann loslassen –
@@ -816,7 +837,8 @@ final class SwarmEngine {
         case .speaking:
             target = faceDir ?? SIMD3(0.06 * sin(tm * 0.31), 0.03 * sin(tm * 0.43), 1); focusTarget = 0.85
         case .idle:
-            target = SIMD3(0.45 * sin(tm * 0.071) + 0.2 * sin(tm * 0.23), 0.25 * sin(tm * 0.053 + 1), 1); focusTarget = 0.35
+            target = SIMD3(0.45 * sin(tm * 0.071) + 0.2 * sin(tm * 0.23), 0.25 * sin(tm * 0.053 + 1), 1); focusTarget = 0.35 + 0.4 * abs(life.glance)
+            target.x += 0.9 * life.glance
             // Gesang: wendet sich dem Nutzer zu, als sänge er mit
             if song > 0.01 {
                 let toUser = faceDir ?? SIMD3(0.12 * sin(tm * 0.31), 0.05, 1)
@@ -966,7 +988,7 @@ final class SwarmEngine {
                            noise(q + SIMD3(p.seed * 3, 0, t * 0.12)))
         dir = simd_normalize(dir + wander * 0.14)
         let shell = 1 + (p.shell - 1) * 1.6                       // ca. 0.71…1.29 → gestreut
-        let wobble = 0.012 * sin(t * 0.9 + p.seed * 40)            // je Partikel eigene Phase, kein Atmen des Ganzen
+        let wobble = 0.012 * sin(t * 0.9 + p.seed * 40)            // je Partikel eigene Phase; das Atmen des Ganzen kommt von `life`
         let r = 1.04 * shell * (1 + 0.3 * (shape(dir, t) - 1)) + wobble
         let b = 0.55 + 0.25 * sin(t * 1.3 + p.seed * 30)
         return (dir * r, b)
@@ -979,6 +1001,18 @@ final class SwarmEngine {
         return (dir * r, 0.7 + lvl * 0.6)
     }
 
+    /// Nachdenken: Die Punkte sammeln sich in zwei Armen, die sich um die Kugel wickeln – je länger er überlegt, desto enger.
+    private func musing(_ p: Particle, _ t: Float) -> (SIMD3<Float>, Float) {
+        let tight = life.tense
+        let phi = atan2(p.home.z, p.home.x), arm = 2 * phi - (1.5 + 4.5 * tight) * p.home.y - thinkPhase * 0.8 + (p.seed - 0.5) * 0.35
+        let gathered = rotate(p.home, axis: SIMD3(0, 1, 0), angle: (0.2 + 0.26 * tight) * sin(arm))
+        // Dreht sich wie beim Sprechen: So muss beim ersten Wort kaum ein Punkt den Platz wechseln
+        let dir = rotate(gathered, axis: mood.axis, angle: speakSpin), ridge = cos(arm)
+        let r = 0.92 * (1 + (p.shell - 1) * 0.9) * (1 + 0.5 * (shape(dir, t) - 1)) * (1 + 0.10 * tight * ridge)
+        return (dir * r, 0.78 + 0.35 * tight * ridge + 0.12 * sin(t * 1.6 + p.seed * 40))
+    }
+
+    /// Nachdenken bei Lebendigkeit „Ruhig“: kreisende Ringe.
     private func thinking(_ p: Particle, _ t: Float) -> (SIMD3<Float>, Float) {
         let k = Float(p.ring)
         // Jeder Ring hat eine eigene, präzedierende Achse

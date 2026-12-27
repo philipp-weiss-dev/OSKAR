@@ -149,6 +149,8 @@ struct DanceWinding: Sendable, Equatable {
 struct DanceState: Sendable {
     /// Taktraster, aus den letzten Sekunden gelernt und in die Zukunft verlängert.
     var grid: BeatGrid?
+    /// Wie sicher die Takt-Eins stimmt (0…1): Von 0,75 bis 0,9 blendet der Tanz ihre Betonung ein, darunter liegt sie zu oft daneben.
+    var oneSure: Float = 0
     /// Letzter Drop und wie groß er ist (0…1: nach langer Pause größer).
     var dropAt: Double?
     var dropSize: Float = 1
@@ -160,9 +162,13 @@ struct DanceState: Sendable {
     var hits: [DanceHit] = []
     /// Bass-, Mitten- und Gesamtpegel (0…1, gemessen am Song) und Spannung vor einem Drop, alle 20 ms.
     var levels: [Level] = []
-    struct Level: Sendable, Equatable { var at: Double; var low: Float, mid: Float, all: Float, tension: Float }
+    struct Level: Sendable, Equatable { var at: Double; var low: Float, mid: Float, all: Float, tension: Float, energy: Float = 0.6, ebb: Float = 0 }
+    /// Kraft des laufenden Abschnitts, zuletzt gehört: überbrückt den Songwechsel, bis der neue Song Pegel liefert.
+    var energy: Float = 0.6
     var character = DanceCharacter()
     var moves = SignatureMoves()
+    /// Teil des Songs, der gerade läuft, und ob er schon einmal da war (`DanceRecall`).
+    var section: DanceSection?
     /// Zuletzt etwas gehört – danach verfällt alles.
     var heardAt: Double = 0
     /// So viel später kommt der Ton im Ohr an (Kopfhörer, Lautsprecher) – der Tanz wartet so lange.
@@ -175,16 +181,17 @@ struct DanceState: Sendable {
     func frame(at now: Double) -> DanceFrame? {
         let t = now - delay
         guard t - heardAt < Self.memory else { return nil }
-        var f = DanceFrame(at: t, vocals: vocals, drums: drums)
-        if let grid { f.beat = (Float(1 / grid.period), t - grid.origin); f.meter = grid.meter }
+        var f = DanceFrame(at: t, vocals: vocals, drums: drums, bass: bass)
+        if let grid { f.beat = (Float(1 / grid.period), t - grid.origin); f.meter = grid.meter; f.oneSure = oneSure }
         if let d = dropAt, t >= d, t - d < DanceFrame.dropLength { f.dropAge = Float(t - d); f.dropSize = dropSize }
         if let d = dropAt, t >= d { f.sinceDrop = Float(t - d) }
         if let b = breakAt, t >= b { f.resting = true }
         // Mit Kopfhörern ist schon mehr zu hören, als gerade im Ohr ankommt – das bleibt bis dahin liegen
         f.hits = hits.filter { $0.at <= t && t - $0.at < 0.25 }
-        if let l = levels.last(where: { $0.at <= t }), t - l.at < 0.5 { f.low = l.low; f.mid = l.mid; f.loud = l.all; f.tension = l.tension }
+        if let l = levels.last(where: { $0.at <= t }), t - l.at < 0.5 { f.low = l.low; f.mid = l.mid; f.loud = l.all; f.tension = l.tension; f.energy = l.energy; f.ebb = l.ebb } else { f.energy = energy }
+        f.hush = Float(max(0, t - heardAt))
         f.bpm = grid.map { 60 / $0.period }
-        f.character = character; f.moves = moves
+        f.character = character; f.moves = moves; f.section = section
         return f
     }
 
@@ -203,6 +210,8 @@ struct DanceFrame {
     /// Schläge pro Sekunde und Sekunden seit einer Takt-Eins.
     var beat: (hz: Float, position: Double)?
     var meter = 4
+    /// Wie sicher die Takt-Eins stimmt (0…1).
+    var oneSure: Float = 0
     var bpm: Double?
     /// Sekunden seit dem Drop (nur kurz danach) und seine Größe.
     var dropAge: Float?
@@ -211,16 +220,26 @@ struct DanceFrame {
     var sinceDrop: Float?
     /// Break: Bass und Schlagzeug sind weg.
     var resting = false
-    var vocals: Float = 0, drums: Float = 0
+    /// So lange ist schon gar nichts mehr zu hören (Sekunden): Pause im Song, sein Ende oder die Lücke zum nächsten.
+    var hush: Float = 0
+    /// Der Song blendet gerade aus (0…1).
+    var ebb: Float = 0
+    /// Wie präsent Gesang, Schlagzeug und Bass gerade sind (0…1, alle paar Sekunden neu).
+    var vocals: Float = 0, drums: Float = 0, bass: Float = 0
     /// Klänge der letzten Viertelsekunde – der Schwarm nimmt jeden nur einmal.
     var hits: [DanceHit] = []
     var low: Float = 0, mid: Float = 0, loud: Float = 0, tension: Float = 0
+    /// Kraft des Abschnitts im Vergleich zum ganzen Song (0…1): leise Strophe etwa 0,45, Refrain 0,8 bis 1. Anders als `loud`
+    /// gewöhnt sie sich nicht an leise Stellen und ändert sich nur langsam.
+    var energy: Float = 0.6
     /// Ist zum Song selbst schon eine Stimmung bekannt (Titel)? Dann prägt sein Klang den Stil nur zur Hälfte.
     var titled = false
     /// Stimmung des laufenden Song-Abschnitts laut Titel; `nil`, wenn unbekannt.
     var mood: MoodMix?
     var character = DanceCharacter()
     var moves = SignatureMoves()
+    /// Der Abschnitt des Songs, der gerade läuft, und zum wievielten Mal.
+    var section: DanceSection?
 }
 
 /// Gerades Taktraster: eine Takt-Eins, Abstand der Schläge, Schläge pro Takt.

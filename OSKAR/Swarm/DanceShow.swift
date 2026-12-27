@@ -106,8 +106,17 @@ struct DanceShow {
     private var shown: [DanceFormation] = []
     private var lastDrop: Float = 99, lastMoves: SignatureMoves?
 
+    // Wiedererkennen: Jeder Abschnitt des Songs hat seine Bewegung; kehrt er wieder, kehrt sie größer wieder
+    private var section: DanceSection?
+    private var homes: [Int: DanceFormation] = [:]
+    /// Welcher Abschnitt zuletzt auf welchen folgte.
+    private var followed: [Int: Int] = [:]
+    /// Bewegung, die zum nächsten Takt wiederkommt; `turning`: Ein erkannter Abschnitt hat den Wechsel dorthin vorgezogen.
+    private var recalled: DanceFormation?, turning = false
+    private var growth: Float = 1
+
     // Weiche Größen
-    private var swing: Float = 0, spin: Float = 0, spinRate: Float = 0.8, phase: Float = 0
+    private var spin: Float = 0, spinRate: Float = 0.8, phase: Float = 0
     private(set) var gather: Float = 0
     private var twist: Float = 0
     private var kickGoal: Float = 0.3, kick: Float = 0.3, loud: Float = 0.5, drive: Float = 0.5, voice: Float = 0, bass: Float = 0, resting: Float = 0
@@ -118,8 +127,33 @@ struct DanceShow {
 
     // Der Schwarm als ein Lebewesen: sieben Arten sich zu winden, die ineinander übergehen; welche, wie stark und wie fein, sagt die Musik
     private(set) var winding = DanceWinding()
-    private var gait = SIMD8<Float>(repeating: 0), windRate: Float = 1.5, wind: Float = 0, wander: Float = 0, alive: Float = 1
-    private var axis = SIMD3<Float>(1, 0, 0), flank = SIMD3<Float>(0, 1, 0), belly = SIMD3<Float>(0, 0, 1)
+    private var form = SwarmBody(amount: 1), windRate: Float = 1.5, wander: Float = 0
+
+    // Körper im Takt: Normalerweise wiegt und windet er sich in einem Zug. Nur als seltener Modus (`crisp`) tanzt er abgesetzt:
+    // zwischen den Schlägen schnell, auf dem Schlag kommt er an und ruht kurz
+    /// Wie abgesetzt er gerade tanzt (0 = fließend … 1 = Stopp auf jedem Schlag), bis wann, und Wechsel seit dem letzten Mal.
+    private(set) var crisp: Float = 0
+    private var crispEnd = -Double.infinity, sinceCrisp = 0
+    /// Stand des fließenden Wiegens (0…1).
+    private var rock: Float = 0
+    /// Musikzeit des Körpers in Schlägen: ein wenig voraus und von Takt zu Takt um Millisekunden verschoben.
+    private var body: Double = 0, sway: Float = 0
+    /// Wann dieser Song anfing – ab da zählen seine Eigenheiten.
+    private var opening = 0.0
+    /// Kraft dieses und des nächsten Schlags; sie wechselt nur dort, wo der Puls gerade null ist.
+    private var stroke: (now: Float, next: Float) = (1, 1), strokeBeat = Int.min
+    /// Landungen links und rechts: die letzte, die nächste, die übernächste; `swing`: Weg dazwischen (0…1).
+    private var land = SIMD3<Float>(-1, 1, -1), swing: Float = 0, half = false
+    /// Bewegungstempo in diesem Bild und wie weit er in einem Break zur Ruhe gekommen ist.
+    private var pace: Float = 1, still: Float = 0, breathing: Float = 0
+    private var energy: Float = 0.6, dip: Float = 0, aside: Float = 1
+    /// Ausatmen nach einem Ausbruch: eine weiche Feder schwingt über, sinkt ein und fängt sich.
+    private var sigh: Float = 0, sighing: Float = 0
+    /// Stille: Er hat innegehalten (`hushed`) und nach einem Moment losgelassen (`settledDown`).
+    private var hushed = false, settledDown = false, hush: Float = 0, waking: Float = 0
+
+    /// Wer führt, wer begleitet, wie einig sich alle sind.
+    private(set) var roles = DanceRoles()
 
     // Übergänge: Ein neuer Song übernimmt den laufenden Tanz, statt ihn neu anzufangen
     private var bounce: Float = 1, lift: Float = 0
@@ -132,6 +166,8 @@ struct DanceShow {
     private var moves = SignatureMoves()
     private var swell: Float = 0, size: Float = 1, lean: (c: Float, s: Float) = (1, 0)
     private var weight: Float = 0
+    /// Verschiebung der äußeren Punkte: Der Kern geht voran, sie folgen.
+    private var trailing = SIMD2<Float>(0, 0)
 
     init(count: Int, dust: Int = 0) {
         self.count = count
@@ -188,8 +224,18 @@ struct DanceShow {
         follow(&bounce, mood.bounce, dt, 0.9, 0.9); follow(&lift, mood.lift, dt, 0.7, 0.7)
         follow(&loud, d?.loud ?? 0.3, dt, 1.5, 0.8)
         follow(&voice, min(1, (d?.vocals ?? 0) * 1.3), dt, 1.5, 1)
-        follow(&bass, d?.low ?? 0, dt, 9, 4)
+        follow(&bass, d?.low ?? 0, dt, 2, 1.2)
+        follow(&energy, d?.energy ?? 0.6, dt, 1.6, 0.8)
         let rests = d?.resting == true
+        // Im Break schwebt er innerhalb eines Takts deutlich langsamer, bleibt aber in Bewegung; Spannung oder ein Schlagzeug, das doch noch spielt, weckt ihn langsam, ein Drop sofort
+        let calm = rests ? (1 - Self.ease(((d?.tension ?? 0) - 0.2) * 2)) * (1 - Self.ease((d?.drums ?? 0) * 5 - 1)) : 0
+        // Blendet der Song aus, wird er mit ihm langsamer und kleiner; ist nichts mehr zu hören, rollt er in gut einer Sekunde aus
+        let quiet = d?.hush ?? 99, ebb = d?.ebb ?? 0, silent = quiet > 0.25
+        follow(&hush, silent ? 1 : 0.7 * ebb, dt, 2, 1.2)
+        // Nach einer Lücke kennt er das neue Tempo erst nach ein paar Sekunden: So lange bewegt er sich nur verhalten
+        waking = silent ? (quiet > 0.8 ? 1 : waking) : d?.beat != nil ? 0 : max(0, waking - dt / 6)
+        let goal = max(0.6 * calm, 0.85 * ebb, silent ? 1 : waking > 0 ? 0.55 : 0)
+        follow(&still, goal, dt, silent || ebb > 0.1 ? 2.2 : 2, d?.dropAge != nil ? 7 : 1.6)
         follow(&resting, rests || d == nil ? 1 : 0, dt, 1.6, d?.dropAge != nil ? 6 : 2.5)
         restTime = rests ? restTime + dt : 0
         var fresher: [DanceHit] = []
@@ -206,32 +252,27 @@ struct DanceShow {
         count(dt, d)
         let meter = Double(max(2, d?.meter ?? 4))
         direct(dt, d, meter, options)
+        let cut = d?.beat != nil && !rests && gather < 0.3 && beats + Double(shiftToBar) < crispEnd
+        follow(&crisp, cut ? 1 : 0, dt, 2, 1.5)
+        roles.crisp = crisp
+        roles.step(dt, d, new: fresher, now: beats + Double(shiftToBar), beats: beats, meter: meter, hz: hz, moves: moves, side: facing, gather: gather, still: still, figure: formation.isFigure)
+        tread(dt, d, meter, options)
 
         // Drehung: eine Runde in acht, sechzehn oder zweiunddreißig Schlägen, je nach Antrieb – gleitet in neue Tempi
         let wish = (3.4 + 7 * (1 - drive)) * (1 + 0.8 * resting)
         let turn = [8, 16, 32].min { abs(log2($0 / hz / wish)) < abs(log2($1 / hz / wish)) } ?? Float(16)
-        follow(&spinRate, 2 * .pi * hz / turn * (1 + 2.2 * gather), dt, 2, 2)
+        follow(&spinRate, 2 * .pi * hz / turn * (1 + 2.2 * gather) * roles.calm, dt, 2, 2)
         // Dreht der neue Song andersherum, läuft die Drehung aus und kehrt um
         heading += (moves.side - heading) * (1 - exp(-dt * 0.8))
-        spin = (spin + spinRate * heading * dt).truncatingRemainder(dividingBy: 200 * .pi)
-        phase = (phase + spinRate * 0.75 * dt).truncatingRemainder(dividingBy: 200 * .pi)
+        spin = (spin + spinRate * heading * pace * dt).truncatingRemainder(dividingBy: 200 * .pi)
+        phase = (phase + spinRate * 0.75 * pace * dt).truncatingRemainder(dividingBy: 200 * .pi)
 
-        // Gemeinsamer Puls und Wiegen
-        let pulse = 0.35 + 0.65 * min(1, kick * 1.5)
-        swell = pulse * (0.055 + 0.075 * drive) * (1 - 0.75 * resting) * (options.style == .groove ? 1.45 : 1) * bounce
-        // Auch das Wiegen gleitet in ein neues Tempo, statt an die passende Stelle zu springen
-        let aim = Float((beats / Double(turn)).truncatingRemainder(dividingBy: 1))
-        var late = aim - swing; late -= late.rounded()
-        swing = (swing + dt * hz / turn * max(0.5, min(1.5, 1 + late * 4))).truncatingRemainder(dividingBy: 1)
-        let sway = sin(swing * 2 * .pi) * facing, bob = sin(swing * 4 * .pi)
-        shift = SIMD2(0.13 * sway, 0.05 * bob + lift) * (1 - 0.8 * gather) * (options.style == .groove ? 1.35 : 1)
-        let roll = -0.10 * sway * (1 - gather)
-        lean = (cos(roll), sin(roll))
-        size = 1 + 0.05 * bass + 0.06 * voice + 0.10 * resting
+        // Nur kräftige Teile wachsen mit jeder Wiederkehr, sonst würde die dritte Strophe größer als der Refrain
+        follow(&growth, 1 + ((d == nil ? 1 : section?.growth ?? 1) - 1) * Self.ease((energy - 0.55) / 0.3), dt, 1.1, 0.6)
         writhe(dt, hz, meter, options)
         flash *= exp(-dt * 2.6)
         stiff += ((gather > 0.4 ? 7 : 5) - stiff) * (1 - exp(-dt * 0.9))
-        shine = (0.10 * Self.wave(Float(beats - beats.rounded(.down))) * pulse + 0.9 * gather * gather + 1.3 * flash) * amount * w
+        shine = (0.10 * Self.wave(Float(body - body.rounded(.down))) * stroke.now * (0.35 + 0.65 * min(1, kick * 1.5)) * (1 - still) + 0.9 * gather * gather + 1.3 * flash) * amount * w
         coreSize = 1 - 0.45 * gather * amount * w + 0.8 * flash * amount * w
         for i in waves.indices { waves[i].age += dt }
         waves.removeAll { $0.age > 1.8 }
@@ -244,10 +285,13 @@ struct DanceShow {
         drive = d.character.drive(bpm: d.bpm)
         moves = d.moves; lastMoves = d.moves
         facing = moves.side; heading = moves.side; lobes = moves.lobes
+        forget(); growth = 1
         hz = d.beat?.hz ?? 1.6; fade = 0; silence = 0; settled = false; join = 0
-        formation = .orb; previous = .orb; winding = DanceWinding()
+        formation = .orb; previous = .orb; winding = DanceWinding(); roles = DanceRoles()
         mix = d.mood ?? d.character.mood(bpm: d.bpm); mood = DanceMood(mix); accent = mood.color; bounce = mood.bounce; lift = mood.lift
         sceneStart = beats; sceneBeats = 8
+        opening = beats; strokeBeat = .min; crisp = 0; crispEnd = -.infinity; sinceCrisp = 0; still = 0; hush = 0; waking = 0; hushed = false; settledDown = false; dip = 0; sigh = 0; sighing = 0; energy = d.energy
+        land = SIMD3(-1, 1, -1) * moves.side
     }
 
     /// Fortlaufende Schläge: Nur der Bruchteil wird weich auf das Raster gezogen. Welche Zählzeit es ist, merkt sich `shiftToBar` –
@@ -262,6 +306,97 @@ struct DanceShow {
         shiftToBar = ((Int((goal - beats).rounded()) % m) + m) % m
     }
 
+    // MARK: - Körper im Takt
+
+    /// Langsames Driften um null (±1) in Wellen von zwei bis sechzehn Takten, bei jedem Song anders, beim selben immer gleich.
+    private func drift(_ salt: UInt64, _ meter: Double) -> Float {
+        let bars = max(0, beats - opening) / meter
+        var sum: Float = 0
+        for k in 1...4 {
+            let x = bars / Double(1 << k), n = x.rounded(.down)
+            func value(_ i: Double) -> Float {
+                var z = (moves.mix &+ UInt64(i) &* 97 &+ UInt64(k) &* 13 &+ salt) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                return Float((z ^ (z >> 31)) >> 40) / Float(1 << 23) - 1
+            }
+            sum += value(n) + (value(n + 1) - value(n)) * Self.ease(Float(x - n))
+        }
+        return sum / 2.2
+    }
+
+    /// Puls um einen Schlag: schwingt schnell hin, ist genau auf dem Schlag am weitesten und lässt langsamer nach.
+    private static func beat(_ x: Float) -> Float { 0.5 + 0.5 * cos(.pi * max(-1, min(1, x < 0 ? x / 0.42 : x / 0.58))) }
+
+    /// Seitliche Landung (x) und Höhe (y) zum Zeitpunkt `u` zwischen zwei Landungen: ankommen, etwas nachgeben, ruhen, weiter.
+    private func step(at u: Float) -> SIMD2<Float> {
+        let (a, b, x) = u < 1 ? (land.x, land.y, u) : (land.y, land.z, u - 1)
+        let rest = a * (1 - 0.2 * Self.ease(x / 0.4)), go = Self.ease((x - 0.4) / 0.6)
+        return SIMD2(rest + (b - rest) * go, 2.4 * go * (1 - go) - 0.3 * (Self.ease(x / 0.2) * (1 - Self.ease(x / 0.6))))
+    }
+
+    /// Wie ein Tänzer: Gewicht von einem Fuß auf den anderen, vor großen Akzenten eine kleine Gegenbewegung, im Break Ruhe.
+    private mutating func tread(_ dt: Float, _ d: DanceFrame?, _ meter: Double, _ o: Options) {
+        let bpm = hz * 60, sure = Self.ease(((d?.oneSure ?? 0) - 0.75) / 0.15)   // darunter liegt die Eins zu oft daneben
+        half = bpm > (half ? 138 : 146)   // schnelle Songs tanzt er im halben Tempo
+        body = beats + Double(hz * 0.010 * drift(1, meter))
+
+        // Kraft je Schlag: die Eins am stärksten, vor allem am Anfang einer Phrase
+        func accent(_ beat: Int) -> Float {
+            let bar = Int(meter), at = beat + shiftToBar, k = ((at % bar) + bar) % bar
+            var a = 1 + 0.15 * drift(2, meter)
+            if k % 2 == 1, bar % 2 == 0 { a *= half ? 0.25 : 1 - 0.35 * max(0.4, sure) }   // auf der Zwei und Vier nur ein kleiner Puls
+            guard k == 0 else { return a * (1 - 0.15 * sure) }
+            let phrase = (Double(at) - sceneStart).truncatingRemainder(dividingBy: meter * 4) == 0
+            return a * (1 + (phrase ? 0.75 : 0.5) * sure)
+        }
+        let beat = Int((body + 0.42).rounded(.down))
+        if beat != strokeBeat { stroke = (beat == strokeBeat + 1 ? stroke.next : accent(beat), accent(beat + 1)); strokeBeat = beat }
+
+        // Fließend bleibt das Tempo gleich. Abgesetzt fließt alles zwischen den Schlägen schneller und auf dem Schlag langsam; im Mittel bleibt das Tempo gleich
+        let taste: Float = o.style == .flowing ? 0.7 : o.style == .groove ? 1.2 : 1
+        let kicks = min(1, kick * 1.5), hold = min(1.35, (0.75 + 0.45 * kicks + 0.2 * winding.push) * taste)
+        pace = max(0.6, 1 + crisp * hold * (0.375 - min(1, 0.4 + stroke.now) * Self.wave(Float(body - body.rounded())))) * (1 - 0.88 * still)
+
+        // Landung auf der Eins und der Drei, bei schnellen Songs nur auf der Eins; gleitet in ein neues Tempo
+        let apart = Int(meter) % 2 == 1 ? meter : half ? 4 : 2
+        let aim = Float(((body + Double(shiftToBar)) / apart).truncatingRemainder(dividingBy: 1))
+        var late = aim - swing; late -= late.rounded()
+        swing += dt * hz / Float(apart) * max(0.5, min(1.5, 1 + late * 4))
+        if swing >= 1 {
+            swing -= 1
+            let at = Int((body + 2 * apart).rounded())
+            land = SIMD3(land.y, land.z, (land.z > 0 ? -1 : 1) * accent(at) * (1 + 0.2 * drift(3, meter)))
+        }
+
+        // Ausholen vor einer neuen Phrase: Er duckt sich im letzten Schlag und lehnt sich zur anderen Seite
+        let phrase = meter * 4, ahead = Float(phrase - (beats + Double(shiftToBar) - sceneStart).truncatingRemainder(dividingBy: phrase))
+        let crouch = ahead < 1.8 ? sin(.pi * pow(1 - ahead / 1.8, 1.4)) : 0
+        follow(&dip, d?.beat == nil ? 0 : crouch * crouch * (0.35 + 0.65 * sure) * (1 - still) * (0.3 + 0.7 * crisp), dt, 18, 18)
+
+        let w: Float = 2.4   // eine Schwingung in gut zweieinhalb Sekunden
+        sighing += (-w * w * sigh - 0.5 * w * sighing) * dt; sigh += sighing * dt
+        breathing = (breathing + 1.15 * dt).truncatingRemainder(dividingBy: 2 * .pi)
+
+        // Strophe kleiner, Refrain größer und kräftiger
+        let power = (0.62 + 0.63 * energy) * (0.35 + 0.65 * kicks) * (1 - 0.97 * still)
+        swell = power * (0.05 + 0.06 * drive) * (o.style == .groove ? 1.45 : 1) * bounce * roles.calm * roles.calm
+        sway = power * (0.062 + 0.028 * drive) * (o.style == .groove ? 1.35 : o.style == .flowing ? 0.85 : 1) * (1 - 0.8 * gather) * (0.55 + 0.45 * roles.order)
+        follow(&aside, land.y > 0 ? 1 : -1, dt, 9, 9)
+        let counter = SIMD2(-0.5 * dip * aside * sway, -0.045 * dip + 0.6 * sigh) + SIMD2(roles.carry.x, roles.carry.y + lift) * (1 - 0.8 * gather)
+        // Fließend: ein durchgehender Bogen über acht bis zweiunddreißig Schläge, der nirgends anhält; gleitet in ein neues Tempo
+        let wish = (3.4 + 7 * (1 - drive)) * (1 + 0.8 * resting)
+        let arc = [8, 16, 32].min { abs(log2($0 / hz / wish)) < abs(log2($1 / hz / wish)) } ?? Float(16)
+        var behind = Float((beats / Double(arc)).truncatingRemainder(dividingBy: 1)) - rock; behind -= behind.rounded()
+        rock = (rock + dt * hz / arc * max(0.5, min(1.5, 1 + behind * 4)) * (1 - 0.88 * still)).truncatingRemainder(dividingBy: 1)
+        func glide(_ x: Float) -> SIMD2<Float> { SIMD2(1.5 * sin(x * 2 * .pi) * facing, 0.6 * sin(x * 4 * .pi)) }
+        let early = 0.2 / arc   // die Mitte geht einen Fünftelschlag voran
+        shift = (step(at: swing + 0.13) * SIMD2(1, 0.55) * crisp + glide(rock + early) * (1 - crisp)) * sway + counter
+        trailing = (step(at: swing) * SIMD2(1, 0.55) * crisp + glide(rock) * (1 - crisp)) * sway + counter
+        let roll = -0.8 * trailing.x
+        lean = (cos(roll), sin(roll))
+        size = (0.80 + 0.17 * energy + 0.05 * bass + 0.06 * voice + 0.10 * resting * (1 - hush) - 0.05 * hush) * (1 - 0.05 * dip + sigh) + (0.025 + 0.02 * hush) * still * sin(breathing)
+    }
+
     // MARK: - Regie
 
     /// Wann welche Gestalt kommt und wann gesammelt und losgelassen wird.
@@ -270,61 +405,115 @@ struct DanceShow {
         let hz = Double(self.hz)
         let now = beats + Double(shiftToBar), bar = (now / meter).rounded(.down) * meter
 
+        // Stille am Ende eines Songs: innehalten, ausatmen, als lockere Kugel schweben. Mit dem ersten Ton holt er Luft und öffnet sich
+        let quiet = d?.hush ?? 99
+        if quiet > 0.25, !hushed { hushed = true; sighing -= 0.12 }
+        if quiet > 1, !settledDown { settledDown = true; settle() }
+        if quiet > 0.25 { gather += -gather * (1 - exp(-dt * 3)); twist += (gather * 2.4 * facing - twist) * (1 - exp(-dt * 6)); return }
+        if hushed {
+            hushed = false
+            if settledDown { settledDown = false; sighing += 0.45; next(d, o, bar, meter, hz, time: 2.4) }
+        }
+
+        // Beim Ausblenden fängt er nichts Neues mehr an
+        if (d?.ebb ?? 0) > 0.3 { sceneBeats = max(sceneBeats, now - sceneStart + meter); return }
+
         // Neuer Song: mit einer eigenen Bewegung anfangen
-        if let l = lastMoves, l != moves { lastMoves = moves; played = []; plain = 0; shown = []; next(d, o, bar, meter, hz, time: 2.8); stiff = min(stiff, 1.8) }
+        if let l = lastMoves, l != moves { lastMoves = moves; opening = beats; played = []; plain = 0; shown = []; forget(); next(d, o, bar, meter, hz, time: 2.8); stiff = min(stiff, 1.8) }
+
+        if let s = d?.section, s != section { arrive(s, d?.at ?? s.since, now, bar, meter, hz) }
 
         // Echter Drop: sofort, egal was gerade läuft
         let age = d?.dropAge ?? 99
         if age < 0.4, age < lastDrop - 0.4 {
             let s = d?.dropSize ?? 1
+            // Kennt er den Teil, der jetzt kommt, schon, explodiert er etwas größer als beim letzten Mal
+            let again = section.flatMap { followed[$0.id] }.flatMap { homes[$0] } != nil
             next(d, o, bar, meter, hz, time: 0.55, peak: true)
-            if o.specials { explode((0.75 + 0.45 * s) * (o.style == .flowing ? 0.6 : 1) * max(0.6, mood.burst)) } else { flash = 0.5 }
+            if o.specials { explode((0.75 + 0.45 * s) * (o.style == .flowing ? 0.6 : 1) * max(0.6, mood.burst) * (again ? 1.15 : 1)) } else { flash = 0.5 }
             gather *= 0.4
         }
         lastDrop = age
 
         let left = sceneStart + sceneBeats - now
+        // Sonst explodiert er nur, wo die Musik es tut. Allein im Spektakel setzt er in vollen Teilen auch eigene Höhepunkte
+        let showy = o.style == .spectacle && o.specials && energy > 0.7 && d?.beat != nil && (d?.oneSure ?? 0) > 0.8
         var goal: Float = 0
         if d?.resting == true {
             // Break: weit und still schweben, mit der Spannung immer dichter zusammenziehen
             goal = max(min(0.22, restTime * 0.02), 0.95 * (d?.tension ?? 0))
-        } else if o.specials, big, d?.beat != nil {
+        } else if showy {
             // Vor dem Wechsel sammelt er sich, genau auf der Eins lässt er los
-            let run = drive > 0.5 ? 4.0 : meter * 1.5
-            let x = Float(1 - left / run)
+            let x = Float(1 - left / 4)
             if x > 0 { goal = x * x * (3 - 2 * min(1, x)) * (0.5 + 0.35 * drive) }
         }
         if !o.specials { goal *= 0.5 }
+        // Die erste Bewegung, die er in einem Abschnitt eine Weile tanzt, gehört zu ihm
+        if let s = section, homes[s.id] == nil, !turning, !played.isEmpty, !formation.isFigure, sceneAge > 3 {
+            homes[s.id] = formation
+        }
         gather += (max(0, min(1, goal)) - gather) * (1 - exp(-dt * (goal > gather ? 7 : 9)))
         twist += (gather * 2.4 * facing - twist) * (1 - exp(-dt * 6))
 
+        // Im Break bleibt er bei dem, was er gerade ist – außer es dauert sehr lang
+        if d?.resting == true, still > 0.3, restTime < 30 { sceneBeats = max(sceneBeats, now - sceneStart + meter); return }
         guard left <= 0 || left > sceneBeats + meter * 2, sceneAge > 3 else { return }
         if d?.resting == true, gather > 0.3 { sceneBeats += meter; return }   // im Aufbau nicht mehr wechseln
-        let burst = big && o.specials && d?.resting != true && gather > 0.2
+        let burst = showy && gather > 0.2
         next(d, o, bar, meter, hz, time: burst ? 0.8 : Float(min(3, max(1.4, meter / hz))))
         if burst { explode((0.28 + 0.4 * drive) * (0.6 + 0.6 * loud) * mood.burst) }
     }
 
-    /// Endet diese Bewegung mit Sammeln und Loslassen? Bei treibenden Songs jede, bei ruhigen jede zweite, sehr leise nie.
-    private var big: Bool { loud > 0.25 && (drive > 0.45 || played.count % 2 == 0) }
+    /// Lässt die laufende Bewegung los und wird wieder zur lockeren Kugel.
+    private mutating func settle() {
+        if morph < 1 { join = 2 }
+        stiff = min(stiff, 1.6)   // ohne Eile
+        previous = formation; formation = .orb; morph = 0; morphTime = 5; sceneAge = 0; recalled = nil; turning = false
+    }
+
+    /// Ein Abschnitt ist erkannt: Kennt er ihn schon, holt er zum nächsten Takt dessen Bewegung zurück, sonst sucht er eine neue.
+    private mutating func arrive(_ s: DanceSection, _ at: Double, _ now: Double, _ bar: Double, _ meter: Double, _ hz: Double) {
+        let last = section
+        section = s
+        if s.occurrence == 1 { homes[s.id] = nil }   // nach einem Gerätewechsel zählt das Ohr neu
+        guard let last, last.id != s.id else { return }
+        followed[last.id] = s.id
+        recalled = nil
+        let since = (at - s.since) * hz   // so viele Schläge läuft er schon
+        guard since < meter * 5 else { return }
+        if s.occurrence > 1, let home = homes[s.id] {
+            guard formation != home else { return }
+            recalled = home
+        } else if Double(sceneAge) * hz < since + 2 { return }   // hat zur Grenze ohnehin gerade gewechselt
+        var to = bar + meter
+        while to - now < 1 || Double(sceneAge) + (to - now) / hz < 3.1 { to += meter }
+        to = min(to, sceneStart + sceneBeats)
+        sceneBeats = to - sceneStart; turning = true
+    }
+
+    private mutating func forget() { section = nil; homes = [:]; followed = [:]; recalled = nil; turning = false }
 
     private mutating func next(_ d: DanceFrame?, _ o: Options, _ bar: Double, _ meter: Double, _ hz: Double, time: Float, peak: Bool = false) {
         let level = max(0, min(1, drive * 0.75 + 0.35 * (loud - 0.5) + (peak ? 0.3 : 0) - 0.4 * resting))
         // Figuren sind seltene Höhepunkte: erst nach etlichen Wechseln und nur, wenn der Song gerade trägt
         let wait = o.style == .spectacle ? 6 : o.style == .flowing ? 4 : 5
-        let figure = plain >= wait && !peak && resting < 0.3 && loud > 0.3
+        // Beim Drop schon das zeigen, was beim letzten Mal an dieser Stelle kam
+        let home = recalled ?? (peak ? section.flatMap { followed[$0.id] }.flatMap { homes[$0] } : nil)
+        let figure = plain >= wait && !peak && home == nil && resting < 0.3 && loud > 0.3
         plain = figure ? 0 : plain + 1
         let set = moves.formations(drive: drive, mood: mood, figures: figure, winding: winding)
         // Aus dem Vorrat dieses Songs: passend zur Stelle, möglichst lange nicht gezeigt
         func cost(_ f: DanceFormation) -> Float {
             let ago = played.lastIndex(of: f).map { played.count - $0 } ?? 9
-            return abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) - (f.isWinding && !formation.isWinding ? 0.35 : 0) - (f.isWinding ? 0.6 * (winding.suits(f) - 0.4) : 0) + max(0, 1.1 - 0.22 * Float(ago))
+            let taken: Float = homes.contains { $0.key != section?.id && $0.value == f } ? 0.5 : 0   // gehört zu einem anderen Abschnitt
+            return taken + abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) - (f.isWinding && !formation.isWinding ? 0.35 : 0) - (f.isWinding ? 0.6 * (winding.suits(f) - 0.4) : 0) + max(0, 1.1 - 0.22 * Float(ago))
                 + (shown.lastIndex(of: f).map { 3 / Float(shown.count - $0) } ?? 0)
         }
         if morph < 1 { join = 2; stiff = min(stiff, 2.5) }   // mitten im Übergang: von dort weiter, wo er gerade ist
         previous = formation
         if previous != .galaxy, previous != .blossom { lobes = moves.lobes }
-        formation = set.min { cost($0) < cost($1) } ?? .orb
+        formation = home ?? set.min { cost($0) < cost($1) } ?? .orb
+        recalled = nil; turning = false
         if figure { shown.append(formation) }
         played.append(formation); if played.count > 12 { played.removeFirst(6) }
         morph = 0; morphTime = time; sceneAge = 0
@@ -332,11 +521,16 @@ struct DanceShow {
         let wish = figure ? 7.0 : o.style == .flowing ? 18.0 : o.style == .spectacle ? 9.5 : 14
         let bars = [4.0, 8, 16].min { abs(log($0 * meter / hz / wish)) < abs(log($1 * meter / hz / wish)) } ?? 8
         sceneStart = bar; sceneBeats = bars * meter
+        // Abgesetzt tanzt er selten: nur vier Takte in kräftigen Teilen mit klarem Schlag, danach fließt er wieder mehrere Bewegungen lang
+        sinceCrisp += 1
+        let punchy = kick * 1.5 > 0.55 && energy > 0.6 && drive > 0.45 && resting < 0.3 && (d?.oneSure ?? 0) > 0.8
+        if punchy, !figure, !peak, o.style != .flowing, sinceCrisp >= (o.style == .groove ? 2 : 4) { sinceCrisp = 0; crispEnd = bar + 4 * meter }
+        else { crispEnd = -.infinity }
     }
 
     /// Alles fliegt auseinander und wird von der nächsten Bewegung weich eingefangen.
     private mutating func explode(_ s: Float) {
-        stiff = 2.3; flash = min(1, 0.35 + 0.6 * s)
+        stiff = 2.3; flash = min(1, 0.35 + 0.6 * s); sighing += 0.32 * s
         waves.append((0, s)); if waves.count > 3 { waves.removeFirst() }
         for i in dancers.indices {
             let p = dancers[i], l = simd_length(p.pos)
@@ -344,7 +538,7 @@ struct DanceShow {
             let round = simd_cross(SIMD3<Float>(0, 0.35, 1), out) * facing
             // Wenige fliegen sehr weit, die meisten bilden eine Schale
             let far = 0.55 + 0.6 * p.a + 0.7 * p.c * p.c * p.c
-            dancers[i].vel += (out * far + round * 0.35) * (6.2 * s)
+            dancers[i].vel += (out * far + round * 0.35) * (6.5 * s)
         }
     }
 
@@ -352,11 +546,11 @@ struct DanceShow {
 
     private mutating func move(_ dt: Float) {
         let n = max(1, Int((dt * 90).rounded(.up))), h = dt / Float(n)
-        let beat = Float(beats - beats.rounded(.down)), slow = Float((beats / 16).truncatingRemainder(dividingBy: 1))
+        let beat = Float(body - Double(strokeBeat)), slow = Float((beats / 16).truncatingRemainder(dividingBy: 1))
         let pull = 1 - 0.80 * gather
-        let ct = cos(twist), st = sin(twist)
+        let ct = cos(twist), st = sin(twist), depth = roles.carry.z * pull, roles = self.roles, form = self.form
         let from = previous, to = formation, m = morph
-        let join = self.join, once = 1 / max(dt, 0.001)
+        let join = self.join, cut = crisp, once = 1 / max(dt, 0.001)
         self.join = max(0, join - 1)
         let trail = 1 - exp(-dt * 13)
         let glow = 0.92 - 0.18 * resting + 0.75 * gather + 0.8 * flash
@@ -375,11 +569,14 @@ struct DanceShow {
                     let g = 0.9 * e * (1 - e) * facing, cg = cos(g), sg = sin(g)
                     t = SIMD3(t.x * cg - t.y * sg, t.x * sg + t.y * cg, t.z)
                 }
-                t = bend(t)
-                // Der Puls läuft von innen nach außen durch den Schwarm, statt alle zugleich zu stoßen
-                let far = min(1.6, simd_length(t))
-                let w = Self.wave(beat - far * 0.16)
-                t *= (1 + swell * w * (0.5 + 0.5 * far)) * size
+                let (moved, leads) = roles.move(form.bend(t), own: p.b)
+                t = moved; light *= 1 + 0.22 * leads
+                // Der Puls läuft von innen nach außen durch den Schwarm und kommt außen genau auf dem Schlag an
+                let far = min(1.6, simd_length(t)), late = min(1, far / 1.15)
+                let x = beat + 0.09 * (1 - late)
+                let hit = x < 0.58 ? stroke.now * Self.beat(x) : stroke.next * Self.beat(x - 1)
+                let w = hit * cut + Self.wave(beat - far * 0.16) * (1 - cut)
+                t *= (1 + swell * w * (0.5 + 0.5 * far)) * size * (1 + (growth - 1) * max(0, min(1, (1.7 - far) / 0.6)))   // wächst mit jeder Wiederkehr, weit außen kaum noch
                 // Ein Lichtband wandert in vier Takten einmal durch die Reihe
                 let band = Self.wave(p.u - slow); light *= 0.82 + 0.3 * band * band + 0.35 * swell * 6 * w
                 if gather > 0.001 {
@@ -387,7 +584,11 @@ struct DanceShow {
                     let k = pull + (1 - pull) * 0.25 * p.c
                     t = SIMD3((t.x * ct - t.y * st) * k, (t.x * st + t.y * ct) * k, t.z * k)
                 }
-                t = SIMD3(t.x * lean.c - t.y * lean.s + shift.x, t.x * lean.s + t.y * lean.c + shift.y, t.z)
+                let move = shift + (trailing - shift) * late
+                t = SIMD3(t.x * lean.c - t.y * lean.s + move.x, t.x * lean.s + t.y * lean.c + move.y, t.z + depth)
+                // Er bleibt im Bild: Was weit hinausragt, wird weich eingeholt
+                let out = simd_length(t)
+                if out > 1.1 { t *= (1.1 + 0.36 * (1 - exp((1.1 - out) / 0.36))) / out }
                 if spark > 0.02, p.c > 0.86 { light += spark * 0.9 * (p.c - 0.86) / 0.14 }
 
                 // Springt der Platz, bleibt der Punkt samt Schwung, wo er ist, und die Feder führt ihn weich hinüber
@@ -412,10 +613,10 @@ struct DanceShow {
         let wish = 2.4 + 4.2 * (1 - drive) + 1.5 * resting
         let turn = [4, 8, 16].min { abs(log2($0 / hz / wish)) < abs(log2($1 / hz / wish)) } ?? Float(8)
         follow(&windRate, 2 * .pi * hz / turn, dt, 1.2, 1.2)
-        // Harte Songs schieben sich im Schlag voran, weiche fließen gleichmäßig; im Mittel bleibt das Tempo gleich
-        let shove = 1 + winding.push * 1.2 * (Self.wave(Float(beats - beats.rounded(.down))) - 0.375)
-        wind = (wind + windRate * shove * dt).truncatingRemainder(dividingBy: 200 * .pi)
-        wander = (wander + (0.16 + 0.22 * drive) * dt).truncatingRemainder(dividingBy: 200 * .pi)
+        // Harte Songs schieben sich im Schlag leicht voran, weiche fließen gleichmäßig; im Mittel bleibt das Tempo gleich
+        let shove = 1 + (1 - crisp) * winding.push * 0.8 * (Self.wave(Float(beats - beats.rounded(.down))) - 0.375)
+        form.wind = (form.wind + windRate * pace * shove * dt).truncatingRemainder(dividingBy: 200 * .pi)
+        wander = (wander + (0.16 + 0.22 * drive) * pace * dt).truncatingRemainder(dividingBy: 200 * .pi)
 
         let part = Int(((beats + Double(shiftToBar)) / (meter * 4)).rounded(.down))
         var fit = winding.fits
@@ -424,47 +625,13 @@ struct DanceShow {
             fit[i] += 0.28 * Float((z ^ (z >> 29)) >> 44) / Float(1 << 20)
         }
         let best = fit.max()
-        for i in 0..<DanceWinding.kinds { gait[i] += (0.08 + 0.92 * exp(-6 * (best - fit[i])) - gait[i]) * (1 - exp(-dt * 0.9)) }
+        for i in 0..<DanceWinding.kinds { form.gait[i] += (0.08 + 0.92 * exp(-6 * (best - fit[i])) - form.gait[i]) * (1 - exp(-dt * 0.9)) }
         // In einer Figur und beim Zusammenziehen hält er stiller
-        let goal: Float = (formation.isFigure ? 0.3 : 1) * winding.power * (1 - 0.7 * gather)
-        follow(&alive, goal, dt, 1.4, 2.5)
+        let goal: Float = (formation.isFigure ? 0.3 : 1) * winding.power * (0.82 + 0.3 * energy) * growth * roles.calm * (1 - 0.7 * gather) * (1 - 0.6 * hush)
+        follow(&form.amount, goal, dt, 1.4, 2.5)
+        form.fine = winding.fine; form.ripple = winding.ripple
 
-        let q = wander * facing, up = 0.75 * sin(wander * 0.73)
-        axis = SIMD3(cos(q) * cos(up), sin(q) * cos(up), 0.55 * sin(up)); axis /= simd_length(axis)
-        let away = SIMD3<Float>(-sin(q), cos(q), 0)
-        flank = away - axis * simd_dot(away, axis); flank /= max(0.01, simd_length(flank))
-        belly = simd_cross(axis, flank)
-    }
-
-    /// Biegt einen Punkt mit dem Körper mit. Nachbarn bewegen sich fast gleich – deshalb wirkt der Schwarm wie ein Wesen.
-    private func bend(_ v: SIMD3<Float>) -> SIMD3<Float> {
-        let s = simd_dot(v, axis)
-        var a = simd_dot(v, flank), b = simd_dot(v, belly), l = s
-        let k = gait * alive
-        let fine = winding.fine
-        // Schlängeln: eine Welle läuft vom Kopf zum Ende
-        let run = s * (1.1 + 1.0 * fine) - wind
-        a += k[0] * 0.27 * sin(run); b += k[0] * 0.18 * cos(run)
-        // Auswringen: die Enden verdrehen sich gegeneinander, die Mitte wird schmal. Wickeln: innen dreht er gegen außen
-        let deep = 0.55 - min(1.1, (a * a + b * b).squareRoot())
-        let q = k[1] * 1.3 * s * sin(wind * 0.5) + k[5] * 1.7 * deep * sin(wind * 0.5 + 1.1), c = cos(q), n = sin(q)
-        // Einschnüren: Wülste wandern durch den Körper
-        let slim = (1 - k[1] * 0.20 * max(0, 1 - s * s * 1.6)) * (1 + k[6] * 0.17 * sin(s * (1.8 + 1.9 * fine) - wind))
-        (a, b) = ((a * c - b * n) * slim, (a * n + b * c) * slim)
-        // Kräuseln: kleine Wellen auf den großen
-        let curl = s * (3.5 + 3 * fine) - wind * 2, small = 0.06 * winding.ripple * alive
-        a += small * sin(curl); b += small * cos(curl)
-        // Krümmen: rollt sich ein und wieder auf
-        a += k[2] * 0.34 * (s * s - 0.32) * sin(wind * 0.5 + 0.6)
-        // Strecken und Ducken wie beim Atemholen
-        let e = k[3] * 0.16 * sin(wind); l *= 1 + e; a *= 1 - 0.5 * e; b *= 1 - 0.5 * e
-        // Tasten: Der Kopf reckt sich vor und schaut sich um, das Ende folgt
-        let head = max(0, s - 0.1), reach = k[4] * head * head * 0.55
-        l += reach * (0.6 + 0.4 * sin(wind * 0.5)); a += reach * 0.8 * sin(wind); b += reach * 0.5 * cos(wind * 0.5)
-        let out = axis * l + flank * a + belly * b
-        // Weit ausholende Schweife weich abfangen, damit die Kugel erahnbar bleibt und nichts an den Rand stößt
-        let far = simd_length(out)
-        return far > 1.15 ? out * ((1.15 + (far - 1.15) * 0.45) / far) : out
+        form.point(wander * facing, up: 0.75 * sin(wander * 0.73))
     }
 
     /// Platz eines Tänzers in einer Gestalt (Bildschirm: x rechts, y oben, z zum Betrachter) und seine Helligkeit.

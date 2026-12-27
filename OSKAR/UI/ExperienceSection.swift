@@ -6,6 +6,7 @@ struct ExperienceSection: View {
     @AppStorage("swarmFigures") private var figures = true
     @AppStorage("voiceApproval") private var voiceApproval = true
     @AppStorage("quietCompanyOn") private var quietCompany = true
+    @State private var liveliness = Prefs.liveliness
     // Nur beim Erscheinen gelesen, nicht im body: Die Aufgabenliste ändert sich während der Nachtschicht ständig.
     @State private var nightDetail = ""
     @State private var devicesDetail = ""
@@ -17,6 +18,11 @@ struct ExperienceSection: View {
     var body: some View {
         Section {
             links
+            Picker("Lebendigkeit", selection: $liveliness) {
+                ForEach(Liveliness.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .onChange(of: liveliness) { _, v in Prefs.liveliness = v }
+            Text(liveliness.detail).font(.footnote).foregroundStyle(.secondary)
             Toggle("Schwarm formt Zeichen", isOn: $figures)
                 .onChange(of: figures) { _, on in if !on { SwarmSignal.shared.endTimer(); SwarmSignal.shared.clearFigure() } }
             Toggle("Stille Gesellschaft", isOn: $quietCompany)
