@@ -116,7 +116,8 @@ struct DanceShow {
     private var lastHit = -Double.infinity
     private var restTime: Float = 0
 
-    // Der Schwarm als ein Lebewesen: fünf Arten sich zu winden, die ineinander übergehen
+    // Der Schwarm als ein Lebewesen: sieben Arten sich zu winden, die ineinander übergehen; welche, wie stark und wie fein, sagt die Musik
+    private(set) var winding = DanceWinding()
     private var gait = SIMD8<Float>(repeating: 0), windRate: Float = 1.5, wind: Float = 0, wander: Float = 0, alive: Float = 1
     private var axis = SIMD3<Float>(1, 0, 0), flank = SIMD3<Float>(0, 1, 0), belly = SIMD3<Float>(0, 0, 1)
 
@@ -191,13 +192,16 @@ struct DanceShow {
         let rests = d?.resting == true
         follow(&resting, rests || d == nil ? 1 : 0, dt, 1.6, d?.dropAge != nil ? 6 : 2.5)
         restTime = rests ? restTime + dt : 0
+        var fresher: [DanceHit] = []
         for h in d?.hits ?? [] where h.at > lastHit {
-            lastHit = h.at
+            lastHit = h.at; fresher.append(h)
             if h.kind == .kick { kickGoal += (h.strength - kickGoal) * 0.3 }
             if h.kind == .hat || h.kind == .snare { sparkGoal = max(sparkGoal, h.strength) }
         }
         kickGoal *= exp(-dt * (rests ? 1.5 : 1 / 6)); follow(&kick, kickGoal, dt, 6, 6)
         sparkGoal *= exp(-dt * 6); follow(&spark, sparkGoal, dt, 14, 5)
+        winding.listen(dt, d, new: fresher, sound: heard ? c : nil, drive: drive, loud: loud, voice: voice, resting: resting,
+                       scale: options.style == .flowing ? 0.88 : options.style == .spectacle ? 1.12 : 1)
 
         count(dt, d)
         let meter = Double(max(2, d?.meter ?? 4))
@@ -241,7 +245,7 @@ struct DanceShow {
         moves = d.moves; lastMoves = d.moves
         facing = moves.side; heading = moves.side; lobes = moves.lobes
         hz = d.beat?.hz ?? 1.6; fade = 0; silence = 0; settled = false; join = 0
-        formation = .orb; previous = .orb
+        formation = .orb; previous = .orb; winding = DanceWinding()
         mix = d.mood ?? d.character.mood(bpm: d.bpm); mood = DanceMood(mix); accent = mood.color; bounce = mood.bounce; lift = mood.lift
         sceneStart = beats; sceneBeats = 8
     }
@@ -310,11 +314,11 @@ struct DanceShow {
         let wait = o.style == .spectacle ? 6 : o.style == .flowing ? 4 : 5
         let figure = plain >= wait && !peak && resting < 0.3 && loud > 0.3
         plain = figure ? 0 : plain + 1
-        let set = moves.formations(drive: drive, mood: mood, figures: figure)
+        let set = moves.formations(drive: drive, mood: mood, figures: figure, winding: winding)
         // Aus dem Vorrat dieses Songs: passend zur Stelle, möglichst lange nicht gezeigt
         func cost(_ f: DanceFormation) -> Float {
             let ago = played.lastIndex(of: f).map { played.count - $0 } ?? 9
-            return abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) - (f.isWinding && !formation.isWinding ? 0.35 : 0) + max(0, 1.1 - 0.22 * Float(ago))
+            return abs(f.energy - level) * (peak ? 1.6 : 0.8) - 0.45 * mood.likes(f) + 0.4 * moves.taste(f) + (f == formation ? 9 : 0) - (f.isWinding && !formation.isWinding ? 0.35 : 0) - (f.isWinding ? 0.6 * (winding.suits(f) - 0.4) : 0) + max(0, 1.1 - 0.22 * Float(ago))
                 + (shown.lastIndex(of: f).map { 3 / Float(shown.count - $0) } ?? 0)
         }
         if morph < 1 { join = 2; stiff = min(stiff, 2.5) }   // mitten im Übergang: von dort weiter, wo er gerade ist
@@ -402,24 +406,27 @@ struct DanceShow {
     }
 
     /// Haltung des ganzen Körpers: Eine Achse wandert langsam durch den Raum, um sie windet er sich im Takt.
-    /// Alle vier Takte überwiegt eine andere Art; welche Folge, bestimmt der Song.
+    /// Welche Art überwiegt, entscheidet der Klang; alle vier Takte mischt sie sich etwas neu, damit nichts stehen bleibt.
     private mutating func writhe(_ dt: Float, _ hz: Float, _ meter: Double, _ o: Options) {
         // Eine Windung dauert 4, 8 oder 16 Schläge: ruhige Songs winden sich träge, wilde schnell
         let wish = 2.4 + 4.2 * (1 - drive) + 1.5 * resting
         let turn = [4, 8, 16].min { abs(log2($0 / hz / wish)) < abs(log2($1 / hz / wish)) } ?? Float(8)
         follow(&windRate, 2 * .pi * hz / turn, dt, 1.2, 1.2)
-        wind = (wind + windRate * dt).truncatingRemainder(dividingBy: 200 * .pi)
+        // Harte Songs schieben sich im Schlag voran, weiche fließen gleichmäßig; im Mittel bleibt das Tempo gleich
+        let shove = 1 + winding.push * 1.2 * (Self.wave(Float(beats - beats.rounded(.down))) - 0.375)
+        wind = (wind + windRate * shove * dt).truncatingRemainder(dividingBy: 200 * .pi)
         wander = (wander + (0.16 + 0.22 * drive) * dt).truncatingRemainder(dividingBy: 200 * .pi)
 
         let part = Int(((beats + Double(shiftToBar)) / (meter * 4)).rounded(.down))
-        func pick(_ n: Int) -> Int {
-            let z = (moves.mix &+ UInt64(truncatingIfNeeded: n)) &* 0x9E37_79B9_7F4A_7C15
-            return Int((z ^ (z >> 29)) >> 33) % 5
+        var fit = winding.fits
+        for i in 0..<DanceWinding.kinds {
+            let z = (moves.mix &+ UInt64(truncatingIfNeeded: part &* 31 &+ i)) &* 0x9E37_79B9_7F4A_7C15
+            fit[i] += 0.28 * Float((z ^ (z >> 29)) >> 44) / Float(1 << 20)
         }
-        let main = pick(part); var second = pick(part &+ 7919); if second == main { second = (main + 2) % 5 }
-        for i in 0..<5 { gait[i] += ((i == main ? 1 : i == second ? 0.55 : 0.12) - gait[i]) * (1 - exp(-dt * 0.9)) }
+        let best = fit.max()
+        for i in 0..<DanceWinding.kinds { gait[i] += (0.08 + 0.92 * exp(-6 * (best - fit[i])) - gait[i]) * (1 - exp(-dt * 0.9)) }
         // In einer Figur und beim Zusammenziehen hält er stiller
-        let goal: Float = (formation.isFigure ? 0.3 : 1) * (0.8 + 0.4 * drive) * (1 - 0.7 * gather)
+        let goal: Float = (formation.isFigure ? 0.3 : 1) * winding.power * (1 - 0.7 * gather)
         follow(&alive, goal, dt, 1.4, 2.5)
 
         let q = wander * facing, up = 0.75 * sin(wander * 0.73)
@@ -434,12 +441,19 @@ struct DanceShow {
         let s = simd_dot(v, axis)
         var a = simd_dot(v, flank), b = simd_dot(v, belly), l = s
         let k = gait * alive
+        let fine = winding.fine
         // Schlängeln: eine Welle läuft vom Kopf zum Ende
-        let run = s * 2.1 - wind
+        let run = s * (1.1 + 1.0 * fine) - wind
         a += k[0] * 0.27 * sin(run); b += k[0] * 0.18 * cos(run)
-        // Auswringen: die Enden verdrehen sich gegeneinander, die Mitte wird schmal
-        let q = k[1] * 1.3 * s * sin(wind * 0.5), c = cos(q), n = sin(q), slim = 1 - k[1] * 0.20 * max(0, 1 - s * s * 1.6)
+        // Auswringen: die Enden verdrehen sich gegeneinander, die Mitte wird schmal. Wickeln: innen dreht er gegen außen
+        let deep = 0.55 - min(1.1, (a * a + b * b).squareRoot())
+        let q = k[1] * 1.3 * s * sin(wind * 0.5) + k[5] * 1.7 * deep * sin(wind * 0.5 + 1.1), c = cos(q), n = sin(q)
+        // Einschnüren: Wülste wandern durch den Körper
+        let slim = (1 - k[1] * 0.20 * max(0, 1 - s * s * 1.6)) * (1 + k[6] * 0.17 * sin(s * (1.8 + 1.9 * fine) - wind))
         (a, b) = ((a * c - b * n) * slim, (a * n + b * c) * slim)
+        // Kräuseln: kleine Wellen auf den großen
+        let curl = s * (3.5 + 3 * fine) - wind * 2, small = 0.06 * winding.ripple * alive
+        a += small * sin(curl); b += small * cos(curl)
         // Krümmen: rollt sich ein und wieder auf
         a += k[2] * 0.34 * (s * s - 0.32) * sin(wind * 0.5 + 0.6)
         // Strecken und Ducken wie beim Atemholen
@@ -471,6 +485,8 @@ struct DanceShow {
 
     private func shape(_ f: DanceFormation, _ i: Int, _ p: Dancer) -> (SIMD3<Float>, Float) {
         let tau = 2 * Float.pi, side = facing
+        // Wie weit und wie fein er sich zu dieser Musik windet; feine Musik macht auch die Stränge schlanker
+        let far = winding.power, fine = winding.fine, slim: Float = 1.28 - 0.28 * fine
         // Zwei Gruppen, die auch verschiedene Farben tragen
         let pair: Float = i % 2 == 0 ? 1 : -1
         func tilt(_ v: SIMD3<Float>, _ a: Float) -> SIMD3<Float> { let c = cos(a), s = sin(a); return SIMD3(v.x, v.y * c - v.z * s, v.y * s + v.z * c) }
@@ -539,35 +555,35 @@ struct DanceShow {
             return (roll(tilt(v, 0.45 + 0.25 * sin(phase * 0.6)), 0.5 * sin(phase * 0.5) * side), 1)
         case .coil:
             // Eingerollte Schlange: Der Körper liegt in Windungen auf der Kugel, zieht sie enger und wieder weiter, Wülste laufen hindurch
-            let k: Float = p.u - 0.5, high: Float = .pi * (0.5 + 0.80 * k), turns: Float = 3.1 + 0.8 * sin(phase * 0.6)
+            let k: Float = p.u - 0.5, high: Float = .pi * (0.5 + 0.80 * k), turns: Float = 1.3 + 1.8 * fine + 0.8 * far * sin(phase * 0.6)
             let q: Float = tau * turns * k * side + spin * 0.8, push: Float = sin(k * 14 - phase * 2)
-            let r: Float = 0.90 + 0.09 * push
-            let v = SIMD3<Float>(sin(high) * cos(q), cos(high) * 1.02, sin(high) * sin(q)) * r + puff(0.19 + 0.06 * push)
+            let r: Float = 0.90 + 0.09 * far * push
+            let v = SIMD3<Float>(sin(high) * cos(q), cos(high) * 1.02, sin(high) * sin(q)) * r + puff((0.19 + 0.06 * far * push) * slim)
             return (roll(tilt(v, 0.5 + 0.25 * sin(phase * 0.4)), 0.6 * side * sin(phase * 0.25)), 0.95 + 0.2 * push)
         case .knot:
             // Ein langer Körper kriecht als Knoten durch seine eigenen Schlingen, vorn dick, hinten dünn
             let q: Float = tau * p.u * 0.90 + spin * 0.7, fat: Float = 0.12 + 0.16 * sin(.pi * min(1, 0.12 + p.u * 0.95))
-            let r: Float = 0.70 + 0.36 * cos(3 * q), z: Float = 0.52 * sin(3 * q) + 0.12 * sin(q * 2 + phase)
-            let v = SIMD3<Float>(cos(2 * q) * r, sin(2 * q) * r * side, z) + puff(fat)
+            let r: Float = 0.70 + (0.26 + 0.10 * far) * cos(3 * q) + 0.09 * winding.ripple * sin(q * 11 - phase * 2), z: Float = (0.40 + 0.13 * far) * sin(3 * q) + 0.12 * sin(q * 2 + phase)
+            let v = SIMD3<Float>(cos(2 * q) * r, sin(2 * q) * r * side, z) + puff(fat * slim)
             return (roll(tilt(v, 0.55 * sin(phase * 0.5)), phase * 0.2 * side), 0.8 + 0.4 * p.u)
         case .evert:
             // Stülpt sich um: strömt durch die Mitte nach oben und außen herum zurück, in vier Strängen, die sich dabei eindrehen
             let q: Float = tau * p.b + spin * 1.1, k: Float = (0.45 + 0.55 * p.a).squareRoot() * 0.985
             let w: Float = 0.5 - 0.5 * k * cos(q), r: Float = w.squareRoot(), y: Float = k * sin(q) / (2 * r)
             let arm: Float = Float(Int(p.c * 3.999)), loose: Float = chance(p.c * 3.999) - 0.5
-            let g: Float = tau * (arm + 0.28 * loose) / 4 + 1.1 * side * sin(q) + spin * 0.4
+            let g: Float = tau * (arm + 0.28 * slim * loose) / 4 + (0.3 + 0.85 * far) * side * sin(q) + 0.16 * winding.ripple * sin(q * 5) + spin * 0.4
             let v = SIMD3<Float>(cos(g) * r, y, sin(g) * r) * 1.12
             return (roll(tilt(v, 0.65 + 0.3 * sin(phase * 0.4)), 0.45 * side * sin(phase * 0.3)), 0.8 + 0.35 * (1 - r))
         case .braid:
             // Drei Stränge flechten sich zu einer Kugel und gleiten dabei umeinander
             let y: Float = p.u * 2 - 1, wide: Float = (1.02 - 0.92 * y * y).squareRoot()
-            let q: Float = y * 2.5 * side + spin + tau * Float(Int(p.a * 2.999)) / 3
-            let v = SIMD3<Float>(sin(q) * 0.88 * wide, y * 1.12, sin(q * 2) * 0.50 * wide) + puff(0.07 + 0.10 * wide)
+            let q: Float = y * (1.1 + 1.45 * fine) * side + spin + tau * Float(Int(p.a * 2.999)) / 3
+            let v = SIMD3<Float>(sin(q) * (0.70 + 0.19 * far) * wide, y * 1.12, sin(q * 2) * (0.32 + 0.19 * far) * wide) + puff((0.07 + 0.10 * wide) * slim)
             return (roll(tilt(v, 0.3 * sin(phase * 0.5)), phase * 0.25 * side), 0.95 + 0.2 * cos(q * 2))
         case .swirl:
             // Zwei Hälften in zwei Farben rühren sich ineinander, mal enger, mal weiter: innen dreht er weiter als außen
             let half = SIMD3<Float>(abs(ball.x) * pair, ball.y, ball.z), r: Float = min(1, (half.x * half.x + half.y * half.y).squareRoot())
-            let q: Float = (4.2 + 3 * sin(phase * 0.5)) * (1 - r) * side + spin * 0.6
+            let q: Float = (1.6 + 2.8 * fine + 3.2 * far * sin(phase * 0.5)) * (1 - r) * side + spin * 0.6
             let v = roll(half, q), lift: Float = 0.16 * pair * sin(phase * 0.8 + r * 3)
             return (tilt(SIMD3<Float>(v.x, v.y, v.z * 0.85 + lift), 0.45 * sin(phase * 0.35)), 0.85 + 0.25 * r)
         case .tangle:
@@ -576,8 +592,8 @@ struct DanceShow {
             let up: Float = 1 - 2 * (n + 0.5) / 7, flat: Float = (1 - up * up).squareRoot(), g: Float = n * 2.4
             let pole = SIMD3<Float>(cos(g) * flat, up, sin(g) * flat)
             let one = simd_normalize(simd_cross(pole, SIMD3<Float>(0.31, 0.52, 0.80))), two = simd_cross(pole, one)
-            let q: Float = k * 1.5 + spin * way + n, dive: Float = 0.80 + 0.24 * sin(q * 2 + phase * 0.8 + n * 1.7)
-            let v = (one * cos(q) + two * sin(q)) * dive + pole * (0.24 * sin(k * 5 - phase * 3 * way + n)) + puff(0.17 - 0.08 * k * k)
+            let q: Float = k * 1.5 + spin * way + n, dive: Float = 0.80 + (0.10 + 0.15 * far) * sin(q * 2 + phase * 0.8 + n * 1.7)
+            let v = (one * cos(q) + two * sin(q)) * dive + pole * ((0.08 + 0.17 * far) * sin(k * (2 + 3 * fine) - phase * 3 * way + n)) + puff((0.17 - 0.08 * k * k) * slim)
             return (turn(v, spin * 0.3), 1.1 - 0.3 * k * k)
         case .galaxy:
             let core = p.c < 0.2

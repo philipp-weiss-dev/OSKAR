@@ -66,10 +66,12 @@ struct SignatureMoves: Sendable, Equatable {
     func taste(_ f: DanceFormation) -> Float { Float((mix &* UInt64(2 * f.rawValue + 1)) >> 59) / 31 }
 
     /// Womit dieser Song tanzt: drei Arten, sich in sich selbst zu winden, und drei weitere Schwarm-Bewegungen – oder drei Figuren –, passend zu Stimmung und Antrieb, bei jedem Song anders gemischt.
-    func formations(drive: Float, mood: DanceMood, figures: Bool) -> [DanceFormation] {
+    func formations(drive: Float, mood: DanceMood, figures: Bool, winding: DanceWinding = DanceWinding()) -> [DanceFormation] {
         func cost(_ f: DanceFormation) -> Float {
             // Ein Herz nur, wenn der Song wirklich romantisch ist
             if f == .heart, mood.likes(f) < 0.3 { return 99 }
+            // Wie er sich windet, entscheidet vor allem der Klang, nur ein Rest ist Eigenheit des Songs
+            if f.isWinding { return 0.5 * abs(f.energy - drive) + 0.35 * taste(f) - 0.25 * mood.likes(f) - 1.7 * winding.suits(f) }
             return 0.7 * abs(f.energy - drive) + 1.0 * taste(f) - 0.75 * mood.likes(f)
         }
         func best(_ fits: (DanceFormation) -> Bool) -> [DanceFormation] { Array(DanceFormation.allCases.filter(fits).sorted { cost($0) < cost($1) }.prefix(3)) }
@@ -79,6 +81,66 @@ struct SignatureMoves: Sendable, Equatable {
     /// Fester Wert aus Titel und Interpret (`Hasher` wäre bei jedem Start anders).
     static func seed(title: String, artist: String) -> UInt64 {
         "\(title)|\(artist)".lowercased().utf8.reduce(0xCBF2_9CE4_8422_2325) { ($0 ^ UInt64($1)) &* 0x100_0000_01B3 }
+    }
+}
+
+/// Wie sich der Schwarm zu genau dieser Musik windet: auf welche Art, wie stark und wie fein. Alles folgt dem Klang des Songs
+/// und dem, was in den letzten Sekunden zu hören war – gleitend, denn einzelne Klänge sollen nichts anstoßen.
+struct DanceWinding: Sendable, Equatable {
+    /// Arten, sich zu winden: Schlängeln, Auswringen, Krümmen, Atmen, Tasten, Wickeln, Einschnüren.
+    static let kinds = 7
+
+    /// Wie weit er ausholt (0,45…1,25) und wie viele Windungen er schlägt (0,65…1,5).
+    private(set) var power: Float = 0.9, fine: Float = 1
+    /// Kleine Wellen auf den großen (0…1): Becken und schnelle Töne kräuseln ihn.
+    private(set) var ripple: Float = 0
+    /// Wie sehr er im Schlag schiebt statt gleichmäßig zu fließen (0…1).
+    private(set) var push: Float = 0
+    /// Wie gut jede Art gerade passt (0…1).
+    private(set) var fits = SIMD8<Float>(repeating: 0.4)
+
+    private var kick: Float = 0, high: Float = 0, note: Float = 0, low: Float = 0.3
+    private var bass: Float = 0.4, busy: Float = 0.4, punch: Float = 0.45, bright: Float = 0.35, voice: Float = 0, drive: Float = 0.5
+
+    /// `sound`: Klang des Songs; nil, solange vom neuen zu wenig gehört ist. `scale`: Tanzstil.
+    mutating func listen(_ dt: Float, _ d: DanceFrame?, new hits: [DanceHit], sound: DanceCharacter?, drive goal: Float, loud: Float, voice sung: Float, resting: Float, scale: Float) {
+        func follow(_ x: inout Float, _ goal: Float, _ rate: Float) { x += (goal - x) * (1 - exp(-dt * rate)) }
+        guard let d else { return }   // Stille: Haltung bewahren
+        // Klänge je Sekunde, über etwa drei Sekunden gezählt
+        let keep = exp(-dt / 3); kick *= keep; high *= keep; note *= keep
+        for h in hits { switch h.kind { case .kick: kick += 1 / 3; case .snare, .hat: high += 1 / 3; case .note: note += 1 / 3 } }
+        follow(&low, d.low, 0.6); follow(&voice, sung, 1.5); follow(&drive, goal, 1.5)
+        let k = min(1, kick / 4), h = min(1, high / 5), n = min(1, note / 3)
+        if let c = sound {
+            follow(&punch, c.punch, 0.6); follow(&bright, c.bright, 0.6)
+            follow(&bass, 0.55 * c.depth + 0.45 * min(1, low * 1.8), 0.8)
+            follow(&busy, 0.5 * c.density + 0.5 * min(1, (kick + high + note) / 9), 0.8)
+        }
+        follow(&power, max(0.45, min(1.25, (0.38 + 0.45 * drive + 0.50 * loud + 0.22 * bass + 0.3 * d.tension - 0.2 * resting) * scale)), 0.9)
+        follow(&fine, max(0.65, min(1.5, 0.62 + 0.52 * busy + 0.30 * bright + 0.16 * h - 0.28 * bass)), 0.6)
+        follow(&ripple, max(0, min(1, 0.7 * h + 0.5 * n + 0.5 * bright - 0.42)) * (1 - 0.6 * resting), 0.9)
+        follow(&push, min(1, k * (0.25 + 1.0 * punch)) * (1 - resting), 0.8)
+        fits = SIMD8(0.20 + 0.35 * n + 0.25 * h + 0.1 * busy,                         // Schlängeln: Melodie und Läufe
+                     0.18 + 0.6 * d.tension + 0.65 * bass * (1 - 0.6 * bright),    // Auswringen: schwerer, dunkler Bass, Spannung
+                     0.20 + 0.6 * (1 - drive) * (1 - busy) + 0.15 * (1 - loud),   // Krümmen: langsam und leer
+                     0.15 + 0.55 * resting + 0.45 * (1 - busy) * (1 - k),    // Atmen: Pausen, Flächen
+                     0.15 + 0.75 * voice + 0.2 * (1 - loud),                 // Tasten: Gesang führt den Kopf
+                     0.15 + 0.50 * bass + 0.25 * loud,             // Wickeln: Bass, der trägt
+                     0.10 + 0.75 * k * punch + 0.25 * drive, 0)              // Einschnüren: harte Kicks laufen als Wülste durch
+    }
+
+    /// Wie gut eine Bewegung, bei der er sich in sich selbst windet, zum Klang passt (0…1).
+    func suits(_ f: DanceFormation) -> Float {
+        let k = min(1, kick / 4), h = min(1, high / 5), n = min(1, note / 3)
+        return switch f {
+        case .coil: 0.7 * bass + 0.3 * (1 - busy)
+        case .knot: 0.5 * k * (0.4 + punch) + 0.3 * drive + 0.2 * (1 - h)
+        case .evert: 0.65 * voice + 0.35 * bright * (1 - punch) + 0.15
+        case .braid: 0.55 * n + 0.3 * h + 0.2 * bright
+        case .swirl: 0.65 * (1 - busy) + 0.3 * (1 - drive)
+        case .tangle: 0.5 * busy + 0.35 * drive + 0.2 * h
+        default: 0.4
+        }
     }
 }
 
