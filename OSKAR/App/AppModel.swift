@@ -79,6 +79,8 @@ final class AppModel {
         #if os(macOS)
         if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
         if ProcessInfo.processInfo.environment["OSKAR_CALL_TEST"] != nil { CallSelfTest.run() }
+        if ProcessInfo.processInfo.environment["OSKAR_FILES_TEST"] != nil { FilesSelfTest.run(self) }
+        if ProcessInfo.processInfo.environment["OSKAR_CREATION_TEST"] != nil { CreationSelfTest.run(self) }
         if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
         if ProcessInfo.processInfo.environment["OSKAR_PRON_TEST"] != nil {
             Task { @MainActor in
@@ -167,6 +169,7 @@ final class AppModel {
         }
         // Start-Persona (falls nicht OSKAR): Wolke, Titel und Stimme gleich passend
         if !Personas.active.isDefault { Personas.onChange?(Personas.active) }
+        AppIconSync.refresh()
         agent.prewarm()
         #if os(macOS)
         // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
@@ -213,6 +216,8 @@ final class AppModel {
             Task { try? await Task.sleep(for: .seconds(2)); SpotifyService.log("Inspect:\n" + MacUI.dumpTree(app: app) + "\n---\n" + ((try? MacUI.inspect(app: app)) ?? "Fehler")) }
         }
         #endif
+        // Diagnose: „-oskarTestWake a.aiff,b.aiff“ → „Hey Oskar“ an Dateien prüfen
+        if let files = UserDefaults.standard.string(forKey: "oskarTestWake") { Task { await WakeWord.selfTest(files) } }
         // Diagnose: „-oskarTestListen 1“ → einmal zuhören (Pegel im Protokoll)
         if UserDefaults.standard.string(forKey: "oskarTestListen") != nil {
             Task { try? await Task.sleep(for: .seconds(2)); listenOnce() }
@@ -416,6 +421,7 @@ final class AppModel {
         #endif
         if SafeWakeTrigger.consumePending() { runSafeWake() }
         startSituationWatch()
+        startWakeWord()
         // Ein Wesen, mehrere Geräte (tut nichts, solange es nicht eingeschaltet ist)
         Handoff.shared.start(self)
         // Nachtschicht: macht Platz, solange hier gesprochen, zugehört oder gedacht wird
@@ -437,6 +443,23 @@ final class AppModel {
         PointContext.shared.start()
         ControlPanel.shared.start(self)
         #endif
+    }
+
+    /// „Hey Oskar“ (Einstellungen): im Leerlauf auf die Anrede warten, dann zuhören wie nach dem Antippen.
+    private func startWakeWord() {
+        WakeWord.shared.start(
+            isAllowed: { [weak self] in
+                guard let self, !self.voiceMode, self.isFree || (self.alarmRinging && !self.isListening && !self.isBusy) else { return false }
+                #if os(macOS)
+                if CallSession.shared.isActive { return false } // Mikrofon gehört gerade dem Anruf
+                #endif
+                return true
+            },
+            onWake: { [weak self] in
+                Handoff.shared.userIsHere()
+                SwarmSignal.shared.gesture(.perk)
+                self?.listenOnce(afterWakeWord: true)
+            })
     }
 
     /// Situations-Erinnerungen: beim Eintreten in den Chat schreiben und – wenn OSKAR gerade frei ist – sagen.
@@ -1021,6 +1044,8 @@ final class AppModel {
         case "replace_pointed_text": return action == "undo" ? "Zurückgeholt." : "Ersetzt."
         case "send_message": return "Gesendet."
         case "phone_call": return "Ich rufe an."
+        case "create_file": return "Die Datei ist fertig."
+        case "creation": return ["make": "Hier ist es.", "change": "Ist geändert.", "enter": "Ist eingetragen.", "close": "Ist weg.", "undo": "Ist wieder wie vorher."][action] ?? "Bitte."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
         case "forget_fact": return "Vergessen."
         case "navigate": return "Navigation gestartet."
@@ -1318,6 +1343,8 @@ final class AppModel {
         if let reply = NightShift.shared.handle(text, previous: lines.dropLast().last { $0.role == .user }?.text) {
             return await copilotReply(reply, speak)
         }
+        // „Bau mir eine App, um …“, „mach das zu“, „rückgängig“ – rund um OSKARs Werke
+        if let reply = await creationTurn(text, speak: speak) { return reply }
         // „Kann ich mit Luna reden?“ / „Luna, …“ / „zurück zu OSKAR“ → andere Persona übernimmt (Modell, Stimme, Wolke)
         if let p = Personas.requested(in: text) { switchPersona(to: p.id) }
         // „Lass uns reden“ → Gesprächsmodus
@@ -1530,6 +1557,7 @@ final class AppModel {
             // Immer aufrufen (setzt die Ersetzen-Erlaubnis der vorigen Anfrage zurück) und nie in currentRequest/lastTask/Protokoll.
             if let shown = await PointContext.shared.note(for: text) { task += "\n" + shown }
             #endif
+            if let open = await CreationTool.context(for: text) { task += "\n" + open }
             AlarmControl.setThisTurn = []
             AgentJournal.task(text)
             let assistant = agent
@@ -1653,6 +1681,67 @@ final class AppModel {
         return Double(a.filter(said.contains).count) / Double(a.count) >= 0.85
     }
 
+    /// Direktbefehle rund um OSKARs Werke. nil = keiner, weiter im normalen Ablauf.
+    private func creationTurn(_ text: String, speak: Bool) async -> String? {
+        let stage = CreationStage.shared, store = CreationStore.shared
+        guard !isBusy, let cmd = CreationCommand.match(text, open: stage.phase == .shown, titles: store.all.map(\.title)) else { return nil }
+        lastDirect = nil
+        let input: JSON
+        switch cmd {
+        case .bigger, .smaller:
+            stage.resize(cmd == .bigger ? stage.size.bigger : stage.size.smaller)
+            return ""
+        case .list: showCreations = true; return ""
+        case .make(let wish): input = ["action": "make", "wish": .string(wish)]
+        case .open(let name): input = ["action": "open", "name": .string(name)]
+        case .close: input = ["action": "close"]
+        case .undo: input = ["action": "undo"]
+        case .redo: input = ["action": "redo"]
+        }
+        guard case .make(let wish) = cmd else {
+            var out = ToolOutput.text("")
+            await ToolBox.report("creation", input) { out = await CreationTool.run(input); return out }
+            let reply = (out.content.string ?? "").replacingOccurrences(of: "Fehler: ", with: "")
+            lines.append(.init(role: .oskar, text: reply))
+            // Was man sieht, muss er nicht auch noch sagen – nur, wenn etwas nicht ging
+            if speak, out.isError { await SpeechOutput.shared.speak(reply) }
+            return reply
+        }
+        isBusy = true
+        status = ""
+        SwarmSignal.shared.mode = .thinking
+        // Kurz zusagen, während er schon anfängt
+        let promise = Task { if speak { await SpeechOutput.shared.speak(["Klar, ich bau dir das.", "Gern, schau zu.", "Mach ich, einen Moment."].randomElement()!); if isBusy { SwarmSignal.shared.mode = .thinking } } }
+        let run = Task { @MainActor () throws -> String in
+            var result = CreationStage.Outcome(text: "", ok: false)
+            await ToolBox.report("creation", input) {
+                result = await stage.build(wish)
+                return result.ok ? .text(result.text) : .error(result.text)
+            }
+            return result.text
+        }
+        askTask = run
+        lastTask = text
+        AgentJournal.task(text)
+        let raw = (try? await run.value) ?? "Abgebrochen."
+        askTask = nil
+        await promise.value
+        isBusy = false
+        SwarmSignal.shared.mode = .idle
+        guard !run.isCancelled, raw != "Abgebrochen." else {
+            lines.append(.init(role: .system, text: "Abgebrochen."))
+            status = ""
+            return nil
+        }
+        let reply = raw.replacingOccurrences(of: "Fehler: ", with: "")
+        AgentJournal.answer(reply)
+        // Das Gesprächsmodell war nicht dabei – es soll trotzdem wissen, was gebaut wurde
+        agent.adopt(context: "[Du hast dem Nutzer eben ein Werk gebaut. Wunsch: \(wish.prefix(300)). Ergebnis: \(reply.prefix(300))]")
+        lines.append(.init(role: raw.hasPrefix("Fehler") ? .system : .oskar, text: reply))
+        if speak { await SpeechOutput.shared.speak(reply) }
+        return reply
+    }
+
     /// Denkprozess (und laufende Werkzeug-Schleife) abbrechen; spricht OSKAR gerade, verstummt er.
     func cancelThinking() {
         if let t = askTask, !t.isCancelled {
@@ -1669,6 +1758,9 @@ final class AppModel {
         let speak = !haruActive && (voiceMode || UserDefaults.standard.object(forKey: "speakTypedReplies") as? Bool ?? true)
         Task { await send(text, speak: speak) }
     }
+
+    /// Liste der Werke zeigen.
+    var showCreations = false
 
     private(set) var isListening = false {
         didSet {
@@ -1876,7 +1968,7 @@ final class AppModel {
     }
 
     /// Einmal zuhören, dann antworten.
-    func listenOnce() {
+    func listenOnce(afterWakeWord: Bool = false) {
         guard !isBusy else { return }
         SpeechOutput.shared.stop()
         Task {
@@ -1889,7 +1981,7 @@ final class AppModel {
                 isListening = true
                 hearing = true
                 defer { isListening = false; hearing = false }
-                let heard = try await SpeechInput.shared.listen(language: listenLanguage)
+                let heard = try await SpeechInput.shared.listen(language: listenLanguage, afterWakeWord: afterWakeWord)
                 hearing = false
                 #if os(macOS)
                 // Stimme erzeugt keine Eingabe – wer redet, während man weg ist, muss sich vor der Kamera ausweisen.
@@ -2559,6 +2651,7 @@ final class AppModel {
 
     /// App kommt nach vorn (z. B. nach dem Entsperren): Briefing anzeigen und ggf. den Song nachholen.
     func didBecomeActive() {
+        AppIconSync.refresh()
         if let text = SafeWakeRunner.recentBriefingText(), !lines.contains(where: { EmotionText($0.text).plain == EmotionText(text).plain }) {
             lines.append(.init(role: .oskar, text: text))
         }

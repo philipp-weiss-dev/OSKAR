@@ -37,8 +37,8 @@ enum ToolBox {
             tool("get_weather", "Aktuelles Wetter und Vorhersage für heute am Standort des Nutzers.", [:], required: []),
             tool("get_travel_time", "Geschätzte Autofahrzeit in Minuten vom aktuellen Standort zu einer Adresse.",
                  ["destination": str("Adresse oder Ortsname")], required: ["destination"]),
-            tool("play_music", "Spielt einen Song, Künstler oder eine Playlist in der Spotify-App ab.",
-                 ["query": str("Suchbegriff, z. B. 'Last Christmas Wham!'")], required: ["query"]),
+            tool("play_music", "Spielt einen Song, Künstler oder eine Playlist in der Spotify-App ab. Jeder Aufruf ersetzt die laufende Musik – mehrere Songs nacheinander deshalb in EINEM Aufruf, mit „;“ getrennt.",
+                 ["query": str("Suchbegriff, z. B. 'Last Christmas Wham!'. Mehrere nacheinander: 'Poker Face Lady Gaga; Perfect Ed Sheeran'")], required: ["query"]),
             tool("music_control", "Steuert die laufende Spotify-Wiedergabe: pausieren, fortsetzen, nächster/vorheriger Song, Lautstärke.",
                  ["action": str("Eins von: pause, resume, next, previous, volume"),
                   "volume": num("Nur bei action=volume: Lautstärke 0–100")], required: ["action"]),
@@ -61,13 +61,14 @@ enum ToolBox {
                   "new_time": str("Nur bei change: neue Uhrzeit HH:mm"),
                   "briefing": str("Optional bei set/change: 'ja', wenn nach dem Wecker Morning Briefing mit Musik laufen soll (z. B. bei 'weck mich'), sonst 'nein'. Im Zweifel 'nein'."),
                   "device": str("Nur 'iphone', wenn der Nutzer am Mac ausdrücklich das iPhone/Handy als Weckgerät nennt. Sonst weglassen. Sagt das Ergebnis, der Wecker sei noch nicht auf dem iPhone, gib das unbedingt weiter.")], required: ["action"]),
-            tool("browser", "OSKARs eigener Webbrowser für Informationen aus dem Internet und Aufgaben auf Webseiten. Ablauf: 'search' (Websuche) oder 'open' (URL) → Ergebnis lesen → mit 'click'/'type' über die Element-Nummern [n] weiter. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; Passwörter gibst du nie ein ('show' öffnet den Browser für den Nutzer).",
+            tool("browser", "OSKARs eigener Webbrowser für Informationen aus dem Internet und Aufgaben auf Webseiten. Ablauf: 'search' (Websuche) oder 'open' (URL) → Ergebnis lesen → mit 'click'/'type' über die Element-Nummern [n] weiter. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; Passwörter gibst du nie ein ('show' öffnet den Browser für den Nutzer). 'read' liest, was gerade offen ist – auch PDFs, Scans, Word-, Excel- und PowerPoint-Dateien mit der Anmeldung des Nutzers. Meint er etwas Offenes in deinem Browser, nimm immer read, nie andere Browser, Apps oder Downloads.",
                  ["action": str("Eins von: search, open, read, click, type, back, show"),
                   "url": str("Bei open: Adresse"),
                   "query": str("Bei search: Suchbegriff"),
                   "target": str("Bei click/type: Element-Nummer aus der letzten Seitenbeschreibung (z. B. '7') oder sichtbarer Text"),
                   "text": str("Bei type: einzutragender Text"),
-                  "submit": bool("Bei type: danach abschicken (Enter)")], required: ["action"]),
+                  "submit": bool("Bei type: danach abschicken (Enter)"),
+                  "part": int("Bei read: welcher Teil eines langen Textes, wenn das Ergebnis darauf hinweist (Standard 1)")], required: ["action"]),
             tool("find_places", "Sucht Orte in der Nähe des Nutzers (Restaurants, Pizzeria, Apotheke, Tankstelle …), sortiert nach Entfernung, mit Adresse und Website.",
                  ["query": str("Was gesucht wird, z. B. 'Pizzeria' oder 'vegetarisches Restaurant'"),
                   "radius_km": num("Optional: Suchradius in km (Standard 5)")], required: ["query"]),
@@ -92,6 +93,21 @@ enum ToolBox {
             tools.append(tool("switch_persona", "Übergibt sofort an eine andere Persona (oder zurück an OSKAR), wenn der Nutzer mit ihr reden will. Als Erstes aufrufen, ohne vorher etwas zu sagen; danach nichts mehr schreiben – die Persona antwortet selbst.",
                               ["name": str("Name der Persona: " + Personas.all.map(\.name).joined(separator: ", "))], required: ["name"]))
         }
+        #if os(macOS)
+        tools.append(tool("create_file", FileMaker.description,
+                          ["name": str("Dateiname mit Endung, z. B. 'Musterlösung Klausur.pdf'"),
+                           "content": str("Vollständiger Inhalt, siehe Beschreibung – fertig ausgearbeitet, keine Platzhalter"),
+                           "folder": str("Optional: downloads (Standard), dokumente, schreibtisch, icloud oder ein vorhandener Ordnerpfad"),
+                           "more": bool("true, wenn noch weiterer Inhalt für dieselbe Datei folgt"),
+                           "open": bool("Optional: false, wenn die Datei nicht geöffnet werden soll")], required: ["name", "content"]))
+        #endif
+        tools.append(tool("creation", CreationTool.description,
+                          ["action": str("make, change, enter, read, open, close, undo, redo oder list"),
+                           "steps": ["type": "array", "description": "Bei enter: Schritte in Reihenfolge. nr = Nummer des Bedienelements; value = Inhalt für ein Feld, eine Auswahl oder ein Häkchen (an/aus), bei Knöpfen weglassen",
+                                     "items": ["type": "object", "properties": ["nr": int("Nummer"), "value": str("Inhalt")], "required": ["nr"]]],
+                           "wish": str("Bei make/change: der Wunsch, vollständig und in den Worten des Nutzers, samt allem, was im Gespräch dazu gesagt wurde"),
+                           "facts": str("Optional bei make/change: Angaben, die hinein sollen (Termine, Zahlen, Rechercheergebnis), als Text"),
+                           "name": str("Bei open: Name des Werks")], required: ["action"]))
         #if os(macOS)
         tools.append(tool("situation_reminder", "Erinnerung, die nicht zu einer Uhrzeit, sondern in einer Situation am Mac kommt: wenn eine App vorne ist (optional mit Wörtern im Fenstertitel, z. B. Termius + „InvoiceFlow“ für einen Server, Safari + „Amazon“ für eine Website), wenn ein Termin beginnt (Wörter aus Titel/Ort, z. B. ein Name), im WLAN X, oder wenn der Nutzer wieder am Mac ist. Für „wenn ich das nächste Mal …“, „sobald ich …“, „wenn ich wieder …“. Mit Uhrzeit → create_reminder. 'list' zeigt alle, 'delete' löscht eine.",
                           ["action": str("create (Standard), list oder delete"),
@@ -175,12 +191,13 @@ enum ToolBox {
                       "evidence": str("Sichtbarer Beleg aus dem Fenster, z. B. „Terminal mit root@invoiceflow“ oder was fehlt"),
                       "app": str("App, mit der die Aufgabe erledigt wurde"),
                       "simple": bool("true, wenn dem Nutzer ein knappes „Erledigt.“ genügt: reine Handlung, genau wie gewünscht ausgeführt. Weglassen, wenn er etwas wissen wollte, etwas abweicht, offen blieb oder ein Hinweis nötig ist.")], required: ["success", "evidence"]),
-                tool("mac_files", "Dateien und Ordner direkt im Dateisystem – IMMER statt den Finder zu bedienen. 'find' sucht Dateien/Ordner nach Namen (rekursiv im Ordner, sonst Spotlight), 'list' zeigt den Inhalt eines Ordners (neueste zuerst), 'read' liest eine Textdatei (Passwörter erscheinen als ⟨geheim:N⟩), 'reveal' zeigt einen Treffer im Finder, 'open' öffnet ihn (optional mit app, z. B. eine .ovpn-Datei mit OpenVPN Connect). Ein Aufruf genügt meist.",
+                tool("mac_files", "Dateien und Ordner direkt im Dateisystem – IMMER statt den Finder zu bedienen. 'find' sucht Dateien/Ordner nach Namen (rekursiv im Ordner, sonst Spotlight), 'list' zeigt den Inhalt eines Ordners (neueste zuerst), 'read' liest den Inhalt fast jeder Datei: PDF (auch gescannt), Word, Excel, PowerPoint, Pages, E-Book, Bilder (Texterkennung), Ton und Video (Mitschrift), Archive, Text und Code (Passwörter erscheinen als ⟨geheim:N⟩), 'reveal' zeigt einen Treffer im Finder, 'open' öffnet ihn (optional mit app, z. B. eine .ovpn-Datei mit OpenVPN Connect). Ein Aufruf genügt meist.",
                      ["action": str("Eins von: find, list, read, reveal, open"),
                       "app": str("Bei open optional: App, mit der geöffnet/importiert werden soll"),
                       "query": str("Bei find: Name oder Namensteil, z. B. 'philipp.weiss.admin'"),
                       "folder": str("Wo suchen/auflisten: downloads, dokumente, schreibtisch, bilder, icloud, home oder ein Pfad (Standard: home)"),
-                      "path": str("Bei reveal/open (und optional list): vollständiger Pfad aus dem find-Ergebnis")], required: ["action"]),
+                      "path": str("Bei read/reveal/open (und optional list): vollständiger Pfad aus dem find-Ergebnis"),
+                      "part": int("Bei read: welcher Teil eines langen Textes (Standard 1)")], required: ["action"]),
                 tool("mac_notes", "Apple Notizen direkt (schneller als die Oberfläche): 'search' durchsucht Titel und Inhalt, 'list' zeigt die zuletzt geänderten, 'folders' listet Ordner, 'read' liest eine Notiz vollständig, 'create' legt eine an, 'append' hängt Text an, 'show' öffnet sie in der Notizen-App. Löschen nur nach Rückfrage über mac_ui.",
                      ["action": str("Eins von: search, list, folders, read, create, append, show"),
                       "query": str("Bei search: Suchbegriff"),
@@ -251,6 +268,7 @@ enum ToolBox {
         case "create_calendar_event": return "Trage Termin ein …"
         case "get_reminders": return "Prüfe Erinnerungen …"
         case "situation_reminder": return "Merke mir die Situation …"
+        case "creation": return "Einen Moment …"
         case "rewind": return "Spule zurück …"
         case "replace_pointed_text": return "Ändere den markierten Text …"
         case "remember_moment": return "Einen Moment …"
@@ -268,6 +286,7 @@ enum ToolBox {
         case "forget_fact": return "Vergesse es …"
         case "manage_alarms": return "Kümmere mich um den Wecker …"
         case "browser": return "Schaue im Internet nach …"
+        case "create_file": return "Erstelle die Datei …"
         case "find_places": return "Suche in der Nähe …"
         case "navigate": return "Starte die Navigation …"
         case "show_places": return "Zeige es auf der Karte …"
@@ -431,12 +450,18 @@ enum ToolBox {
     static var signaturesThisTurn: [String] = []
     /// Wortlaut der aktuellen Nutzeranfrage (für Plausibilitätsprüfungen, z. B. Passwortfelder).
     static var currentRequest = "" {
-        didSet { previousRequest = oldValue; observedApps = []; lastActedApp = nil; taskResult = nil; declinedThisTurn = false; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
-                 webContent = nil; windowReadFailures = 0; screenshotAfterClick = false }
+        didSet {
+                 #if os(macOS)
+                 FileMaker.newTurn()
+                 #endif
+                 previousRequest = oldValue; observedApps = []; lastActedApp = nil; taskResult = nil; declinedThisTurn = false; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
+                 webContent = nil; createdFile = false; CreationTool.entered = false; windowReadFailures = 0; screenshotAfterClick = false }
     }
     static var previousRequest = ""
     /// In dieser Anfrage per browser search/open/read gelesene Seite (Titel) – Informationsfragen werden daraus beantwortet.
     static var webContent: String?
+    /// In dieser Anfrage hat create_file wirklich eine Datei angelegt.
+    static var createdFile = false
     /// Gescheiterte Fenster-Lese-Versuche in dieser Anfrage – nach zweien kein weiteres Herumprobieren.
     static var windowReadFailures = 0
 
@@ -943,6 +968,11 @@ enum ToolBox {
                 return .text(out)
             case "situation_reminder":
                 return situationReminder(input)
+            case "creation":
+                let made = await CreationTool.run(input)
+                // Wirklich etwas getan: „ist eingetragen“ ist dann keine erfundene Behauptung und braucht keine Prüfung am Mac
+                if !made.isError, ["make", "change", "enter"].contains(input["action"]?.string ?? "") { createdFile = true }
+                return made
             #if os(macOS)
             case "rewind":
                 return await RewindTool.run(input)
@@ -1033,7 +1063,7 @@ enum ToolBox {
             case "browser":
                 let r = await OskarBrowser.shared.run(action: input["action"]?.string ?? "", url: input["url"]?.string,
                                                       query: input["query"]?.string, target: input["target"]?.string ?? input["target"]?.int.map(String.init),
-                                                      text: input["text"]?.string, submit: input["submit"]?.bool ?? false)
+                                                      text: input["text"]?.string, submit: input["submit"]?.bool ?? false, part: input["part"]?.int)
                 return r.hasPrefix("Fehler") ? .error(r) : .text(r)
             case "manage_alarms":
                 #if os(macOS)
@@ -1255,10 +1285,14 @@ enum ToolBox {
                     und nie mehr als verlangt (keine App beenden, nichts löschen, wenn nur eine Sitzung/ein Tab gemeint ist). \
                     Nächster Versuch: ein anderer, gleich großer Weg (anderes Element, return, Menü, Kürzel). Danach erneut task_result.
                     """)
+            case "create_file":
+                let done = try await FileMaker.run(input)
+                if done.hasPrefix("Erstellt") { createdFile = true }
+                return .text(done)
             case "mac_files":
                 return .text(try await MacFiles.run(action: input["action"]?.string ?? "find", query: input["query"]?.string,
                                                     folder: input["folder"]?.string, path: input["path"]?.string,
-                                                    app: input["app"]?.string))
+                                                    app: input["app"]?.string, part: input["part"]?.int ?? 1))
             case "mac_notes":
                 return .text(try await MacNotes.run(action: input["action"]?.string ?? "search", query: input["query"]?.string,
                                                     id: input["id"]?.string, title: input["title"]?.string,

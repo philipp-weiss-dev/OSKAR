@@ -4,13 +4,13 @@ import AppKit
 /// Dateien und Ordner direkt über das Dateisystem finden, auflisten, zeigen und öffnen –
 /// ein Aufruf statt vieler Klicks durch den Finder. Ändert nichts (kein Verschieben, Löschen, Umbenennen).
 enum MacFiles {
-    static func run(action: String, query: String?, folder: String?, path: String?, app: String? = nil) async throws -> String {
+    static func run(action: String, query: String?, folder: String?, path: String?, app: String? = nil, part: Int = 1) async throws -> String {
         switch action {
         case "read":
             let url = try existing(path)
             var dir: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &dir), dir.boolValue { return try list(url) }
-            return try await read(url)
+            return try await read(url, part: part)
         case "find": return try await find(query ?? "", in: try root(folder))
         case "list": return try list(path.map(expand) ?? root(folder))
         case "reveal":
@@ -84,19 +84,16 @@ enum MacFiles {
 
     // MARK: Lesen
 
-    /// Textdatei lesen. Zugangsdaten werden durch ⟨geheim:N⟩ ersetzt – das Modell bekommt sie nie zu sehen.
-    private static func read(_ url: URL) async throws -> String {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size <= 400_000 else { throw err("\(display(url)) ist zu groß zum Lesen (\(size / 1000) KB).") }
-        let data = try Data(contentsOf: url)
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-              !data.prefix(2000).contains(0) else {
-            throw err("\(display(url)) ist keine Textdatei. Mit action open öffnen (optional app).")
-        }
-        let shown = await MainActor.run { Secrets.maskFile(String(text.prefix(30_000)), name: url.lastPathComponent) }
+    /// Datei lesen, gleich welches Format. Zugangsdaten werden durch ⟨geheim:N⟩ ersetzt – das Modell bekommt sie nie zu sehen.
+    private static func read(_ url: URL, part: Int) async throws -> String {
+        let c: FileReader.Content
+        do { c = try await FileReader.read(url) } catch let e as FileReader.Unreadable { throw err("\(display(url)): \(e.localizedDescription)") }
+        // Private Schlüssel als Ganzes prüfen, damit kein Teil davon durchrutscht
+        let text = c.text.contains("PRIVATE KEY") ? c.text : FileReader.slice(c.text, part: part)
+        let shown = await MainActor.run { Secrets.maskFile(text, name: url.lastPathComponent) }
         let note = await MainActor.run { Secrets.containsPlaceholder(shown) }
             ? "\n(Werte wie ⟨geheim:1⟩ genau so in mac_ui set_text bzw. mac_type einsetzen – OSKAR trägt lokal den echten Wert ein.)" : ""
-        return "\(display(url)):\n\(shown)\(text.count > 30_000 ? "\n… (gekürzt)" : "")\(note)"
+        return "\(display(url)) (\(c.kind)):\(c.note.isEmpty ? "" : "\nHinweis: " + c.note)\n\(shown)\(note)"
     }
 
     // MARK: Auflisten
@@ -120,7 +117,7 @@ enum MacFiles {
     private static func format(_ urls: [URL], query: String, root: URL?) -> String {
         let head = root.map { "Treffer für „\(query)“ in \(display($0)):" } ?? ""
         return ([head].filter { !$0.isEmpty } + urls.map { line(for: $0) }).joined(separator: "\n")
-            + "\n(Zum Zeigen: action reveal mit path; zum Öffnen: action open.)"
+            + "\n(Zum Zeigen: action reveal mit path; zum Lesen des Inhalts: action read; zum Öffnen: action open.)"
     }
 
     private static func line(for url: URL) -> String {

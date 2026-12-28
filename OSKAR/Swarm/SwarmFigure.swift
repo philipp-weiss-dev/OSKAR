@@ -17,6 +17,8 @@ enum SwarmFigure: Equatable, Sendable {
     /// Wegverlauf vom Start zum Ziel. Ohne brauchbare Punkte: ein stilisierter Weg.
     case route([SIMD2<Float>])
     case envelope, calendar, trash, check, question
+    /// Umriss eines Werks, aus dem gleich etwas zum Anfassen wird: Mitte, Breite, Höhe je Teil; das erste ist die Fläche selbst.
+    case outline([SIMD4<Float>])
 
     /// Verstrichener Anteil des Timers (0 = gerade gestellt, 1 = abgelaufen); nil bei allen anderen Figuren.
     func elapsed(at now: Date) -> Float? {
@@ -119,6 +121,12 @@ extension SwarmFigure {
             return c + SIMD2(cos(a), sin(a)) * r
         }
     }
+    private static func box(_ b: SIMD4<Float>, corner: Float) -> [SIMD2<Float>] {
+        let w = b.z / 2, h = b.w / 2, r = min(corner, w, h), c = SIMD2(b.x, b.y)
+        let round = arc(c + SIMD2(w - r, h - r), r, from: 90, to: 0, steps: 6) + arc(c + SIMD2(w - r, r - h), r, from: 0, to: -90, steps: 6)
+            + arc(c + SIMD2(r - w, r - h), r, from: -90, to: -180, steps: 6) + arc(c + SIMD2(r - w, h - r), r, from: 180, to: 90, steps: 6)
+        return round + [round[0]]
+    }
     private static func circle(_ c: SIMD2<Float>, _ r: Float) -> [SIMD2<Float>] { arc(c, r, from: 90, to: -270) }
     /// Kleiner gefüllt wirkender Punkt.
     private static func dot(_ c: SIMD2<Float>, _ r: Float = 0.045) -> Stroke {
@@ -158,6 +166,10 @@ extension SwarmFigure {
             }
             return s
         case .weather(let w): return Self.weather(w)
+        case .outline(let boxes):
+            return boxes.enumerated().map { i, b in
+                Stroke(path: Self.box(b, corner: i == 0 ? 0.13 : 0.05), density: i == 0 ? 1 : 0.8, bright: i == 0 ? 0.9 : 0.62)
+            }
         case .route(let raw):
             let p = Self.routePath(raw)
             // Start: kleiner Punkt. Ziel: Ring um den Endpunkt.
@@ -350,6 +362,7 @@ extension SwarmFigure {
         case .weather, .route: return 7
         case .check, .trash, .envelope: return 3.5
         case .clock, .calendar, .question: return 5
+        case .outline: return 600
         }
     }
 }

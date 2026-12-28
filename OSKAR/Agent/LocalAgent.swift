@@ -90,7 +90,7 @@ final class LocalAgent {
         if Prefs.sharedMoments { all.append(RememberMomentTool()) }
         // Kein switch_persona fürs kleine lokale Modell – es ruft das Werkzeug sonst ohne Anlass (Wechsel per Name geht trotzdem)
         #if os(macOS)
-        all += [SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool(), PhoneCallTool()] as [any Tool]
+        all += [CreateFileAgentTool(), FilesAgentTool(), SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool(), PhoneCallTool()] as [any Tool]
         if Prefs.computerControl, Prefs.pointContext { all.append(ReplacePointedTextAgentTool()) }
         #endif
         let chosen = all.filter { LocalTuning.coreTools.contains($0.name) || extras.contains($0.name) }
@@ -371,7 +371,7 @@ private func runTool(_ name: String, _ input: JSON, as called: String? = nil) as
     // Sagen, was wirklich gespeichert wurde – der Tag kann korrigiert worden sein
     if name == "create_calendar_event", !out.isError, let when = LocalTuning.spokenDate(input["start"]?.string) { text += " Beginn: \(when)." }
     // Kleines Kontextfenster: Ergebnisse knapp halten.
-    let limit = name == "browser" ? 3000 : 1500 // Webseiten brauchen etwas mehr Platz
+    let limit = name == "browser" || name == "mac_files" ? 3000 : 1500 // Webseiten brauchen etwas mehr Platz
     let clipped = text.count > limit ? String(text.prefix(limit)) + " …" : text
     return out.isError ? "Fehler: \(clipped)" : clipped
 }
@@ -749,6 +749,36 @@ struct BrowserTool: Tool {
     }
 }
 
+#if os(macOS)
+@available(macOS 26.0, *)
+struct CreateFileAgentTool: Tool {
+    let name = "create_file"
+    let description = "Erstellt eine Datei und öffnet sie: PDF, Word, Excel, PowerPoint, Text. Der Inhalt ist Markdown."
+    @Generable struct Arguments {
+        @Guide(description: "Dateiname mit Endung, z. B. Packliste.pdf") var name: String
+        @Guide(description: "Vollständiger Inhalt als Markdown") var content: String
+    }
+    func call(arguments a: Arguments) async throws -> String { await runTool(name, ["name": .string(a.name), "content": .string(a.content)]) }
+}
+
+@available(macOS 26.0, *)
+struct FilesAgentTool: Tool {
+    let name = "mac_files"
+    let description = "Dateien auf dem Mac: nach Namen suchen, Ordner auflisten, Inhalt lesen (auch PDF, Word, Bilder), öffnen."
+    @Generable struct Arguments {
+        @Guide(description: "Aktion", .anyOf(["find", "list", "read", "open"])) var action: String
+        @Guide(description: "Bei find: Namensteil, sonst leer") var query: String
+        @Guide(description: "Bei find/list: downloads, dokumente, schreibtisch, sonst leer") var folder: String
+        @Guide(description: "Bei read/open: vollständiger Pfad aus find, sonst leer") var path: String
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        var input: [String: JSON] = ["action": .string(a.action)]
+        for (k, v) in ["query": a.query, "folder": a.folder, "path": a.path] where !v.isEmpty { input[k] = .string(v) }
+        return await runTool(name, .object(input))
+    }
+}
+#endif
+
 @available(iOS 26.0, macOS 26.0, *)
 struct AlarmTool: Tool {
     let name = "manage_alarms"
@@ -791,9 +821,9 @@ struct ForgetTool: Tool {
 @available(iOS 26.0, macOS 26.0, *)
 struct MusicTool: Tool {
     let name = "play_music"
-    let description = "Spielt einen Song, Künstler oder eine Playlist in Spotify."
+    let description = "Spielt einen Song, Künstler oder eine Playlist in Spotify. Mehrere Songs nacheinander in einem Aufruf."
     @Generable struct Arguments {
-        @Guide(description: "Suchbegriff, z. B. Titel und Künstler") var query: String
+        @Guide(description: "Suchbegriff, z. B. Titel und Künstler. Mehrere Songs mit ; trennen") var query: String
     }
     func call(arguments a: Arguments) async throws -> String {
         await runTool(name, ["query": .string(a.query)])

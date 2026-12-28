@@ -50,7 +50,8 @@ enum LocalTuning {
         (#"vorhin|gestern|vorgestern|bildschirm|gesehen|zuletzt offen|\brewind\b|zurückspul|letzten? (sekunden|minuten|stunden?)|was habe ich"#, ["rewind"]),
         (#"⟦gezeigt⟧"#, ["replace_pointed_text"]),
         (#"\b(umbenenn|benenn|änder|korrigier)\w*\b.*erinnerung"#, ["edit_reminder"]),
-        (#"https?:|www\.|\.(de|com|org|net)\b|webseite|website|\bseite\b|\blink\b|klick|formular|ausfüll|browser|internet"#, ["browser"]),
+        (#"https?:|www\.|\.(de|com|org|net)\b|webseite|website|\bseite\b|\blink\b|klick|formular|ausfüll|browser|internet|geöffnete"#, ["browser"]),
+        (#"\bpdf\b|\bdatei\w*|\bdokument\w*|\bdownloads?\b|klausur|\bword\b|\bexcel\b|powerpoint|präsentation|musterlösung"#, ["create_file", "mac_files"]),
     ]
 
     static func extraTools(for text: String) -> Set<String> {

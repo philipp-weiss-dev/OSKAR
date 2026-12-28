@@ -59,7 +59,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     // MARK: Werkzeug-Einstieg
 
     /// Führt eine Browser-Aktion aus und liefert eine kurze Beschreibung des Ergebnisses (für das Modell).
-    func run(action: String, url: String?, query: String?, target: String?, text: String?, submit: Bool) async -> String {
+    func run(action: String, url: String?, query: String?, target: String?, text: String?, submit: Bool, part: Int? = nil) async -> String {
         switch action.lowercased() {
         case "search":
             guard let q = query ?? text, !q.isEmpty else { return "Fehler: Suchbegriff fehlt." }
@@ -76,7 +76,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return await describe(maxText: 3000, maxElements: 40)
         case "read":
             guard used else { return "Fehler: Es ist noch keine Seite offen. Erst 'open' oder 'search'." }
-            return await describe(maxText: 6000, maxElements: 60)
+            return await describe(maxText: 6000, maxElements: 60, part: part ?? 1)
         case "click":
             return await click(target ?? text ?? "")
         case "type":
@@ -134,7 +134,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        Task { @MainActor in self.isLoading = true; self.used = true }
+        MainActor.assumeIsolated { isLoading = true; used = true; incoming = nil; document = nil; mime = nil }
     }
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in self.finishLoads() }
@@ -144,11 +144,64 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
-            self.lastLoadError = error.localizedDescription
+            // Wird aus der Seite ein Download, meldet WebKit das als „unterbrochen“ – kein Fehler
+            if self.incoming == nil { self.lastLoadError = error.localizedDescription }
             self.finishLoads()
         }
     }
     private var lastLoadError: String?
+
+    // MARK: Dokumente (PDF, Word, Bilder …)
+
+    @ObservationIgnored private var mime: String?
+    /// Datei, die der Browser nicht anzeigen kann und die OSKAR deshalb lädt.
+    @ObservationIgnored private var incoming: DocumentFetch?
+    /// Schon gelesenes Dokument der offenen Seite.
+    @ObservationIgnored private var document: (name: String, content: FileReader.Content)?
+
+    func webView(_ webView: WKWebView, decidePolicyFor r: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard r.isForMainFrame else { return decisionHandler(.allow) }
+        mime = r.response.mimeType
+        guard !r.canShowMIMEType else { return decisionHandler(.allow) }
+        incoming = DocumentFetch()
+        decisionHandler(.download)
+    }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { incoming?.start(download) }
+
+    /// Text des Dokuments; `source` = Adresse einer angezeigten oder eingebetteten Datei (nil: läuft schon als Download).
+    private func describeDocument(_ source: URL?, part: Int) async -> String {
+        do {
+            if document == nil {
+                let fetch: DocumentFetch
+                if let incoming { fetch = incoming } else if let source {
+                    fetch = DocumentFetch()
+                    fetch.start(await webView.startDownload(using: URLRequest(url: source, timeoutInterval: 30)))
+                } else { return "Fehler: Kein Dokument offen." }
+                document = try await fetch.read()
+            }
+            guard let d = document else { return "Fehler: Kein Dokument offen." }
+            title = d.name
+            return "Seite: \(d.name)\nURL: \((source ?? webView.url)?.absoluteString ?? "")\nDokument (\(d.content.kind)), direkt aus OSKARs Browser gelesen"
+                + (d.content.note.isEmpty ? "" : "\nHinweis: \(d.content.note)")
+                + "\nInhalt:\n" + Secrets.maskFile(FileReader.slice(d.content.text, part: part), name: d.name)
+        } catch {
+            incoming = nil
+            return "Fehler: Das Dokument in OSKARs Browser ließ sich nicht lesen: \(error.localizedDescription) "
+                + "Such nicht in anderen Browsern, Apps oder im Downloads-Ordner danach, sondern sag dem Nutzer, woran es liegt."
+        }
+    }
+
+    /// Seite ohne Text (Betrachter, Bild, Zeichenfläche): lesen, was zu sehen ist.
+    private func seenText() async -> String {
+        guard let img = try? await webView.takeSnapshot(configuration: nil) else { return "" }
+        #if os(macOS)
+        let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #else
+        let cg = img.cgImage
+        #endif
+        guard let cg else { return "" }
+        return await Task.detached { FileReader.recognize(cg) }.value
+    }
 
     /// Links mit target=_blank (neues Fenster) im selben Browser öffnen.
     nonisolated func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -160,8 +213,14 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     // MARK: Lesen
 
     /// Seitentext plus nummerierte, anklickbare Elemente.
-    private func describe(maxText: Int, maxElements: Int) async -> String {
+    private func describe(maxText: Int, maxElements: Int, part: Int = 1) async -> String {
+        if document != nil || incoming != nil { return await describeDocument(nil, part: part) }
         if let e = lastLoadError { lastLoadError = nil; return "Fehler: Seite konnte nicht geladen werden (\(e))." }
+        let kind = ((try? await webView.evaluateJavaScript("document.contentType")) as? String ?? mime ?? "").lowercased()
+        if kind == "application/pdf" || kind.hasPrefix("image/") || kind.hasPrefix("audio/") || kind.hasPrefix("video/"), let u = webView.url {
+            return await describeDocument(u, part: part)
+        }
+        let start = max(0, part - 1) * maxText
         let js = """
         (() => {
           const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
@@ -180,12 +239,17 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
           // Hauptinhalt statt Navigation, Menüs und Fußzeile – sonst bleibt bei Nachrichtenseiten vom Textbudget kaum etwas für die Meldungen.
           const main = document.querySelector('main, [role=main], #main, #content, article');
           const root = main && main.innerText.trim().length > 600 ? main : document.body;
-          const text = (root ? root.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, \(maxText));
+          // Eingebettete Rahmen gehören für den Leser zur Seite
+          const frames = [...document.querySelectorAll('iframe')].filter(vis).map(f => { try { return f.contentDocument.body.innerText.trim(); } catch (e) { return ''; } }).filter(t => t);
+          const all = [root ? root.innerText : '', ...frames].join('\\n\\n').replace(/\\n{3,}/g, '\\n\\n');
+          const text = all.slice(\(start), \(start + maxText));
+          const file = [...document.querySelectorAll('embed, object, iframe')].filter(vis)
+            .filter(e => (e.type || '') === 'application/pdf' || /\\.pdf(\\?|#|$)|sendfile/i.test(e.src || e.data || '')).map(e => e.src || e.data)[0] || '';
           // Überschriften (Schlagzeilen, Abschnitte) kompakt vorneweg – sie tragen bei Übersichtsseiten die eigentliche Information.
           const seen = new Set();
           const headings = root ? [...root.querySelectorAll('h1, h2, h3')].filter(vis)
             .map(h => h.innerText.replace(/\\s+/g, ' ').trim()).filter(h => h.length >= 12 && !seen.has(h) && seen.add(h)).slice(0, 30) : [];
-          return JSON.stringify({ title: document.title, url: location.href, text, list, headings });
+          return JSON.stringify({ title: document.title, url: location.href, text, list, headings, file, total: all.length });
         })()
         """
         guard let raw = try? await webView.evaluateJavaScript(js) as? String,
@@ -195,6 +259,10 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         let text = (j["text"] as? String) ?? ""
         let list = (j["list"] as? [String]) ?? []
+        // Seite, die nur ein eingebettetes PDF zeigt
+        if text.count < 400, let f = j["file"] as? String, let u = URL(string: f), ["http", "https"].contains(u.scheme ?? "") {
+            return await describeDocument(u, part: part)
+        }
         title = j["title"] as? String ?? title
         var out = "Seite: \(title)\nURL: \(j["url"] as? String ?? "")\n"
         if text.lowercased().contains("captcha") || text.lowercased().contains("i'm not a robot") || text.lowercased().contains("ich bin kein roboter") {
@@ -203,6 +271,12 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         let headings = (j["headings"] as? [String]) ?? []
         if headings.count >= 3 { out += "Überschriften:\n" + headings.map { "– " + $0.prefix(160) }.joined(separator: "\n") + "\n" }
         out += "Inhalt:\n\(text)\n"
+        if let total = j["total"] as? Int, total > start + maxText { out += "[… Seite geht weiter: read mit part: \(start / maxText + 2)]\n" }
+        if part == 1, text.trimmingCharacters(in: .whitespacesAndNewlines).count < 40 {
+            let seen = await seenText()
+            out += seen.isEmpty ? "HINWEIS: Diese Seite enthält keinen lesbaren Text. Such den Inhalt nicht in anderen Browsern oder Apps, sondern sag dem Nutzer, dass hier nichts zu lesen ist.\n"
+                : "Auf der Seite zu sehen (Texterkennung):\n\(seen.prefix(maxText))\n"
+        }
         if !list.isEmpty { out += "Elemente (mit click/type über die Nummer ansprechen):\n" + list.joined(separator: "\n") }
         return out
     }

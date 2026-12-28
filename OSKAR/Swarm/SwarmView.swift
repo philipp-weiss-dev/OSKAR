@@ -57,8 +57,9 @@ struct SwarmView: View {
                     cues.now = Date()
                     cues.figure = signal.currentFigure(at: cues.now)
                     cues.certainty = signal.certainty(at: cues.now)
-                    if !compact { cues.presence = signal.currentPresence(at: cues.now) }
-                    let unit = max(1, Float(min(size.width, size.height)) * 0.30)
+                    if !compact { cues.presence = signal.currentPresence(at: cues.now) } else if case .outline = cues.figure { cues.figure = nil }
+                    if !compact { engine.stepSeat(dt: dt, to: signal.seatTarget) }
+                    let unit = max(1, Float(min(size.width, size.height)) * 0.30 * engine.seat.z)
                     engine.viewExtent = SIMD2(Float(size.width), Float(size.height)) / (2 * unit)
                 }
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
@@ -76,6 +77,7 @@ struct SwarmView: View {
         .overlay { if !preview, !compact { DanceLights(view: box.lights).allowsHitTesting(false) } }
         #endif
         .background(compact ? Color.clear : Color.black)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { if !preview, !compact { signal.canvas = $0 } }
         .onAppear { if preview { SwarmView.previews += 1 } }
         .onDisappear { if preview { SwarmView.previews = max(0, SwarmView.previews - 1) } }
         .onReceive(NotificationCenter.default.publisher(for: .swarmPreviewsChanged)) { _ in
@@ -86,8 +88,10 @@ struct SwarmView: View {
     }
 
     private func draw(_ ctx: inout GraphicsContext, size: CGSize) {
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-        let scale = Float(min(size.width, size.height)) * 0.30
+        // Neben einem Werk sitzt er klein an seinem Platz
+        let seat = engine.seat
+        let center = CGPoint(x: size.width * CGFloat(seat.x), y: size.height * CGFloat(seat.y))
+        let scale = Float(min(size.width, size.height)) * 0.30 * seat.z
         let feel = engine.feel
         let pal = palette
         // Bei anderen Farben färbt die Emotion nur noch leicht um – sonst würde etwa Gold durch den blauen Filter grünlich
@@ -102,7 +106,7 @@ struct SwarmView: View {
         let figure = engine.figureAmount
         let fineGlow = compact ? 2.6 : min(15, max(5, scale * 0.075))
         // Glühen und Punkte sind für die große Ansicht bemessen
-        let shrink: Float = compact ? 0.3 : 1
+        let shrink: Float = compact ? 0.3 : 0.25 + 0.75 * seat.z
         let veil = Double(engine.veil)
         let visible = CGRect(origin: .zero, size: size)
 
@@ -157,7 +161,7 @@ struct SwarmView: View {
                 ctx.draw(sprite, in: place)
             }
 
-            let dot = CGFloat((compact ? 0.62 : 1.1) * persp * (0.7 + b * 0.4))
+            let dot = CGFloat((compact ? 0.62 : 0.55 + 0.55 * seat.z) * persp * (0.7 + b * 0.4))
             ctx.opacity = Double(min(1, b)) * veil
             ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(other ? secondColor : coreColor))
         }

@@ -17,7 +17,7 @@ enum AgentJournal {
     static func task(_ text: String) { write("\n=== \(stamp()) Anfrage: \(Secrets.mask(text))") }
 
     static func log(_ name: String, input: JSON, output: ToolOutput) {
-        let inp = input.prettyString.replacingOccurrences(of: "\n", with: " ")
+        let inp = String(input.prettyString.replacingOccurrences(of: "\n", with: " ").prefix(4000))
         let out = (output.content.string ?? output.content.prettyString).prefix(1500)
         write("\(stamp()) \(name) \(inp)\n    → \(output.isError ? "FEHLER: " : "")\(out.replacingOccurrences(of: "\n", with: "\n      "))")
         #if os(macOS)

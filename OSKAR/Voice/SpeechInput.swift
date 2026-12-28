@@ -41,6 +41,8 @@ final class SpeechInput {
     var isHearing: Bool { continuation != nil }
     /// Zuhören, während OSKAR spricht (Gesprächsmodus): Schwarm bleibt im Sprechmodus, kein Aufgeben nach 8 s.
     private var bargeIn = false
+    /// Mit „Hey Oskar“ gestartet: Nur was nach der Anrede kommt, gilt als gesagt.
+    private var afterWakeWord = false
     /// Wann der Nutzer angefangen hat zu sprechen (für „OSKAR übernimmt nach langem Monolog“).
     private var utteranceStart: Date?
     /// Nach so vielen Sekunden Redezeit darf OSKAR an der nächsten Satzgrenze übernehmen (nil = nie).
@@ -67,13 +69,16 @@ final class SpeechInput {
     }
 
     /// Hört zu, bis der Nutzer ~1,4 s schweigt, und liefert den erkannten Text.
-    func listen(language: String = Prefs.language, silence: Double = 1.4, bargeIn: Bool = false, takeoverAfter: Double? = nil) async throws -> String {
+    /// `afterWakeWord`: „Hey Oskar“ hat das Zuhören gestartet – der Ton davor zählt mit, die Anrede selbst nicht.
+    func listen(language: String = Prefs.language, silence: Double = 1.4, bargeIn: Bool = false, takeoverAfter: Double? = nil,
+                afterWakeWord: Bool = false) async throws -> String {
         guard await Self.requestPermissions() else {
             throw NSError(domain: "OSKAR", code: 10, userInfo: [NSLocalizedDescriptionKey: "Mikrofon- oder Spracherkennungszugriff fehlt."])
         }
         cancel()
         self.bargeIn = bargeIn
         self.takeoverAfter = takeoverAfter
+        self.afterWakeWord = afterWakeWord
         utteranceStart = nil
         endedByTakeover = false
         // Mehrsprachig: je Sprache ein Erkenner, alle hören dasselbe – der sicherste gewinnt
@@ -199,12 +204,13 @@ final class SpeechInput {
             for s in sessions { _ = await s.finish() }
             let b = Self.best(sessions)
             self?.detectedLanguage = b?.language
-            self?.detectedFor = b?.text ?? ""
+            let text = self?.withoutWakeWord(b?.text ?? "") ?? ""
+            self?.detectedFor = text
             #if DEBUG
             print("[OSKAR.Sprache] " + sessions.map { "\($0.language) \(String(format: "%.2f", $0.confidence ?? -1)) „\($0.text.prefix(40))“" }.joined(separator: " · ")
                   + " → \(b?.language ?? "-")")
             #endif
-            return b?.text ?? ""
+            return text
         }
         analyzerCancel = { for s in sessions { s.cancel() } }
         // Mikrofon zuerst starten: Puffer landen im Stream, bis der Analyzer sie abholt.
@@ -229,7 +235,14 @@ final class SpeechInput {
         }
     }
 
+    private func withoutWakeWord(_ text: String) -> String {
+        afterWakeWord ? WakeWord.command(in: text) ?? "" : text
+    }
+
     private func startEngine(_ sink: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        // Warten auf „Hey Oskar“ endet hier; der schon gehörte Anfang des Satzes kommt vor dem ersten neuen Ton
+        let early = WakeWord.shared.handOver()
+        if afterWakeWord { early.forEach(sink) }
         // Gesprächsmodus mit Echounterdrückung: an der gemeinsamen Engine hören, damit OSKARs Stimme herausgerechnet wird
         if AudioHub.shared.voiceProcessing {
             let hub = AudioHub.shared
@@ -306,7 +319,9 @@ final class SpeechInput {
     }
 
     /// Neuer Text der Erkennung: merken, Takt messen, Turn-Ende neu bewerten.
-    private func heard(_ text: String) {
+    private func heard(_ raw: String) {
+        let text = withoutWakeWord(raw)
+        if afterWakeWord, text.isEmpty { return }   // erst die Anrede – weiter auf die Frage warten
         let changed = text != transcript
         transcript = text
         onPartial?(text)

@@ -120,6 +120,8 @@ struct SettingsView: View {
                     }
                 } header: { Text("OSKAR") }
 
+                WakeWordSection()
+
                 ExperienceSection()
 
                 Section {

@@ -22,7 +22,7 @@ struct PersonasView: View {
                     reload()
                 }
             } footer: {
-                Text("Diese Persona meldet sich beim Programmstart und nach jedem Gespräch.")
+                Text("Diese Persona meldet sich beim Programmstart und nach jedem Gespräch. Das App-Icon nimmt ihre Farbe an.")
             }
 
             Section {

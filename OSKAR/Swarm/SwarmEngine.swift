@@ -204,11 +204,26 @@ final class SwarmSignal: @unchecked Sendable {
         timerBehind = nil
         if case .timer = shown?.figure { shown = nil }
     }
+    /// Umriss eines Werks auflösen; andere Figuren bleiben.
+    func endOutline() { if case .outline = shown?.figure { clearFigure() } }
     /// Was gerade zu zeigen ist – vom Renderer pro Bild.
     func currentFigure(at now: Date = Date()) -> SwarmFigure? {
         if let s = shown, now < s.until { return s.figure }
         if let t = timerBehind, now < t.until { return t.figure }
         return nil
+    }
+
+    // MARK: Platz auf dem Bildschirm
+
+    /// Fläche des großen Schwarms (meldet seine Ansicht).
+    @ObservationIgnored var canvas = CGRect.zero
+    /// Hierhin setzt er sich, solange daneben ein Werk zu sehen ist (nil = mitten im Bild), gleiches Koordinatensystem wie `canvas`.
+    @ObservationIgnored var seat: CGRect?
+    /// Mitte (Anteil der Fläche) und Größe, die daraus folgen.
+    var seatTarget: SIMD3<Float> {
+        guard let r = seat, canvas.width > 20, canvas.height > 20 else { return SIMD3(0.5, 0.5, 1) }
+        let fit = Float(min(r.width, r.height) * 0.34 / (min(canvas.width, canvas.height) * 0.30))
+        return SIMD3(Float((r.midX - canvas.minX) / canvas.width), Float((r.midY - canvas.minY) / canvas.height), max(0.08, min(1, fit)))
     }
 
     // MARK: Gewissheit
@@ -403,6 +418,18 @@ final class SwarmEngine {
     private var gather: Float = 0
     /// Wie weit die Figur steht, für Lichtkern und Glühgröße.
     var figureAmount: Float { Self.smooth(gather) }
+
+    /// Wo der Schwarm im Bild sitzt (Mitte als Anteil, Größe) – gleitet zum Ziel, statt zu springen.
+    private(set) var seat = SIMD3<Float>(0.5, 0.5, 1)
+    private var seatSpeed = SIMD3<Float>(repeating: 0)
+    func stepSeat(dt raw: Double, to goal: SIMD3<Float>) {
+        guard seat != goal else { return }
+        let dt = Float(min(raw, 0.05)), k: Float = 4.6
+        // Gedämpft ohne Überschwingen
+        seatSpeed += ((goal - seat) * k * k - seatSpeed * 2 * k) * dt
+        seat += seatSpeed * dt
+        if simd_length(goal - seat) < 0.0004, simd_length(seatSpeed) < 0.002 { seat = goal; seatSpeed = SIMD3(repeating: 0) }
+    }
 
     private(set) var certainty: Float = 1
     /// Atem, Haltung und kleine Handlungen außerhalb des Tanzes.
@@ -695,9 +722,12 @@ final class SwarmEngine {
     private func figureSpot(_ i: Int, _ p: Particle, _ t: Float, _ lvl: Float, _ elapsed: Float) -> (SIMD3<Float>, Float) {
         let place = blendedPlace(i, elapsed: elapsed)
         let ripple = 1 + 0.035 * lvl * sin(simd_length(place.pos) * 8 - t * 6)
-        var v = place.pos * (1.05 * ripple * bodyScaleFactor)
+        // Der Umriss eines Werks muss genau auf dessen Kanten liegen – er atmet nicht mit
+        var onEdge = false
+        if case .outline = figure { onEdge = true }
+        var v = place.pos * (onEdge ? 1.05 : 1.05 * ripple * bodyScaleFactor)
         v.x += 0.007 * sin(t * 1.1 + p.seed * 40)
-        v.y += 0.007 * sin(t * 0.9 + p.seed * 70) + bodyY.x + laughOffset
+        v.y += 0.007 * sin(t * 0.9 + p.seed * 70) + (onEdge ? 0 : bodyY.x + laughOffset)
         let depth = 0.05 * sin(t * 0.7 + p.seed * 30)
         let light = 0.95 * place.bright * (1 + 0.35 * lvl) * (1 + glowBoost + laughShine) * feel.bright
         return (toWorld.x * v.x + toWorld.y * v.y + toWorld.z * depth, light)

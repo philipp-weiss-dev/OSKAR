@@ -53,6 +53,16 @@ enum JSON: Codable, Sendable, Equatable {
     func data() throws -> Data { try JSONEncoder().encode(self) }
     static func parse(_ data: Data) throws -> JSON { try JSONDecoder().decode(JSON.self, from: data) }
 
+    /// Werkzeugeingabe eines Modells. Manche schreiben LaTeX darin mit nur einem \ („\(“, „\sum“) – das ist ungültiges JSON
+    /// und würde sonst die ganze Eingabe kosten.
+    static func arguments(_ text: String) -> JSON {
+        if let j = try? parse(Data(text.utf8)) { return j }
+        let fixed = text.replacingOccurrences(of: #"\\(\\|["/bfnrt]|u[0-9a-fA-F]{4})|\\"#, with: "\u{1}$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\x01(?=\\|["/bfnrt]|u[0-9a-fA-F]{4})"#, with: #"\\"#, options: .regularExpression)
+            .replacingOccurrences(of: "\u{1}", with: #"\\"#)
+        return (try? parse(Data(fixed.utf8))) ?? [:]
+    }
+
     /// Wandelt Codable-Werte (z. B. Tool-Ergebnisse) in JSON um.
     static func from<T: Encodable>(_ value: T) -> JSON {
         (try? JSONDecoder().decode(JSON.self, from: JSONEncoder().encode(value))) ?? .null

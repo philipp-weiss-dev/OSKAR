@@ -38,13 +38,15 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 | Bereich | Was OSKAR kann |
 |---|---|
 | **Drei Gehirne** | Apple Intelligence (auf dem Gerät, offline; am Mac wahlweise Qwen3.5 4B), KIT KI-Toolbox (OpenAI-kompatibel) und Claude. „Automatisch“ probiert lokal → KIT → Claude und springt bei Ausfall weiter. Alle teilen dieselben Werkzeuge. |
-| **Stimme** | Spracherkennung auf dem Gerät; Antworten mit der Offline-Stimme **Thorsten** (Piper via sherpa-onnx) oder Apple-Stimmen. Satzweises Streaming, Aussprache-Wörterbuch mit Lautschrift (`[IPA]`), korrekte Daten, Uhrzeiten und Abkürzungen. Spricht weiter, wenn er eine andere App öffnet. |
+| **Stimme** | Spracherkennung auf dem Gerät, auf Wunsch freihändig mit „Hey Oskar“ (Einstellungen → Zuhören per Sprache, ab macOS/iOS 26); Antworten mit der Offline-Stimme **Thorsten** (Piper via sherpa-onnx) oder Apple-Stimmen. Satzweises Streaming, Aussprache-Wörterbuch mit Lautschrift (`[IPA]`), korrekte Daten, Uhrzeiten und Abkürzungen. Spricht weiter, wenn er eine andere App öffnet. |
 | **Schwarm** | 3D-Partikelschwarm als Gesicht: reagiert auf Zuhören, Denken, Sprechen, Emotionen – und auf Musik (Stimmungsmix der Emotionen, im Takt des Songs). |
+| **Werke** | Auf Zuruf baut OSKAR Mini-Apps und Bilder zum Anfassen („Bau mir eine App, um die Urlaubskosten aufzuteilen“): Der Schwarm wird zum Umriss, OSKAR probiert das Werk selbst aus, repariert Fehler und stellt es vor. Änderungen per Sprache, jede rückgängig zu machen; Werke und ihre Daten bleiben gespeichert. Sie laufen abgeschottet, ohne Internet und ohne Zugriff auf Dateien. Braucht KIT oder Claude. |
 | **Morning Briefing** | Mehrere Wecker und Timer – auf iPhone und iPad über AlarmKit, auf dem Mac klingelt OSKAR selbst (Uhrzeit, Datum, Wiederholung, Klingelton pro Runde). Danach erzählt OSKAR Termine („in 40 Minuten“), wann du losmusst, Wetter mit Kleidungstipp, Erinnerungen – mit Faktenprüfung gegen Halluzinationen – und startet Musik (passend zum Tag oder fester Song/Playlist). |
 | **SafeWake** | Prüft pro Wecker nach einstellbarer Zeit Schritte, Gehen, Entsperren, Ladekabel und Handylage. Nicht aufgestanden → Nachwecker. Aufgestanden → Mitteilung. Signale einzeln abschaltbar. Auf dem Mac zählt, ob du Tastatur oder Maus benutzt. |
 | **Sprachsteuerung** | Wecker anlegen, ändern, löschen, SafeWake schalten, Nachwecker stoppen, Musik steuern – mit schnellen Direktwegen ohne Modellaufruf. |
 | **Apps & Orte** | Orte in der Nähe suchen (MapKit) und auf der Karte zeigen, Navigation (Apple Karten, Google Maps, Waze), WhatsApp, Telefon, Uber … Welche App für welche Aktion genutzt wird, ist einstellbar. |
 | **Browser** | Eigener, bildschirmfüllender Browser, den OSKAR selbst bedienen kann, wenn eine Aufgabe es braucht. |
+| **Dateien** | OSKAR liest PDF (auch gescannt), Word, Excel, PowerPoint, OpenDocument, EPUB, ZIP, Bilder und Aufnahmen, auch direkt aus seinem Browser. Am Mac erstellt er PDF, Word, Excel, PowerPoint, Bilder und Textformate, mit gesetzten Formeln; Standardordner ist Downloads, überschrieben wird nie. |
 | **Spotify** | Suche, Wiedergabe und Steuerung über Web-API und iOS-SDK, auch aus dem Sperrbildschirm nach dem Briefing. |
 | **Persönlichkeit** | Charakter, Ton und Wissen über dich frei einstellbar; Gedächtnis für Fakten. Profil inkl. Schlüssel verschlüsselt exportieren/importieren. |
 | **Lautlos sprechen** | Lippenlesen über die Frontkamera ([SilentSpeechKit](Packages/SilentSpeechKit)): eigene Sätze anlernen, **freies englisches Lippenlesen komplett auf dem Gerät** oder Deutsch über einen lokalen Server. |
@@ -87,8 +89,10 @@ Ohne diese Komponenten baut und läuft die App; die jeweilige Funktion ist dann 
 ```
 OSKAR/
 ├─ Agent/       Routing zwischen den Gehirnen, Werkzeuge (ToolBox), Claude-/KIT-/Apple-Clients
+├─ Creations/   Werke: Bauplan vom Modell, Baukasten, abgeschottete Web-Ansicht, Bühne mit Selbsttest, Ablage
 ├─ App/         AppModel, Einstellungen, Persönlichkeit, Gedächtnis, Profil-Export
 ├─ Browser/     eigener Browser (WebKit), den der Agent bedienen kann
+├─ Files/       Dateien lesen und erstellen (PDF, Office, Formeln)
 ├─ Mac/         Computersteuerung auf macOS
 ├─ SafeWake/    Wecker (AlarmKit, eigener Mac-Wecker), Briefing, Aufstehkontrolle, Sprach-Direktwege
 ├─ Services/    Kalender, Wetter, Orte & Apps, Spotify, Musikbefehle

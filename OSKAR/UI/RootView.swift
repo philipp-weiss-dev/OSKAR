@@ -15,6 +15,8 @@ struct RootView: View {
     @State private var showInput = false
     @FocusState private var inputFocused: Bool
     @State private var browser = OskarBrowser.shared
+    @State private var stage = CreationStage.shared
+    @State private var store = CreationStore.shared
     #if os(iOS)
     @State private var camera = CameraRemote.shared
     #endif
@@ -46,8 +48,8 @@ struct RootView: View {
             SwarmView()
                 .ignoresSafeArea()
                 // Chat offen → Schwarm tritt weichgezeichnet in den Hintergrund
-                .blur(radius: showInput ? 14 : 0)
-                .opacity(showInput ? 0.7 : 1)
+                .blur(radius: showInput && !stage.isOpen ? 14 : 0)
+                .opacity(showInput && !stage.isOpen ? 0.7 : 1)
                 // Doppelklick bricht den Denkprozess ab (muss vor dem Einzelklick stehen)
                 .onTapGesture(count: 2) { model.cancelThinking() }
                 .onTapGesture { model.tapToTalk() }
@@ -72,7 +74,10 @@ struct RootView: View {
                 #endif
                 if Self.isPhone {
                     // Unter Titel und Bannern am rechten Rand – die freie Fläche bleibt zum Antippen des Schwarms frei
-                    Color.clear.overlay(alignment: .topTrailing) { iconColumn }
+                    if stage.isOpen { CreationStageView(accent: accent).padding(.trailing, 34).overlay(alignment: .topTrailing) { iconColumn } }
+                    else { Color.clear.overlay(alignment: .topTrailing) { iconColumn } }
+                } else if stage.isOpen {
+                    CreationStageView(accent: accent).padding(.top, 6)
                 } else {
                     Spacer()
                 }
@@ -93,6 +98,7 @@ struct RootView: View {
         .sheet(isPresented: $showSafeWake) { SafeWakeView() }
         .sheet(isPresented: $showSimulation) { SimulationView() }
         .sheet(isPresented: $showCopilot) { CopilotView() }
+        .sheet(isPresented: Bindable(model).showCreations) { CreationListView() }
         // Browser legt sich bildschirmfüllend über alles (kein Sheet)
         .overlay {
             if browser.showSheet {
@@ -122,8 +128,10 @@ struct RootView: View {
 
     /// Hoch wischen → Textfeld zeigen, runter wischen → verstecken.
     private var swipe: some Gesture {
-        DragGesture(minimumDistance: 30)
+        DragGesture(minimumDistance: 30, coordinateSpace: .global)
             .onEnded { v in
+                // Wischen und Ziehen im Werk gehört dem Werk
+                guard !stage.isOpen || !stage.contentFrame.contains(v.startLocation) else { return }
                 let dy = v.translation.height
                 guard abs(dy) > abs(v.translation.width) else { return }
                 if dy < -40 { showInput = true; inputFocused = true }
@@ -200,6 +208,7 @@ struct RootView: View {
         if browser.used {
             iconButton(browser.isLoading ? "globe.badge.chevron.backward" : "globe", label: "OSKAR-Browser") { browser.showSheet = true }
         }
+        if !store.all.isEmpty { iconButton("sparkles.rectangle.stack", label: "Werke") { model.showCreations = true } }
         iconButton("gearshape", label: "Einstellungen") { showSettings = true }
     }
 
@@ -337,7 +346,7 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: chatHeight)
+                .frame(maxHeight: stage.isOpen ? min(chatHeight, 170) : chatHeight)
                 .scrollIndicators(.hidden)
                 .environment(\.chatStyle, chatStyle)
                 .onChange(of: model.lines) { _, _ in

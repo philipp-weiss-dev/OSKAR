@@ -23,6 +23,10 @@ enum SpotifyService {
     /// Schritt-für-Schritt-Protokoll (Konsole), um Wiedergabeprobleme auf dem Gerät nachzuvollziehen.
     static func log(_ s: String) { print("[OSKAR.Spotify] \(s)"); fflush(stdout) }
 
+    /// Steht in der Antwort, wenn von mehreren gewünschten Songs einer nicht geklappt hat.
+    nonisolated static let problemMark = " Nicht geklappt: "
+
+    /// Mehrere Songs nacheinander: „A; B“ oder „A und danach B“ – der erste startet, die übrigen kommen in die Warteschlange.
     @discardableResult
     static func play(query: String, kind: PlayKind = .track) async -> String {
         log("play(\"\(query)\") – eingeloggt: \(SpotifyAuth.shared.isLoggedIn), Client-ID gesetzt: \(!Keychain.get("spotifyClientId").isEmpty)")
@@ -88,7 +92,8 @@ enum SpotifyService {
 
     private static func playViaAPI(_ query: String, kind: PlayKind = .track) async throws -> String {
         let token = try await SpotifyAuth.shared.token()
-        guard let track = try await resolve(query, kind: kind, token: token) else {
+        let (tracks, missing) = try await resolveAll(query, kind: kind, token: token)
+        guard let track = tracks.first else {
             throw err(kind == .playlist ? "Keine Playlist zu „\(query)“ gefunden." : "Kein Song zu „\(query)“ gefunden.")
         }
         log("Track: \(track.name) – \(track.artist) (\(track.uri))")
@@ -145,8 +150,70 @@ enum SpotifyService {
             let resume = try await request(c.url!, method: "PUT", token: token, body: [:])
             log("Fortsetzen → \(resume.status)")
         }
-        if track.isContext { return "Spiele „\(track.name)“\(track.artist.isEmpty ? "" : " von \(track.artist)")." }
-        return "Spiele „\(track.name)“ von \(track.artist)."
+        // Erst jetzt einreihen: die Warteschlange braucht ein aktives Gerät.
+        var queued: [Track] = [], failed = missing
+        for next in tracks.dropFirst() {
+            // Der erste Song läuft schon – ein Netzfehler hier darf ihn nicht über den Fallback neu starten
+            if (try? await enqueue(next, device: device, token: token)) == true { queued.append(next) } else { failed.append(next.name) }
+        }
+        func label(_ t: Track) -> String { "„\(t.name)“\(t.artist.isEmpty ? "" : " von \(t.artist)")" }
+        return "Spiele " + ([track] + queued).map(label).joined(separator: ", danach ") + "."
+            + (failed.isEmpty ? "" : Self.problemMark + failed.map { "„\($0)“" }.joined(separator: ", ") + ".")
+    }
+
+    /// Song hinter den laufenden in die Warteschlange stellen. Direkt nach dem Start ist das Gerät manchmal noch nicht bereit.
+    private static func enqueue(_ track: Track, device: String?, token: String) async throws -> Bool {
+        guard !track.isContext else { return false } // Spotify nimmt nur einzelne Songs in die Warteschlange
+        var c = URLComponents(string: "https://api.spotify.com/v1/me/player/queue")!
+        c.queryItems = [.init(name: "uri", value: track.uri)] + (device.map { [.init(name: "device_id", value: $0)] } ?? [])
+        for attempt in 0..<3 {
+            let status = try await request(c.url!, method: "POST", token: token).status
+            log("Warteschlange: \(track.name) (Versuch \(attempt + 1)) → \(status)")
+            if (200..<300).contains(status) { return true }
+            // Nur bei „kein Gerät“ und Überlastung wiederholen – sonst stünde der Song womöglich doppelt drin
+            guard status == 404 || status == 429 else { return false }
+            if attempt < 2 { try await Task.sleep(for: .seconds(Double(attempt + 1))) }
+        }
+        return false
+    }
+
+    /// Alle gewünschten Songs in Reihenfolge; `missing` sind die Wünsche ohne Treffer.
+    private static func resolveAll(_ query: String, kind: PlayKind, token: String) async throws -> (tracks: [Track], missing: [String]) {
+        guard kind == .track, spotifyURI(from: query) == nil || query.contains(";") else {
+            return (try await resolve(query, kind: kind, token: token).map { [$0] } ?? [], [])
+        }
+        var tracks: [Track] = [], missing: [String] = []
+        for part in SongList.split(query) {
+            if spotifyURI(from: part) == nil, let several = try await severalSongs(part, token: token) {
+                tracks += several
+            } else if let t = try await resolve(part, kind: kind, token: token) {
+                tracks.append(t)
+            } else {
+                missing.append(part)
+            }
+        }
+        return (tracks, missing)
+    }
+
+    /// „pokerface und perfect“ sind zwei Songs, „Marmor, Stein und Eisen bricht“ ist einer. Getrennt wird nur, wenn kein
+    /// Treffer den ganzen Text abdeckt, die einzelnen Teile aber alle einen passenden Song haben. Sonst `nil`.
+    private static func severalSongs(_ text: String, token: String) async throws -> [Track]? {
+        let parts = SongList.splitLoosely(text)
+        guard parts.count > 1 else { return nil }
+        if try await candidates(text, token: token).contains(where: { covers($0, text) }) { return nil }
+        var found: [Track] = []
+        for p in parts {
+            guard let t = try await search(p, token: token), covers(t, p) else { return nil }
+            found.append(t)
+        }
+        return found
+    }
+
+    /// Kommen alle Suchwörter in Titel oder Interpret vor? Ohne Leerzeichen verglichen, damit „pokerface“ zu „Poker Face“ passt.
+    private static func covers(_ t: Track, _ query: String) -> Bool {
+        let all = (t.name + t.artist).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+        return words(query).subtracting(["und", "and", "von", "by"]).allSatisfy { all.contains($0) }
     }
 
     /// Spotify-Link oder -URI („open.spotify.com/playlist/…“, „spotify:track:…“) in eine URI umwandeln.
@@ -403,7 +470,7 @@ enum SpotifyService {
         return nil
     }
 
-    static func search(_ query: String, token: String) async throws -> Track? {
+    private static func candidates(_ query: String, token: String) async throws -> [Track] {
         var c = URLComponents(string: "https://api.spotify.com/v1/search")!
         c.queryItems = [.init(name: "q", value: query), .init(name: "type", value: "track"),
                         .init(name: "limit", value: "10"),
@@ -411,12 +478,16 @@ enum SpotifyService {
                         .init(name: "market", value: Locale.current.region?.identifier ?? "DE")]
         let (data, status) = try await request(c.url!, token: token)
         if status != 200 { log("Suche → \(status) \(String(data: data, encoding: .utf8)?.prefix(300) ?? "")") }
-        let items = (try JSON.parse(data)["tracks"]?["items"]?.array ?? []).compactMap { item -> Track? in
+        return (try JSON.parse(data)["tracks"]?["items"]?.array ?? []).compactMap { item -> Track? in
             guard let uri = item["uri"]?.string else { return nil }
             return Track(uri: uri, name: item["name"]?.string ?? "",
                          artist: (item["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", "),
                          album: item["album"]?["uri"]?.string)
         }
+    }
+
+    static func search(_ query: String, token: String) async throws -> Track? {
+        let items = try await candidates(query, token: token)
         // Spotifys Reihenfolge ist bei freien Suchbegriffen unzuverlässig → bester Wort-Treffer gewinnt,
         // bei Gleichstand bleibt Spotifys Reihenfolge (Popularität) entscheidend.
         let wanted = words(query)
@@ -459,14 +530,18 @@ enum SpotifyService {
 
     // MARK: - Fallback ohne Login
 
-    private static func openOnly(_ query: String) async -> String {
+    private static func openOnly(_ wish: String) async -> String {
+        // Ohne Login lässt sich nichts einreihen – wenigstens den ersten Song öffnen
+        let songs = SongList.split(wish)
+        let query = songs.first ?? wish
+        let note = songs.count > 1 ? " Mehrere Songs nacheinander gehen nur mit Spotify-Anmeldung." : ""
         if let track = try? await searchWithClientCredentials(query) {
             openURL(track.uri)
-            return "„\(track.name)“ von \(track.artist) in Spotify geöffnet."
+            return "„\(track.name)“ von \(track.artist) in Spotify geöffnet.\(note)"
         }
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? query
         openURL("spotify:search:\(encoded)")
-        return "Spotify-Suche nach „\(query)“ geöffnet. Für automatisches Abspielen in den Einstellungen bei Spotify anmelden."
+        return "Spotify-Suche nach „\(query)“ geöffnet. Für automatisches Abspielen in den Einstellungen bei Spotify anmelden.\(note)"
     }
 
     private static func searchWithClientCredentials(_ query: String) async throws -> Track? {

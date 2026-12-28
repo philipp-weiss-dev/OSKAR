@@ -235,6 +235,9 @@ struct DanceEnergy: Sendable {
     /// der leise bleibt, zählt nicht.
     private(set) var ebb = 0.0
     private var near = 0.0, trail = 0.0
+    /// Lauteste Stelle der laufenden und der letzten fünf Sekunden: Nur wer Sekunde für Sekunde leiser wird, blendet aus.
+    /// Ein leiser Teil fällt einmal ab und schwankt dann.
+    private var peak = -99.0, peaks: [Double] = [], block = 0.0, falling = 0.0
     /// Klänge seit dem letzten Schritt.
     var hits = 0.0
     private var level = 0.0, loudest = -99.0, heard = 0.0
@@ -250,9 +253,14 @@ struct DanceEnergy: Sendable {
         near += (power - near) * dt / 0.4
         let quick = 10 * log10(near + 1e-9)
         trail = heard < 1 ? quick : trail + (quick - trail) * dt / 2.5
+        peak = max(peak, quick); block += dt
+        if block >= 1 {
+            peaks = peaks.suffix(4) + [peak]; peak = -99; block = 0
+            falling = peaks.count < 5 ? 0 : min(1, max(0, zip(peaks, peaks.dropFirst()).map { $0 - $1 }.min()! - 0.5))
+        }
         let gap = heard < 6 ? 0 : loudest - quick
-        let fading = min(1, max(0, (gap - 8) / 16)) * min(1, max(0, (trail - quick) / 4))
-        ebb += (fading - ebb) * dt / (fading > ebb ? 0.4 : 0.8)
+        let fading = min(1, max(0, (gap - 8) / 16)) * min(1, max(0, (trail - quick) / 4)) * falling
+        ebb += (fading - ebb) * dt / (fading > ebb ? 0.6 : 0.8)
         guard power > 1e-7 else { return }   // Stille sagt nichts über den Song
         heard += dt
         // Anfangs zählt das wenige Gehörte ganz, dann gleitet es

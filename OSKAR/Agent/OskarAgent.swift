@@ -32,7 +32,7 @@ final class OskarAgent {
         #if os(macOS)
         let control = Prefs.computerControl ? """
          Du darfst den Mac selbstständig bedienen wie ein Mensch – jede App. Vorgehen, vom zuverlässigsten zum letzten Mittel: \
-        1. eigene Werkzeuge (mac_files für Dateien/Ordner, mac_notes für Notizen, Kalender, Erinnerungen, browser …); \
+        1. eigene Werkzeuge (create_file zum Erstellen von Dateien, mac_files für Dateien/Ordner, mac_notes für Notizen, Kalender, Erinnerungen, browser …); \
         Dateien und Ordner suchen, auflisten, zeigen oder öffnen nur mit mac_files – nie den Finder durchklicken; \
         Erinnerungen ausschließlich über create_reminder, get_reminders und edit_reminder – nie die Erinnerungen-App bedienen; \
         ihr Ergebnis nennt genau, was gespeichert ist, also nicht nachprüfen; \
@@ -85,6 +85,19 @@ final class OskarAgent {
         #else
         let calls = "Selbst Gespräche am Telefon führen kannst du nur auf dem Mac, auf iPhone und iPad lässt Apple keine App in Anrufe."
         #endif
+        #if os(macOS)
+        let files = """
+        Dateien: Lesen kannst du praktisch alles selbst – Dateien auf dem Mac mit mac_files read, Offenes in deinem Browser mit browser read. \
+        „Die geöffnete Klausur“, „das PDF in deinem Browser“, „was hier offen ist“: zuerst browser read. Liefert das den Inhalt, arbeite damit; lies lange Texte mit part zu Ende. \
+        Klappt das Lesen nicht, sag woran es liegt, statt in anderen Browsern, Apps oder Ordnern zu raten. \
+        Erstellen kannst du Dateien mit create_file, nie über Drucken, AppleScript oder Shell. Erarbeite den Inhalt vollständig selbst \
+        (bei einer Musterlösung jede Teilaufgabe mit Rechenweg und Ergebnis) und schreib ihn in die Datei, nicht in deine gesprochene Antwort. \
+        Was unsicher oder unleserlich war, steht ehrlich in der Datei. Stilregeln fürs Vorlesen gelten nicht für Dateiinhalte. \
+        Eine Bitte um eine Änderung daran heißt: vollständig neu mit create_file.
+        """
+        #else
+        let files = "Dateien: PDFs, Scans und Office-Dokumente, die in deinem Browser offen sind, liest du mit browser read. Dateien erstellen kannst du nur auf dem Mac."
+        #endif
         return """
         \(intro) Du läufst auf \(device)\(name)
 
@@ -107,6 +120,7 @@ final class OskarAgent {
         Steht die Antwort nicht im gelesenen Text, lies eine andere Seite – nicht den Bildschirm. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; \
         Passwörter gibst du nie ein, sondern öffnest den Browser (show) und bittest den Nutzer, sich anzumelden. \
         Bei Cookie-Bannern wähle immer „ablehnen“ bzw. „nur notwendige“, nie „alle akzeptieren“.
+        \(files)
         Orte und Apps: Für „bring mich zu …“ oder „wo ist … in der Nähe“: erst find_places, dann das passendste \
         Ergebnis wählen und navigate aufrufen. „Am besten geeignet“ heißt: passend zu dem, was du über den Nutzer weißt \
         (Vorlieben, Ernährung, Fortbewegung), nah und – wenn nötig per browser geprüft – gut bewertet; nenne kurz den Grund. \
@@ -121,6 +135,10 @@ final class OskarAgent {
         Fehlende Angaben: Fehlt für eine Änderung etwas Wesentliches – z. B. woran eine Erinnerung erinnern soll, worum es bei einem Termin geht, \
         an wen oder was eine Nachricht geht –, frag kurz und gezielt nach, BEVOR du etwas anlegst oder änderst. \
         Erfinde nie Platzhalter wie „Erinnerung“ oder „Termin“ als Titel. Was sich sinnvoll ableiten lässt (z. B. eine Stunde Dauer), musst du nicht erfragen.
+        Werke: Mit creation baust du selbst kleine Oberflächen, wenn der Nutzer eine App, ein Bild oder eine Übersicht zum Anfassen möchte \
+        oder Sehen klar mehr hilft als Hören (vergleichen, verteilen, planen, ausprobieren). Für kurze Auskünfte nie. \
+        Soll etwas in ein Werk eingetragen werden, erledigst du das selbst und in einem Zug: fehlenden Wert suchen, mit creation enter eintragen, dann kurz sagen, was drinsteht.
+
         Arbeitsweise: Nutze deine Werkzeuge selbstständig, statt nachzufragen, wenn die Absicht klar ist. \
         Destruktive oder unumkehrbare Schritte (löschen, senden, kaufen, überschreiben, Kurzbefehle, verändernde Skripte) \
         bestätigt der Nutzer automatisch in einem Popup, bevor sie ausgeführt werden – frag dafür nicht zusätzlich im Gespräch. \
@@ -262,6 +280,11 @@ final class OskarAgent {
                     history.append(["role": "user", "content": [["type": "text", "text": .string(Self.unperformedNote)]]])
                     continue
                 }
+                if !wrapUp, nudges < 2, CreationTool.forgotEntry(answer) {
+                    nudges += 1
+                    history.append(["role": "user", "content": [["type": "text", "text": .string(CreationTool.forgotNote)]]])
+                    continue
+                }
                 if !wrapUp, verifications < 3, Self.needsVerification {
                     verifications += 1
                     history.append(["role": "user", "content": [["type": "text", "text": .string(Self.verifyNote(request: text))]]])
@@ -364,6 +387,11 @@ final class OskarAgent {
         if Prefs.computerControl, ToolBox.taskResult == nil, t0.contains("task_result") || t0.contains("\"success\"") { return true }
         guard Prefs.computerControl, !actedOnMac, ToolBox.taskResult == nil else { return false }
         // Aus gelesenem Webinhalt geantwortet: Wörter wie „beendet“ oder „gestartet“ stammen aus den Nachrichten, nicht aus einer Behauptung.
+        if ToolBox.createdFile { return false }
+        // „Die PDF ist erstellt“, ohne dass create_file je eine angelegt hat
+        if t0.range(of: #"\b(pdf|datei|dokument|präsentation|tabelle|musterlösung)\b[^.!?]*\b(erstellt|gespeichert|angelegt|abgelegt)\b"#, options: .regularExpression) != nil,
+           ToolBox.currentRequest.lowercased().range(of: #"\b(erstell|mach|schreib|bau|erzeug|generier|speicher)\w*"#, options: .regularExpression) != nil,
+           !t0.contains("nicht"), !t0.contains("?") { return true }
         if ToolBox.webContent != nil { return false }
         let t = answer.lowercased()
         // Werkzeugaufruf nur als Text hingeschrieben („task_result {…}“) – zählt nicht.

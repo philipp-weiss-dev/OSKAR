@@ -50,11 +50,13 @@ final class DanceLightsView: NSView {
 
     static func build(_ e: SwarmEngine, base: SwarmView.Palette, second: SwarmView.Palette, size: SIMD2<Float>, into dots: inout [SwarmOverlayRenderer.Dot]) {
         dots.removeAll(keepingCapacity: true)
-        let scale = min(size.x, size.y) * 0.30, mid = size / 2, show = e.dance.visible * e.presence * (1 - e.figureAmount)
+        // Neben einem Werk tanzt er klein an seinem Platz – der Staub mit ihm, dichter und deshalb schwächer
+        let seat = e.seat, scale = min(size.x, size.y) * 0.30 * seat.z, mid = SIMD2(size.x * seat.x, size.y * seat.y)
+        let show = e.dance.visible * e.presence * (1 - e.figureAmount) * (0.35 + 0.65 * seat.z)
         guard show > 0.005 else { return }
         func color(_ c: Persona.RGB) -> SIMD3<Float> { SIMD3(Float(c.r), Float(c.g), Float(c.b)) }
         let one = color(base.inner.mix(base.outer, 0.45)), two = color(second.inner.mix(second.outer, 0.45))
-        let unit = max(0.7, min(1.8, scale / 200))
+        let unit = max(0.7 * min(1, 0.4 + seat.z), min(1.8, scale / 200))
         func project(_ v: SIMD3<Float>) -> (SIMD2<Float>, Float) {
             let q = 3 / (3 - min(2, v.z))
             return (SIMD2(mid.x + v.x * q * scale, mid.y - v.y * q * scale), q)
@@ -71,7 +73,7 @@ final class DanceLightsView: NSView {
             dots.append(.init(center: a - run, radius: (dust ? 1.5 : 2.4) * unit * q, kind: 3, color: SIMD4(c, bright), extra: SIMD4(0.9, run.x, run.y, 0)))
         }
         for w in e.dance.waves {
-            let t = w.age / 1.8, open = 1 - pow(1 - t, 2.6), fade = (1 - t) * (1 - t)
+            let t = min(1, w.age / w.life), open = 1 - pow(1 - t, 2.6), fade = (1 - t) * (1 - t)
             dots.append(.init(center: mid, radius: scale * (0.3 + 3.4 * open), kind: 4, color: SIMD4((one + two) * 0.5, 0.3 * fade * fade * min(1, w.size) * show), extra: SIMD4(1, 0, 0, 0)))
         }
     }

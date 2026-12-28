@@ -142,6 +142,11 @@ final class Assistant {
                 backends = stronger + backends
             }
         }
+        // Werke bauen und ändern kann das kleine lokale Modell nicht
+        if backends.first == .local, CreationCommand.needsStrongModel(ToolBox.currentRequest, open: CreationStage.shared.phase == .shown) {
+            let stronger = backends.filter { $0 != .local }
+            if !stronger.isEmpty { backends = stronger + [.local] }
+        }
         for backend in backends {
             do {
                 let answer: String

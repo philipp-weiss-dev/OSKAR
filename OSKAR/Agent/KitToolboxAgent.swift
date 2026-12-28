@@ -92,6 +92,11 @@ final class KitToolboxAgent {
                         history.append(["role": "user", "content": .string(OskarAgent.unperformedNote)])
                         continue
                     }
+                    if !wrapUp, nudges < 2, CreationTool.forgotEntry(answer) {
+                        nudges += 1
+                        history.append(["role": "user", "content": .string(CreationTool.forgotNote)])
+                        continue
+                    }
                     if !wrapUp, verifications < 3, OskarAgent.needsVerification {
                         verifications += 1
                         history.append(["role": "user", "content": .string(OskarAgent.verifyNote(request: text))])
@@ -102,7 +107,7 @@ final class KitToolboxAgent {
                 // Vor der ersten Aktion am Mac: Plan auf Sinn prüfen lassen (geplante Aufrufe werden noch nicht ausgeführt).
                 let names = calls.compactMap { c -> String? in
                     guard let n = c["function"]?["name"]?.string else { return nil }
-                    let args = (try? JSON.parse(Data((c["function"]?["arguments"]?.string ?? "{}").utf8))) ?? [:]
+                    let args = JSON.arguments(c["function"]?["arguments"]?.string ?? "{}")
                     return ToolBox.callKind(n, args)
                 }
                 if !planChecked, !wrapUp, OskarAgent.wantsPlanCheck(names) {
@@ -125,7 +130,7 @@ final class KitToolboxAgent {
                 }
                 let parsed = calls.map { call -> (name: String, input: JSON) in
                     let argText = call["function"]?["arguments"]?.string ?? "{}"
-                    return (call["function"]?["name"]?.string ?? "", (try? JSON.parse(Data(argText.utf8))) ?? [:])
+                    return (call["function"]?["name"]?.string ?? "", JSON.arguments(argText))
                 }
                 let outputs = await ToolBox.runRound(parsed, images: false, onStatus: onStatus)
                 for (call, out) in zip(calls, outputs) {
@@ -159,7 +164,7 @@ final class KitToolboxAgent {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 180
+        req.timeoutInterval = 420 // eine ganze Musterlösung am Stück dauert
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSON.object(body).data()

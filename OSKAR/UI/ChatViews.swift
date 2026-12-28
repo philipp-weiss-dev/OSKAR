@@ -57,6 +57,11 @@ struct ToolStepInfo {
         case "edit_reminder":
             let verb = ["rename": "umbenennen", "reschedule": "verschieben", "complete": "abhaken", "delete": "löschen"][s("action")] ?? "ändern"
             (icon, title, detail) = ("checklist", "Erinnerungen", join(verb, q(s("match"))))
+        case "create_file":
+            (icon, title, detail) = ("doc.badge.plus", "Datei", join(i["more"]?.bool == true ? "schreiben" : "erstellen", q(s("name"))))
+        case "creation":
+            let verb = ["make": "bauen", "change": "ändern", "enter": "eintragen", "read": "lesen", "open": "öffnen", "close": "schließen", "undo": "zurücknehmen", "redo": "wiederherstellen", "list": "auflisten"][action] ?? action
+            (icon, title, detail) = ("sparkles.rectangle.stack", "Werk", join(verb, q(s("wish").isEmpty ? s("name") : s("wish"))))
         case "whatsapp_react":
             (icon, title, detail) = ("face.smiling", "WhatsApp", join("reagieren " + s("emoji"), q(s("chat"))))
         case "phone_call": (icon, title, detail) = ("phone", "Anruf", join(s("to"), q(s("request"))))
@@ -108,7 +113,7 @@ struct ToolStepInfo {
             (icon, title, detail) = ("cursorarrow.click.2", s("app").isEmpty ? "App bedienen" : s("app"),
                                      join(verb, target, q(s("text"))))
         case "mac_files":
-            let verb = ["find": "suchen", "list": "auflisten", "reveal": "zeigen", "open": "öffnen"][action] ?? action
+            let verb = ["find": "suchen", "list": "auflisten", "read": "lesen", "reveal": "zeigen", "open": "öffnen"][action] ?? action
             let path = s("path").split(separator: "/").last.map(String.init) ?? ""
             (icon, title, detail) = ("folder", "Dateien", join(verb, q(s("query")), s("folder"), q(path)))
         case "mac_notes": (icon, title, detail) = ("note.text", "Notizen", join(Self.notesAction(action), q(s("query")), q(s("title")), q(s("folder"))))

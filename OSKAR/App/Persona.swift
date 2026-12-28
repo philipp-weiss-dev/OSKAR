@@ -103,6 +103,7 @@ enum Personas {
         set {
             UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: key)
             Prefs.personaVersion += 1
+            AppIconSync.refresh()
         }
     }
 
@@ -117,8 +118,18 @@ enum Personas {
             let id = UserDefaults.standard.string(forKey: "startPersona") ?? Persona.defaultID
             return id == Persona.defaultID || custom.contains { $0.id == id } ? id : Persona.defaultID
         }
-        set { UserDefaults.standard.set(newValue, forKey: "startPersona") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "startPersona")
+            AppIconSync.refresh()
+        }
     }
+
+    /// Die Persona „Beim Start“ – ihre Farbe trägt auch das App-Icon.
+    static var start: Persona {
+        let id = startID
+        return custom.first { $0.id == id } ?? .oskar
+    }
+
     /// Wird aufgerufen, wenn eine andere Persona übernimmt (Stimme vorbereiten, Wolke umfärben).
     nonisolated(unsafe) static var onChange: ((Persona) -> Void)?
 

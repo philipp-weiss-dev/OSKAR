@@ -99,6 +99,8 @@ struct DanceWinding: Sendable, Equatable {
     /// Wie gut jede Art gerade passt (0…1).
     private(set) var fits = SIMD8<Float>(repeating: 0.4)
 
+    /// Klänge je Sekunde ohne Bass und Kick (höchstens 3).
+    var notes: Float { min(3, note + high) }
     private var kick: Float = 0, high: Float = 0, note: Float = 0, low: Float = 0.3
     private var bass: Float = 0.4, busy: Float = 0.4, punch: Float = 0.45, bright: Float = 0.35, voice: Float = 0, drive: Float = 0.5
 
@@ -116,7 +118,7 @@ struct DanceWinding: Sendable, Equatable {
             follow(&bass, 0.55 * c.depth + 0.45 * min(1, low * 1.8), 0.8)
             follow(&busy, 0.5 * c.density + 0.5 * min(1, (kick + high + note) / 9), 0.8)
         }
-        follow(&power, max(0.45, min(1.25, (0.38 + 0.45 * drive + 0.50 * loud + 0.22 * bass + 0.3 * d.tension - 0.2 * resting) * scale)), 0.9)
+        follow(&power, max(0.45, min(1.25, (0.38 + 0.45 * drive + 0.50 * loud + 0.22 * bass + 0.3 * d.tension - 0.05 * resting) * scale)), 0.9)
         follow(&fine, max(0.65, min(1.5, 0.62 + 0.52 * busy + 0.30 * bright + 0.16 * h - 0.28 * bass)), 0.6)
         follow(&ripple, max(0, min(1, 0.7 * h + 0.5 * n + 0.5 * bright - 0.42)) * (1 - 0.6 * resting), 0.9)
         follow(&push, min(1, k * (0.25 + 1.0 * punch)) * (1 - resting), 0.8)
