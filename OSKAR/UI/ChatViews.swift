@@ -60,7 +60,7 @@ struct ToolStepInfo {
         case "create_file":
             (icon, title, detail) = ("doc.badge.plus", "Datei", join(i["more"]?.bool == true ? "schreiben" : "erstellen", q(s("name"))))
         case "creation":
-            let verb = ["make": "bauen", "change": "ändern", "enter": "eintragen", "read": "lesen", "open": "öffnen", "close": "schließen", "undo": "zurücknehmen", "redo": "wiederherstellen", "list": "auflisten"][action] ?? action
+            let verb = ["make": "bauen", "change": "ändern", "enter": "eintragen", "read": "lesen", "open": "öffnen", "start": "starten", "stop": "anhalten", "close": "schließen", "undo": "zurücknehmen", "redo": "wiederherstellen", "list": "auflisten"][action] ?? action
             (icon, title, detail) = ("sparkles.rectangle.stack", "Werk", join(verb, q(s("wish").isEmpty ? s("name") : s("wish"))))
         case "whatsapp_react":
             (icon, title, detail) = ("face.smiling", "WhatsApp", join("reagieren " + s("emoji"), q(s("chat"))))

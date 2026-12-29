@@ -32,7 +32,7 @@ struct SwarmView: View {
                 let dt = engine.lastFrame.map { now.timeIntervalSince($0) } ?? 1.0 / 60
                 engine.lastFrame = now
                 // Persona-Farbe sanft überblenden (rastet am Ende exakt ein, damit OSKARs Blau unverändert bleibt)
-                let target = signal.previewColor ?? signal.color
+                let target = signal.previewColor ?? signal.workColor ?? signal.color
                 let cur = engine.shownColor ?? target
                 let next = cur.mix(target, min(1, dt * 2.5))
                 engine.shownColor = abs(next.r - target.r) + abs(next.g - target.g) + abs(next.b - target.b) < 0.003 ? target : next
@@ -56,15 +56,24 @@ struct SwarmView: View {
                 if !preview {
                     cues.now = Date()
                     cues.figure = signal.currentFigure(at: cues.now)
+                    cues.calm = signal.calmWork
                     cues.certainty = signal.certainty(at: cues.now)
-                    if !compact { cues.presence = signal.currentPresence(at: cues.now) } else if case .outline = cues.figure { cues.figure = nil }
+                    if !compact { cues.presence = signal.currentPresence(at: cues.now) } else {
+                        switch cues.figure { case .outline, .form: cues.figure = nil; default: break }
+                    }
                     if !compact { engine.stepSeat(dt: dt, to: signal.seatTarget) }
                     let unit = max(1, Float(min(size.width, size.height)) * 0.30 * engine.seat.z)
                     engine.viewExtent = SIMD2(Float(size.width), Float(size.height)) / (2 * unit)
                 }
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
                             music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat, cues: cues)
-                draw(&ctx, size: size)
+                var lights: [SwarmSparks.Light] = []
+                if !preview, !compact {
+                    for r in signal.takeSparks() { box.sparks.add(r) }
+                    lights = box.sparks.step(dt: Float(min(dt, 0.05)), home: SIMD2(Float(size.width) * engine.seat.x, Float(size.height) * engine.seat.y),
+                                             radius: Float(min(size.width, size.height)) * 0.30 * engine.seat.z)
+                }
+                draw(&ctx, size: size, sparks: lights)
                 #if os(macOS)
                 if !preview, !compact { box.lights.draw(engine, base: palette, second: secondPalette, size: size) }
                 #endif
@@ -87,7 +96,7 @@ struct SwarmView: View {
         .accessibilityValue(signal.mode.rawValue)
     }
 
-    private func draw(_ ctx: inout GraphicsContext, size: CGSize) {
+    private func draw(_ ctx: inout GraphicsContext, size: CGSize, sparks: [SwarmSparks.Light]) {
         // Neben einem Werk sitzt er klein an seinem Platz
         let seat = engine.seat
         let center = CGPoint(x: size.width * CGFloat(seat.x), y: size.height * CGFloat(seat.y))
@@ -165,6 +174,12 @@ struct SwarmView: View {
             ctx.opacity = Double(min(1, b)) * veil
             ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(other ? secondColor : coreColor))
         }
+        for s in sparks {
+            let glow = CGFloat(9 * s.size), dot = CGFloat(1.3 * s.size), x = CGFloat(s.at.x), y = CGFloat(s.at.y)
+            ctx.opacity = Double(s.bright)
+            ctx.draw(sprite, in: CGRect(x: x - glow, y: y - glow, width: glow * 2, height: glow * 2))
+            ctx.fill(Path(ellipseIn: CGRect(x: x - dot, y: y - dot, width: dot * 2, height: dot * 2)), with: .color(coreColor))
+        }
         }
     }
 }
@@ -186,7 +201,7 @@ extension SwarmView {
         }
     }
 
-    var palette: Palette { Palette(engine.shownColor ?? signal.previewColor ?? signal.color) }
+    var palette: Palette { Palette(engine.shownColor ?? signal.previewColor ?? signal.workColor ?? signal.color) }
     var secondPalette: Palette { signal.danceOptions.colors ? Palette(engine.dance.accent) : palette }
 }
 
@@ -231,6 +246,7 @@ private final class EngineBox {
     #else
     static let dust = 0
     #endif
+    var sparks = SwarmSparks()
     private var made: SwarmEngine?
     func engine(_ count: Int, dust: Int) -> SwarmEngine {
         if let made { return made }

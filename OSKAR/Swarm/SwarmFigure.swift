@@ -17,8 +17,14 @@ enum SwarmFigure: Equatable, Sendable {
     /// Wegverlauf vom Start zum Ziel. Ohne brauchbare Punkte: ein stilisierter Weg.
     case route([SIMD2<Float>])
     case envelope, calendar, trash, check, question
-    /// Umriss eines Werks, aus dem gleich etwas zum Anfassen wird: Mitte, Breite, Höhe je Teil; das erste ist die Fläche selbst.
-    case outline([SIMD4<Float>])
+    /// Umrisse der Teile eines Werks, aus denen gleich etwas zum Anfassen wird.
+    case outline([Part])
+    /// Form, die der Schwarm im offenen Werk trägt.
+    case form(SwarmForm)
+
+    /// `box`: Mitte, Breite, Höhe. `round`: Kreis bzw. ganz runde Enden.
+    /// `laid`: Die Kante steht sofort, statt erst von den Trupps gezogen zu werden (`SwarmWorkshop`).
+    struct Part: Equatable, Sendable { var box: SIMD4<Float>; var round = false; var laid = false }
 
     /// Verstrichener Anteil des Timers (0 = gerade gestellt, 1 = abgelaufen); nil bei allen anderen Figuren.
     func elapsed(at now: Date) -> Float? {
@@ -62,6 +68,7 @@ extension SwarmFigure {
                 return Point(pos: SIMD2(sin(a) * r, cos(a) * r), arc: arc)
             }
         }
+        if case .form(let f) = self { return f.points(count: count) }
         return Self.sample(strokes(now: now), count: count)
     }
 
@@ -147,7 +154,7 @@ extension SwarmFigure {
 
     private func strokes(now: Date) -> [Stroke] {
         switch self {
-        case .timer: return []
+        case .timer, .form: return []
         case .clock:
             let c = Calendar.current.dateComponents([.hour, .minute], from: now)
             let minute = Float(c.minute ?? 0)
@@ -167,9 +174,7 @@ extension SwarmFigure {
             return s
         case .weather(let w): return Self.weather(w)
         case .outline(let boxes):
-            return boxes.enumerated().map { i, b in
-                Stroke(path: Self.box(b, corner: i == 0 ? 0.13 : 0.05), density: i == 0 ? 1 : 0.8, bright: i == 0 ? 0.9 : 0.62)
-            }
+            return boxes.map { Stroke(path: Self.box($0.box, corner: $0.round ? 9 : 0.06), density: $0.round ? 1.3 : 0.8, bright: $0.round ? 0.95 : 0.65) }
         case .route(let raw):
             let p = Self.routePath(raw)
             // Start: kleiner Punkt. Ziel: Ring um den Endpunkt.
@@ -362,7 +367,7 @@ extension SwarmFigure {
         case .weather, .route: return 7
         case .check, .trash, .envelope: return 3.5
         case .clock, .calendar, .question: return 5
-        case .outline: return 600
+        case .outline, .form: return 600
         }
     }
 }

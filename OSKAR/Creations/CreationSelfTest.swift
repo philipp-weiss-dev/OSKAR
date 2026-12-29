@@ -2,7 +2,8 @@
 import AppKit
 import WebKit
 
-/// Selbsttest (nur Debug): `OSKAR_CREATION_TEST=<Ordner>` baut die Wünsche aus `OSKAR_CREATION_WISHES` (mit | getrennt; „+“ davor = Änderung am offenen Werk, „>“ = normaler Satz an OSKAR)
+/// Selbsttest (nur Debug): `OSKAR_CREATION_TEST=<Ordner>` baut die Wünsche aus `OSKAR_CREATION_WISHES` (mit | getrennt; „+“ davor = Änderung am offenen Werk, „>“ = normaler Satz an OSKAR,
+/// „=Datei“ = fertige Antwort statt des Modells („=~Datei“ = langsam geschrieben), „!Code“ = JavaScript im offenen Werk ausführen, „!“ allein = schließen, „#800x600“ = Fenstergröße)
 /// mit dem echten Modell und legt Code und Bilder im Ordner ab. Gespeichert wird dort statt bei den Werken des Nutzers.
 @MainActor
 enum CreationSelfTest {
@@ -22,11 +23,51 @@ enum CreationSelfTest {
                     var i = 0
                     while !Task.isCancelled {
                         if first == 0, stage.clarity > 0.1 { first = -start.timeIntervalSinceNow }
-                        if i % 8 == 7 { snap(folder.appending(path: "\(n)-\(String(format: "%02d", i / 8)).jpg")) }
+                        if wish.hasPrefix("=~") || i % 8 == 7 { snap(folder.appending(path: "\(n)-\(String(format: "%02d", wish.hasPrefix("=~") ? i : i / 8)).jpg")) }
                         i += 1
                         try? await Task.sleep(for: .milliseconds(500))
                     }
                 }
+                if wish.hasPrefix("?") {
+                    // Messen: welche Ebene ist wie groß? „?+“ stupst die Ansicht danach einmal an
+                    watch.cancel()
+                    if let w = stage.web {
+                        let js = try? await w.callAsyncJavaScript("return JSON.stringify({h:innerHeight,w:innerWidth,doc:document.documentElement.scrollHeight,body:document.body.getBoundingClientRect().height,y:scrollY,klasse:document.documentElement.className,sicht:document.visibilityState,deckkraft:[...document.body.children].filter(e=>!/SCRIPT|STYLE/.test(e.tagName)).map(e=>getComputedStyle(e).opacity)})", contentWorld: .page) as? String
+                        print("[OSKAR.Mass] \(n) Fenster zu sehen: \(w.window?.occlusionState.contains(.visible) ?? false) | klar \(stage.clarity) | Fläche \(stage.contentFrame) | Ansicht \(w.frame) | sichtbar \(w.visibleRect) | Platz \(w.superview?.frame ?? .zero) | Seite \(js ?? "–")")
+                        func walk(_ l: CALayer, _ d: Int) { if d < 9 { print("[OSKAR.Mass] \(String(repeating: " ", count: d))\(type(of: l)) \(l.name ?? "") \(l.frame) \(l.masksToBounds ? "schneidet" : "")"); l.sublayers?.forEach { walk($0, d + 1) } } }
+                        if let l = w.layer { walk(l, 0) }
+                        if wish == "?+" { let f = w.frame; w.frame.size.height -= 1; try? await Task.sleep(for: .milliseconds(120)); w.frame = f }
+                    }
+                    try? await Task.sleep(for: .milliseconds(900))
+                    snap(folder.appending(path: "\(n)-mass.jpg"))
+                    print("[OSKAR.Werk] \(n) \(wish)")
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
+                if wish.hasPrefix("!") || wish.hasPrefix("#") {
+                    watch.cancel()
+                    if wish.hasPrefix("#") {
+                        let v = wish.dropFirst().split(separator: "x").compactMap { Double($0) }
+                        if v.count == 2, let w = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 300 }) { w.setFrame(NSRect(x: w.frame.minX, y: w.frame.maxY - v[1], width: v[0], height: v[1]), display: true, animate: false) }
+                    } else if wish == "!" { stage.close() } else { _ = try? await stage.web?.callAsyncJavaScript(String(wish.dropFirst()), contentWorld: .page) }
+                    for (k, wait) in [150, 350, 900, 1500].enumerated() {
+                        try? await Task.sleep(for: .milliseconds(wait))
+                        snap(folder.appending(path: "\(n)-nach\(k).jpg"))
+                    }
+                    print("[OSKAR.Werk] \(n) \(wish.prefix(60)) | Platz \(SwarmSignal.shared.seat.map { "\($0.integral)" } ?? "–") | Form \(SwarmSignal.shared.workForm.map { "\($0.kind) \($0.value)" } ?? "–") | wartet oben: \(stage.perched)")
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
+                let real = stage.ask
+                if wish.hasPrefix("=~"), let text = try? String(contentsOfFile: String(wish.dropFirst(2)), encoding: .utf8) {
+                    // Wie das Modell: erst überlegen, dann Stück für Stück schreiben
+                    stage.ask = { _, _, show in
+                        try await Task.sleep(for: .seconds(9))
+                        for k in 1...24 { show(String(text.prefix(text.count * k / 24))); try await Task.sleep(for: .milliseconds(420)) }
+                        return text
+                    }
+                } else if wish.hasPrefix("="), let text = try? String(contentsOfFile: String(wish.dropFirst()), encoding: .utf8) { stage.ask = { _, _, show in show(text); try await Task.sleep(for: .seconds(1.6)); return text } }
+                defer { stage.ask = real }
                 if wish.hasPrefix(">") {
                     let said = await model.send(String(wish.dropFirst()), speak: false)
                     watch.cancel()
@@ -40,8 +81,13 @@ enum CreationSelfTest {
                 watch.cancel()
                 print("[OSKAR.Werk] \(n) \(r.ok ? "OK" : "NEIN") \(String(format: "erstes Bild %.0f s, fertig %.0f s", first, -start.timeIntervalSinceNow)) | \(stage.current?.title ?? "–") | \(r.text) | offen: \(stage.problem ?? "nichts")")
                 try? stage.current?.code.write(to: folder.appending(path: "\(n).html"), atomically: true, encoding: .utf8)
-                try? await Task.sleep(for: .seconds(2.5))
+                for (k, wait) in [100, 400, 700].enumerated() {
+                    try? await Task.sleep(for: .milliseconds(wait))
+                    snap(folder.appending(path: "\(n)-da\(k).jpg"))
+                }
+                try? await Task.sleep(for: .seconds(1.6))
                 snap(folder.appending(path: "\(n)-fertig.jpg"))
+                try? await Task.sleep(for: .milliseconds(300))
             }
             exit(0)
         }

@@ -30,8 +30,12 @@ struct RootView: View {
     @AppStorage("chatFontDesign") private var chatFontDesign = "default"
     private var chatStyle: ChatStyle { ChatStyle(size: chatFontSize, design: ChatStyle.design(chatFontDesign)) }
 
-    /// Akzentfarbe folgt der Wolke der sprechenden Persona (OSKAR: unverändert hellblau).
+    /// Akzentfarbe folgt der Wolke der sprechenden Persona (OSKAR: unverändert hellblau) – und wie sie dem Ton eines offenen Werks.
     private var accent: Color {
+        if let t = CreationPalette.tone(stage.tone) {
+            let a = CreationPalette(t).accent
+            return Color(red: a.r, green: a.g, blue: a.b)
+        }
         let c = model.personaColor
         guard c != .oskar else { return Color(red: 0.35, green: 0.65, blue: 1) }
         let a = c.mix(.white, 0.2)

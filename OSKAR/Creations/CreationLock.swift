@@ -60,9 +60,9 @@ enum CreationLock {
     }
 
     /// Die Vorgaben müssen vor allem anderen stehen: Eine Seite kann sie danach nur noch verschärfen, nicht lockern.
-    static func sealed(head: String, body: String) -> String {
+    static func sealed(head: String, body: String, language: String) -> String {
         """
-        <!DOCTYPE html><html lang="\(Locale.current.language.languageCode?.identifier ?? "de")"><head>
+        <!DOCTYPE html><html lang="\(language)"><head>
         <meta http-equiv="Content-Security-Policy" content="\(policy)"><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">
         \(head)</head><body>\(body)</body></html>

@@ -1,7 +1,8 @@
 import SwiftUI
 import WebKit
 
-/// Fläche, in der ein Werk entsteht und dann bedient wird. Daneben (breit) bzw. darüber (schmal) bleibt Platz für den Schwarm.
+/// Raum, in dem ein Werk entsteht und dann bedient wird. Er hat keinen Rahmen: Der Schwarm sitzt im Werk selbst.
+/// Hat ein (älteres) Werk keinen Platz für ihn, bleibt daneben (breit) bzw. darüber (schmal) einer frei.
 struct CreationStageView: View {
     let accent: Color
     @State private var stage = CreationStage.shared
@@ -13,9 +14,9 @@ struct CreationStageView: View {
         let layout = stage.size == .gross ? AnyLayout(VStackLayout(spacing: 8)) : wide ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 6))
         layout {
             // Die Fläche bleibt beim Wechsel der Größe dieselbe, nur der Platz des Schwarms wandert
-            if stage.size != .gross { orb(.normal).frame(width: wide ? min(300, space.width * 0.3) : nil, height: wide ? nil : min(120, space.height * 0.22)) }
+            if stage.size != .gross, !stage.nested { orb(.normal).frame(width: wide ? min(300, space.width * 0.3) : nil, height: wide ? nil : min(120, space.height * 0.22)) }
             panel
-            if stage.size == .gross { orb(.gross).frame(height: 64) }
+            if stage.size == .gross, !stage.nested { orb(.gross).frame(height: 64) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { space = $0 }
@@ -37,28 +38,33 @@ struct CreationStageView: View {
                 if let web = stage.web { CreationWebSlot(web: web).id(ObjectIdentifier(web)).transition(.opacity) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Oben und unten löst sich der Inhalt im Dunkeln auf: ein Schleier darüber, keine Maske um die Web-Ansicht
+            .overlay {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 12)
+                    Spacer(minLength: 0)
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 22)
+                }
+                .allowsHitTesting(false)
+            }
             .opacity(stage.clarity)
             .allowsHitTesting(stage.phase == .shown)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage.contentFrame = $0 }
             if let p = stage.problem, stage.phase == .shown { problemBar(p) }
         }
-        .frame(maxWidth: stage.size == .klein ? 440 : 1000, maxHeight: stage.size == .klein ? 480 : .infinity)
-        .background {
-            // Erst nur Licht aus Punkten, die Fläche selbst kommt mit dem Inhalt
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Color(red: 0.035, green: 0.05, blue: 0.085).opacity(0.86 * min(1, stage.clarity * 1.2)))
-                .overlay { RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(accent.opacity(stage.phase == .shown ? 0.28 : 0.06)) }
-                .shadow(color: accent.opacity(stage.phase == .shown ? 0.16 : 0), radius: 34)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage.panelFrame = $0 }
-        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        // Immer die ganze freie Fläche; nur eine einzelne kleine Sache bleibt schmal. Wie breit der Inhalt wird, regelt die Seite (`--page`)
+        .frame(maxWidth: stage.size == .klein ? 560 : .infinity, maxHeight: .infinity)
+        .transition(.opacity)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(stage.current?.title ?? "Neues Werk")
     }
 
     private var header: some View {
         HStack(spacing: 4) {
+            // Ist sein Platz im Werk weggescrollt, wartet der Schwarm hier
+            Color.clear.frame(width: stage.perched ? 46 : 0, height: 46)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { stage.perchFrame = $0 }
+                .accessibilityHidden(true)
             Group {
                 if stage.isBuilding, !stage.note.isEmpty {
                     Text(stage.note).foregroundStyle(accent).contentTransition(.opacity)
@@ -69,7 +75,7 @@ struct CreationStageView: View {
             .font(.system(size: 13, weight: .semibold, design: .rounded))
             .lineLimit(1)
             .animation(.easeInOut(duration: 0.3), value: stage.note)
-            .padding(.leading, 18)
+            .padding(.leading, stage.perched ? 4 : 20)
             Spacer(minLength: 8)
             if stage.phase == .shown, let c = stage.current {
                 if c.canUndo { button("arrow.uturn.backward", "Letzte Änderung zurücknehmen") { Task { _ = await stage.undo() } } }
@@ -98,7 +104,7 @@ struct CreationStageView: View {
         }
         .font(.footnote)
         .padding(.horizontal, 18).padding(.vertical, 10)
-        .background(.white.opacity(0.05))
+        .background(.white.opacity(0.07), in: Capsule())
     }
 
     private func button(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -127,14 +133,25 @@ enum CreationSymbol {
 #if os(macOS)
 private struct CreationWebSlot: NSViewRepresentable {
     let web: WKWebView
-    func makeNSView(context: Context) -> WKWebView { web }
-    func updateNSView(_ v: WKWebView, context: Context) {}
+    /// Hält das Werk bei jeder Größenänderung genau so groß wie seinen Platz.
+    final class Slot: NSView {
+        override func layout() { super.layout(); fit() }
+        override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); fit() }
+        override func viewDidEndLiveResize() { super.viewDidEndLiveResize(); fit() }
+        func fit() { for v in subviews where v.frame != bounds && bounds.width > 1 && bounds.height > 1 { v.frame = bounds } }
+    }
+    func makeNSView(context: Context) -> Slot { let s = Slot(); s.addSubview(web); return s }
+    func updateNSView(_ v: Slot, context: Context) { v.fit() }
 }
 #else
 private struct CreationWebSlot: UIViewRepresentable {
     let web: WKWebView
-    func makeUIView(context: Context) -> WKWebView { web }
-    func updateUIView(_ v: WKWebView, context: Context) {}
+    final class Slot: UIView {
+        override func layoutSubviews() { super.layoutSubviews(); fit() }
+        func fit() { for v in subviews where v.frame != bounds && bounds.width > 1 && bounds.height > 1 { v.frame = bounds } }
+    }
+    func makeUIView(context: Context) -> Slot { let s = Slot(); s.addSubview(web); return s }
+    func updateUIView(_ v: Slot, context: Context) { v.fit() }
 }
 #endif
 

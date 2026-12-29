@@ -19,6 +19,10 @@ struct Creation: Codable, Identifiable, Equatable {
     var title: String
     var symbol: String
     var size: Size
+    /// Eigener Farbton (`CreationPalette.tones`), nil = Farbe der Persona.
+    var tone: String?
+    /// Aufbau, den das Modell gewählt hat – damit das nächste Werk anders aussieht.
+    var layout: String?
     /// Älteste zuerst.
     var versions: [Version]
     /// Welche Fassung gerade gilt – beim Zurücknehmen bleiben die neueren stehen, bis wieder etwas geändert wird.
@@ -93,7 +97,24 @@ final class CreationStore {
         guard !n.isEmpty else { return nil }
         if let c = all.first(where: { Self.plain($0.title) == n }) { return c }
         let hits = all.filter { let t = Self.plain($0.title); return t.contains(n) || (t.count >= 4 && n.contains(t)) }
-        return hits.count == 1 ? hits[0] : nil
+        if !hits.isEmpty { return hits.count == 1 ? hits[0] : nil }
+        let near = related(to: name)
+        return near.count == 1 ? near[0] : nil
+    }
+
+    /// Werke, die dem Thema nach passen: gleicher Wortanfang („Atemübung“ ↔ „Atemrad“) oder gleiches Grundwort („Quiz“ ↔ „Musikquiz“) im Titel, sonst im Wunsch, aus dem sie entstanden.
+    func related(to text: String) -> [Creation] {
+        let common: Set = ["eine", "einen", "einer", "mein", "meine", "meinen", "bitte", "neue", "neuen", "musik", "music", "lied", "song", "spotify", "playlist", "werk", "timer", "wecker", "starten", "beginnen"]
+        func words(_ s: String) -> [String] { s.split { !$0.isLetter && !$0.isNumber }.map { Self.plain(String($0)) }.filter { $0.count >= 4 && !common.contains($0) } }
+        let asked = words(text)
+        guard !asked.isEmpty else { return [] }
+        func share(_ a: String, _ b: String, _ n: Int) -> Bool { a.commonPrefix(with: b).count >= min(n, a.count, b.count) }
+        let byTitle = all.filter { c in words(c.title).contains { t in asked.contains { share($0, t, 4) || t.hasSuffix($0) || $0.hasSuffix(t) } } }
+        if !byTitle.isEmpty { return byTitle }
+        return all.filter { c in
+            let nouns = (c.versions.first?.wish ?? "").split(separator: " ").filter { $0.first?.isUppercase == true }.joined(separator: " ")
+            return words(nouns).contains { t in asked.contains { $0.count >= 5 && t.count >= 5 && share($0, t, 5) } }
+        }
     }
     private static func plain(_ s: String) -> String {
         s.lowercased().folding(options: .diacriticInsensitive, locale: nil).filter { $0.isLetter || $0.isNumber }

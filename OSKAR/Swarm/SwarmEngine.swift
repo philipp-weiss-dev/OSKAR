@@ -210,8 +210,26 @@ final class SwarmSignal: @unchecked Sendable {
     func currentFigure(at now: Date = Date()) -> SwarmFigure? {
         if let s = shown, now < s.until { return s.figure }
         if let t = timerBehind, now < t.until { return t.figure }
+        // Im offenen Werk trägt er dessen Form; kurze Zeichen (Haken, Wetter …) gehen vor und lösen sich dorthin auf
+        if let f = workForm, f.kind != .kugel, seat != nil, Prefs.swarmFigures { return .form(f) }
         return nil
     }
+
+    // MARK: Im Werk
+
+    /// Form im offenen Werk (nil = keins offen oder dort kein Platz für ihn).
+    @ObservationIgnored var workForm: SwarmForm?
+    /// Farbton des offenen Werks – überdeckt so lange die Farbe der Persona.
+    @ObservationIgnored var workColor: Persona.RGB?
+    private var sparks: [SwarmSparks.Request] = []
+    /// Funken von einer Fläche zum Schwarm (`inward`) oder von ihm dorthin; gleiches Koordinatensystem wie `canvas`.
+    func spark(_ area: CGRect, inward: Bool, count: Int, delay: Float = 0) {
+        guard sparks.count < 40 else { return }
+        sparks.append(.init(area: area.offsetBy(dx: -canvas.minX, dy: -canvas.minY), inward: inward, count: count, delay: delay))
+    }
+    /// „Bewegung reduzieren“: Beim Bauen stehen die Umrisse still.
+    @ObservationIgnored var calmWork = false
+    func takeSparks() -> [SwarmSparks.Request] { defer { sparks.removeAll() }; return sparks }
 
     // MARK: Platz auf dem Bildschirm
 
@@ -219,11 +237,13 @@ final class SwarmSignal: @unchecked Sendable {
     @ObservationIgnored var canvas = CGRect.zero
     /// Hierhin setzt er sich, solange daneben ein Werk zu sehen ist (nil = mitten im Bild), gleiches Koordinatensystem wie `canvas`.
     @ObservationIgnored var seat: CGRect?
+    /// Anteil der kürzeren Seite seines Platzes, den er einnimmt.
+    @ObservationIgnored var seatFill = 0.34
     /// Mitte (Anteil der Fläche) und Größe, die daraus folgen.
     var seatTarget: SIMD3<Float> {
         guard let r = seat, canvas.width > 20, canvas.height > 20 else { return SIMD3(0.5, 0.5, 1) }
-        let fit = Float(min(r.width, r.height) * 0.34 / (min(canvas.width, canvas.height) * 0.30))
-        return SIMD3(Float((r.midX - canvas.minX) / canvas.width), Float((r.midY - canvas.minY) / canvas.height), max(0.08, min(1, fit)))
+        let fit = Float(min(r.width, r.height) * seatFill / (min(canvas.width, canvas.height) * 0.30))
+        return SIMD3(Float((r.midX - canvas.minX) / canvas.width), Float((r.midY - canvas.minY) / canvas.height), max(0.05, min(1.3, fit)))
     }
 
     // MARK: Gewissheit
@@ -408,12 +428,17 @@ final class SwarmEngine {
     /// Zeit zum Sammeln bzw. Auflösen einer Figur.
     private static let gatherTime: Float = 1.3
     private var figure: SwarmFigure?
+    /// Trupps, die beim Bauen eines Werks an dessen Umrissen arbeiten.
+    private var workshop = SwarmWorkshop()
+    private var building: Bool { if case .outline = figure { true } else { false } }
     /// Beim Zifferblatt: Minute, für die die Zeiger berechnet sind.
     private var figureMinute = 0
     /// Plätze je Partikel (Index wie `particles`): vorherige und aktuelle Figur und wie weit dazwischen überblendet ist.
     private var placesFrom: [SwarmFigure.Point] = []
     private var places: [SwarmFigure.Point] = []
     private var morph: Float = 1
+    /// Welcher Partikel auf Platz k der aktuellen Figur sitzt.
+    private var formOrder: [Int] = []
     /// 0 = Kugel, 1 = Figur (linear; je Punkt etwas versetzt und weich).
     private var gather: Float = 0
     /// Wie weit die Figur steht, für Lichtkern und Glühgröße.
@@ -422,9 +447,17 @@ final class SwarmEngine {
     /// Wo der Schwarm im Bild sitzt (Mitte als Anteil, Größe) – gleitet zum Ziel, statt zu springen.
     private(set) var seat = SIMD3<Float>(0.5, 0.5, 1)
     private var seatSpeed = SIMD3<Float>(repeating: 0)
+    private var seatGoal = SIMD3<Float>(0.5, 0.5, 1)
+    /// Wie fest er an seinem Platz hängt: Auf dem Weg zu einem neuen gleitet er, angekommen bleibt er daran (Scrollen, Atmen).
+    private var seatHold: Float = 4.6
     func stepSeat(dt raw: Double, to goal: SIMD3<Float>) {
-        guard seat != goal else { return }
-        let dt = Float(min(raw, 0.05)), k: Float = 4.6
+        let dt = Float(min(raw, 0.05))
+        let jump = goal - seatGoal
+        if simd_length(SIMD2(jump.x, jump.y)) > 0.09 || abs(jump.z) > 0.25 { seatHold = 4.6 }
+        seatGoal = goal
+        guard seat != goal else { seatHold = 20; return }
+        seatHold = min(20, seatHold + dt * (simd_length(goal - seat) < 0.03 ? 40 : 3))
+        let k = seatHold
         // Gedämpft ohne Überschwingen
         seatSpeed += ((goal - seat) * k * k - seatSpeed * 2 * k) * dt
         seat += seatSpeed * dt
@@ -505,6 +538,8 @@ final class SwarmEngine {
         var baseline = Emotion.Feel()
         /// Figur, zu der sich der Schwarm ordnen soll (nil = Kugel).
         var figure: SwarmFigure?
+        /// Beim Bauen nur Umrisse zeigen, ohne schwirrende Trupps.
+        var calm = false
         var certainty: Float = 1
         var presence = SwarmSignal.Presence()
         /// Drop, Break und Gesang aus dem echten Ton.
@@ -617,18 +652,23 @@ final class SwarmEngine {
         let elapsed = figure?.elapsed(at: cues.now) ?? 0
         let figured = gather > 0 && places.count == particles.count
         // Zuhören und Sprechen: die Kugel um die Figur leuchtet auf, in Ruhe tritt sie zurück
-        let auraBright = 1 - figureAmount * (0.72 - 0.4 * (wL + wS) / total)
+        var auraBright = 1 - figureAmount * (0.72 - 0.4 * (wL + wS) / total)
+        // Zwischen Balken und auf einer Linie wäre die Kugel im Weg
+        if case .form(let f) = figure, f.kind == .balken || f.kind == .linie { auraBright *= 1 - 0.75 * figureAmount }
 
+        // Trupps sind flink: Ihre Punkte müssen dichter dranbleiben
+        let building = building, nimble = building ? max(follow, 1 - exp(-dt * 10)) : follow
         for i in particles.indices {
             let p = particles[i]
             var sum = SIMD3<Float>(repeating: 0)
             var radius: Float = 0
             var bright: Float = 0
-            let gathered: Float = figured && !Self.staysSphere(i) ? Self.stagger(gather, delay: p.seed, spread: 0.35) : 0
+            let gathered: Float = figured && (building || !Self.staysSphere(i)) ? Self.stagger(gather, delay: p.seed, spread: 0.35) : 0
             if gathered > 0.999 {
                 // Punkt steht ganz in der Figur – die Kugelbewegung muss dafür nicht gerechnet werden
                 let (spot, light) = figureSpot(i, p, t, lvl, elapsed)
-                settle(i, to: spot, bright: light, follow, dances: 0)
+                // Beim Umplanen fliegen sie hinüber, statt zu springen
+                settle(i, to: spot, bright: light, building ? min(nimble, 5 * dt / max(0.001, simd_distance(spot, p.rest))) : follow, dances: 0)
                 continue
             }
             func add(_ r: (SIMD3<Float>, Float), _ w: Float) {
@@ -684,6 +724,8 @@ final class SwarmEngine {
             let minute = next == .clock ? Int(cues.now.timeIntervalSinceReferenceDate / 60) : 0
             if next != figure || minute != figureMinute || places.isEmpty { arrange(next, now: cues.now); figureMinute = minute }
         }
+        workshop.calm = cues.calm
+        if building { workshop.step(dt) } else if !workshop.isEmpty { workshop.clear() }
         let goal: Float = cues.figure == nil ? 0 : 1
         let stride = dt / Self.gatherTime
         gather += max(-stride, min(stride, goal - gather))
@@ -693,8 +735,26 @@ final class SwarmEngine {
 
     /// Plätze der neuen Figur verteilen – einmal beim Wechsel, nicht pro Bild.
     private func arrange(_ next: SwarmFigure, now: Date) {
+        // Nur der Wert hat sich geändert: Jeder Punkt behält seinen Platz in der Form und gleitet mit
+        if case .form(let a) = figure, case .form(let b) = next, a.continues(b), places.count == particles.count, !formOrder.isEmpty {
+            let spots = next.points(count: formOrder.count, now: now)
+            for (k, i) in formOrder.enumerated() { places[i] = spots[k] }
+            figure = next
+            return
+        }
+        if case .outline(let parts) = next {
+            workshop.plan(parts, count: particles.count)
+            // Die Plätze rechnet die Werkstatt je Bild
+            if !building || places.count != particles.count { places = [SwarmFigure.Point](repeating: .init(pos: .zero), count: particles.count) }
+            placesFrom = places
+            morph = 1
+            figure = next
+            return
+        }
         let old = figure?.elapsed(at: now) ?? 0
         let hadPlaces = gather > 0 && places.count == particles.count
+        // Aus der Werkstatt heraus: von dort, wo jeder Punkt gerade ist
+        if hadPlaces, building { places = particles.map { .init(pos: SIMD2(simd_dot($0.pos, toWorld.x), simd_dot($0.pos, toWorld.y)), bright: $0.brightness) }; morph = 1 }
         // Jetziger Stand der alten Figur als Ausgangspunkt
         let before = hadPlaces ? particles.indices.map { blendedPlace($0, elapsed: old) } : []
         let members = particles.indices.filter { !Self.staysSphere($0) }
@@ -702,7 +762,8 @@ final class SwarmEngine {
         let seen = members.map { SIMD2(simd_dot(particles[$0].pos, toWorld.x), simd_dot(particles[$0].pos, toWorld.y)) }
         let order = SwarmFigure.assign(seen, to: spots.map(\.pos))
         var fresh = [SwarmFigure.Point](repeating: .init(pos: .zero), count: particles.count)
-        for (k, i) in members.enumerated() { fresh[i] = spots[order[k]] }
+        formOrder = [Int](repeating: 0, count: members.count)
+        for (k, i) in members.enumerated() { fresh[i] = spots[order[k]]; formOrder[order[k]] = i }
         placesFrom = hadPlaces ? before : fresh
         places = fresh
         morph = hadPlaces ? 0 : 1
@@ -720,12 +781,19 @@ final class SwarmEngine {
 
     /// Wo ein Punkt der Figur gerade ist: atmet minimal, hebt sich mit der Stimme und wellt sich leicht beim Sprechen.
     private func figureSpot(_ i: Int, _ p: Particle, _ t: Float, _ lvl: Float, _ elapsed: Float) -> (SIMD3<Float>, Float) {
+        if building {
+            let (v, b) = workshop.spot(i, seed: p.seed)
+            let depth = 0.05 * sin(t * 0.7 + p.seed * 30)
+            return (toWorld.x * (v.x * 1.05) + toWorld.y * (v.y * 1.05) + toWorld.z * depth, 0.95 * b * (1 + 0.35 * lvl) * (1 + glowBoost) * feel.bright)
+        }
         let place = blendedPlace(i, elapsed: elapsed)
         let ripple = 1 + 0.035 * lvl * sin(simd_length(place.pos) * 8 - t * 6)
-        // Der Umriss eines Werks muss genau auf dessen Kanten liegen – er atmet nicht mit
-        var onEdge = false
-        if case .outline = figure { onEdge = true }
-        var v = place.pos * (onEdge ? 1.05 : 1.05 * ripple * bodyScaleFactor)
+        // Die Form im Werk muss genau auf ihrer Linie liegen – sie atmet nicht mit
+        var onEdge = false, size: Float = 1.05
+        // Nur ihre Oberfläche ist in Bewegung
+        if case .form = figure { onEdge = true; size = 1 }
+        var v = place.pos * (onEdge ? size : 1.05 * ripple * bodyScaleFactor)
+        if places[i].arc == SwarmForm.afloat { v.y += 0.03 * sin(v.x * 4.2 + t * 1.5) + 0.016 * sin(v.x * 7 - t * 2.1) }
         v.x += 0.007 * sin(t * 1.1 + p.seed * 40)
         v.y += 0.007 * sin(t * 0.9 + p.seed * 70) + (onEdge ? 0 : bodyY.x + laughOffset)
         let depth = 0.05 * sin(t * 0.7 + p.seed * 30)

@@ -102,12 +102,12 @@ enum ToolBox {
                            "open": bool("Optional: false, wenn die Datei nicht geöffnet werden soll")], required: ["name", "content"]))
         #endif
         tools.append(tool("creation", CreationTool.description,
-                          ["action": str("make, change, enter, read, open, close, undo, redo oder list"),
+                          ["action": str("make, change, enter, read, open, start, stop, close, undo, redo oder list"),
                            "steps": ["type": "array", "description": "Bei enter: Schritte in Reihenfolge. nr = Nummer des Bedienelements; value = Inhalt für ein Feld, eine Auswahl oder ein Häkchen (an/aus), bei Knöpfen weglassen",
                                      "items": ["type": "object", "properties": ["nr": int("Nummer"), "value": str("Inhalt")], "required": ["nr"]]],
                            "wish": str("Bei make/change: der Wunsch, vollständig und in den Worten des Nutzers, samt allem, was im Gespräch dazu gesagt wurde"),
                            "facts": str("Optional bei make/change: Angaben, die hinein sollen (Termine, Zahlen, Rechercheergebnis), als Text"),
-                           "name": str("Bei open: Name des Werks")], required: ["action"]))
+                           "name": str("Bei open und start: Name des Werks")], required: ["action"]))
         #if os(macOS)
         tools.append(tool("situation_reminder", "Erinnerung, die nicht zu einer Uhrzeit, sondern in einer Situation am Mac kommt: wenn eine App vorne ist (optional mit Wörtern im Fenstertitel, z. B. Termius + „InvoiceFlow“ für einen Server, Safari + „Amazon“ für eine Website), wenn ein Termin beginnt (Wörter aus Titel/Ort, z. B. ein Name), im WLAN X, oder wenn der Nutzer wieder am Mac ist. Für „wenn ich das nächste Mal …“, „sobald ich …“, „wenn ich wieder …“. Mit Uhrzeit → create_reminder. 'list' zeigt alle, 'delete' löscht eine.",
                           ["action": str("create (Standard), list oder delete"),
@@ -455,7 +455,7 @@ enum ToolBox {
                  FileMaker.newTurn()
                  #endif
                  previousRequest = oldValue; observedApps = []; lastActedApp = nil; taskResult = nil; declinedThisTurn = false; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
-                 webContent = nil; createdFile = false; CreationTool.entered = false; windowReadFailures = 0; screenshotAfterClick = false }
+                 webContent = nil; createdFile = false; CreationTool.entered = false; CreationTool.acted = false; windowReadFailures = 0; screenshotAfterClick = false }
     }
     static var previousRequest = ""
     /// In dieser Anfrage per browser search/open/read gelesene Seite (Titel) – Informationsfragen werden daraus beantwortet.
@@ -981,7 +981,7 @@ enum ToolBox {
             case "creation":
                 let made = await CreationTool.run(input)
                 // Wirklich etwas getan: „ist eingetragen“ ist dann keine erfundene Behauptung und braucht keine Prüfung am Mac
-                if !made.isError, ["make", "change", "enter"].contains(input["action"]?.string ?? "") { createdFile = true }
+                if !made.isError, ["make", "change", "enter", "start", "stop"].contains(input["action"]?.string ?? "") { createdFile = true }
                 return made
             #if os(macOS)
             case "rewind":

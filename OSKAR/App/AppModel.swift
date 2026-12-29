@@ -1045,7 +1045,7 @@ final class AppModel {
         case "send_message": return "Gesendet."
         case "phone_call": return "Ich rufe an."
         case "create_file": return "Die Datei ist fertig."
-        case "creation": return ["make": "Hier ist es.", "change": "Ist geändert.", "enter": "Ist eingetragen.", "close": "Ist weg.", "undo": "Ist wieder wie vorher."][action] ?? "Bitte."
+        case "creation": return ["make": "Hier ist es.", "change": "Ist geändert.", "enter": "Ist eingetragen.", "start": "Läuft.", "stop": "Ist angehalten.", "close": "Ist weg.", "undo": "Ist wieder wie vorher."][action] ?? "Bitte."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
         case "forget_fact": return "Vergessen."
         case "navigate": return "Navigation gestartet."
@@ -1699,9 +1699,11 @@ final class AppModel {
         case .redo: input = ["action": "redo"]
         }
         guard case .make(let wish) = cmd else {
+        case .start(let name): input = ["action": "start", "name": .string(name)]
             var out = ToolOutput.text("")
             await ToolBox.report("creation", input) { out = await CreationTool.run(input); return out }
-            let reply = (out.content.string ?? "").replacingOccurrences(of: "Fehler: ", with: "")
+            // Nur der erste Satz ist für den Nutzer, danach folgt der Inhalt fürs Modell
+            let reply = String((out.content.string ?? "").replacingOccurrences(of: "Fehler: ", with: "").prefix { $0 != "\n" })
             lines.append(.init(role: .oskar, text: reply))
             // Was man sieht, muss er nicht auch noch sagen – nur, wenn etwas nicht ging
             if speak, out.isError { await SpeechOutput.shared.speak(reply) }
