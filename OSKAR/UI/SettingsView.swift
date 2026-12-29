@@ -122,6 +122,14 @@ struct SettingsView: View {
 
                 WakeWordSection()
 
+                Section {
+                    NavigationLink {
+                        KnownVoicesView()
+                    } label: {
+                        settingsRow("Bekannte Stimmen", detail: KnownVoicesView.summary, symbol: "person.and.background.dotted")
+                    }
+                }
+
                 ExperienceSection()
 
                 Section {

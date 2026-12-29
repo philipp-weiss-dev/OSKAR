@@ -6,11 +6,10 @@ import Foundation
 enum TurnTiming {
     // MARK: Reaktionszeit
 
-    /// Letzte Änderung der Erkennung = ungefähr das Ende der letzten Silbe.
+    /// Ende der letzten hörbaren Silbe.
     private static var lastSpeech: Date?
     private static var endpoint: Date?
     private static var firstToken: Date?
-    private static var turnOpen = false
     /// Sprechende → erster Ton der letzten Runden (Sekunden).
     private(set) static var recent: [Double] = []
 
@@ -23,23 +22,17 @@ enum TurnTiming {
         return String(format: "Ø %.1f s bis zum ersten Ton (beste %.1f s, %d Runden)", avg, best, recent.count)
     }
 
-    /// Die Erkennung hat neuen Text geliefert.
-    static func userSpoke(_ text: String) {
-        let now = Date()
-        if let last = lastSpeech, turnOpen {
-            let gap = now.timeIntervalSince(last)
-            if gap > 0.25 && gap < 3 { notePause(gap) }
-        }
-        lastSpeech = now
-        turnOpen = true
-        noteWords(text, at: now)
+    /// Die Erkennung hat neuen Text geliefert. `began`: Beginn der ersten Silbe.
+    static func userSpoke(_ text: String, began: Date) {
+        if utteranceStart == nil { utteranceStart = began }
+        utteranceWords = text.split(whereSeparator: { $0.isWhitespace }).count
     }
 
-    /// Zuhören ist beendet – jetzt läuft die Uhr bis zum ersten Ton.
-    static func turnEnded() {
+    /// Zuhören ist beendet – jetzt läuft die Uhr bis zum ersten Ton. `speechEnd`: Ende der letzten Silbe.
+    static func turnEnded(speechEnd: Date) {
+        lastSpeech = speechEnd
         endpoint = Date()
         firstToken = nil
-        turnOpen = false
         finishUtterance()
     }
 
@@ -65,12 +58,14 @@ enum TurnTiming {
     // MARK: Pausen des Nutzers
 
     /// Pausen mitten im Redezug (Sekunden) – wer länger nachdenkt, bekommt mehr Zeit, bevor OSKAR einsetzt.
-    private static var pauses: [Double] = UserDefaults.standard.array(forKey: "turn.pauses") as? [Double] ?? []
+    /// (Neuer Schlüssel: Früher waren es Abstände zwischen Textschüben, keine echten Pausen.)
+    private static var pauses: [Double] = UserDefaults.standard.array(forKey: "turn.voicePauses") as? [Double] ?? []
 
-    private static func notePause(_ gap: Double) {
+    static func notePause(_ gap: Double) {
+        guard gap > 0.25, gap < 3 else { return }
         pauses.append(gap)
         if pauses.count > 40 { pauses.removeFirst(pauses.count - 40) }
-        UserDefaults.standard.set(pauses, forKey: "turn.pauses")
+        UserDefaults.standard.set(pauses, forKey: "turn.voicePauses")
     }
 
     /// Typische längere Denkpause des Nutzers (80. Perzentil), nil solange zu wenig gemessen.
@@ -86,11 +81,6 @@ enum TurnTiming {
     private static var utteranceWords = 0
     /// Gemessenes Sprechtempo des Nutzers (Wörter pro Sekunde), geglättet.
     private static var userRate: Double = UserDefaults.standard.object(forKey: "turn.rate") as? Double ?? 0
-
-    private static func noteWords(_ text: String, at now: Date) {
-        if utteranceStart == nil { utteranceStart = now }
-        utteranceWords = text.split(whereSeparator: { $0.isWhitespace }).count
-    }
 
     // MARK: Lautstärke des Nutzers (für leises Mitgehen: flüstert er, wird OSKAR leiser)
     private static var loudSum: Double = 0, loudCount = 0
@@ -134,8 +124,7 @@ enum TurnTiming {
         guard let start = utteranceStart, let end = lastSpeech, utteranceWords >= 6 else { return }
         let seconds = end.timeIntervalSince(start)
         guard seconds > 1.5 else { return }
-        // Erste Erkennung kommt erst nach dem ersten Wort – grob ausgleichen
-        let rate = Double(utteranceWords) / (seconds + 0.4)
+        let rate = Double(utteranceWords) / seconds
         guard rate > 0.8, rate < 6 else { return }
         lastRate = rate
         userRate = userRate == 0 ? rate : userRate * 0.8 + rate * 0.2

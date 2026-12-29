@@ -40,6 +40,10 @@ final class WakeWord {
     @ObservationIgnored private var lastText = Date()
     @ObservationIgnored private var triggeredAt: Date?
     @ObservationIgnored private var retryAt = Date.distantPast
+    /// Prüft gerade, ob eine bekannte Stimme gerufen hat.
+    @ObservationIgnored private var checking = false
+    /// Mikrofon wird anderswo gebraucht (Stimme anlernen).
+    @ObservationIgnored var blocked = false
 
     private init() {}
 
@@ -68,7 +72,7 @@ final class WakeWord {
         #if os(iOS)
         guard UIApplication.shared.applicationState != .background else { return false }
         #endif
-        return isAllowed()
+        return !blocked && isAllowed()
     }
 
     private func tick() async {
@@ -156,7 +160,29 @@ final class WakeWord {
     }
 
     private func wakeUp() {
-        guard triggeredAt == nil, engine != nil, mayListen else { return }
+        guard triggeredAt == nil, !checking, engine != nil, mayListen else { return }
+        // Nur bekannte Stimmen: erst prüfen, wer da ruft (einen klingelnden Wecker darf jeder ausmachen)
+        guard KnownVoices.shared.mode == .only, !Self.alarmRings else { return trigger() }
+        checking = true
+        let heard = session
+        Task {
+            let admitted = await KnownVoices.shared.admitsCall(tape.buffers)
+            checking = false
+            guard session === heard, engine != nil, mayListen else { return }
+            if admitted { trigger() } else { await renewSession() }
+        }
+    }
+
+    private static var alarmRings: Bool {
+        #if os(macOS)
+        return MacAlarms.shared.isRinging
+        #else
+        return false
+        #endif
+    }
+
+    private func trigger() {
+        guard triggeredAt == nil else { return }
         triggeredAt = Date()
         tape.keepAll()
         onWake()
@@ -208,11 +234,17 @@ final class WakeWord {
 
     /// Was nach „Hey Oskar“ kommt – nil, solange die Anrede (noch) nicht im Text steht.
     static func command(in text: String) -> String? {
+        guard let start = commandStart(in: text) else { return nil }
+        let rest = text[start...]
+        return rest.prefix(1).uppercased() + rest.dropFirst()
+    }
+
+    /// Wo der Satz nach der Anrede beginnt.
+    static func commandStart(in text: String) -> String.Index? {
         // Die genauere Erkennung verschluckt manchmal das „Hey“ – dann zählt der Name allein
         guard let r = text.range(of: call, options: [.regularExpression, .caseInsensitive])
                 ?? text.range(of: name, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        let rest = text[r.upperBound...].drop { !$0.isLetter && !$0.isNumber }
-        return rest.prefix(1).uppercased() + rest.dropFirst()
+        return text[r.upperBound...].firstIndex { $0.isLetter || $0.isNumber } ?? text.endIndex
     }
 
     /// Die letzten Sekunden Ton (nur im Arbeitsspeicher), vom Audio-Thread beschrieben.

@@ -13,6 +13,7 @@ es gelten jeweils deren eigene Lizenzen.
 |---|---|---|
 | sherpa-onnx | https://github.com/k2-fsa/sherpa-onnx | Apache-2.0 |
 | Piper-Stimme „Thorsten“ (de_DE, high) | https://github.com/thorstenMueller/Thorsten-Voice | CC0-1.0 |
+| WeSpeaker ResNet34-LM (Stimmerkennung, auf VoxCeleb trainiert) | https://github.com/wenet-e2e/wespeaker | CC BY 4.0 (Gewichte), Apache-2.0 (Code) |
 | Auto-AVSR (Code) | https://github.com/mpc001/auto_avsr | Apache-2.0 |
 | Auto-AVSR (Gewichte, LRS3) | trainiert auf dem LRS3-Datensatz | nur Forschung / nicht-kommerziell |
 | MultiVSR | https://github.com/Sindhu-Hegde/multivsr | keine Lizenz angegeben – nur privat |

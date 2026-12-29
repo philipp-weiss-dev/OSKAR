@@ -59,6 +59,10 @@ final class AnalyzerSession {
     private var finalized = ""
     private var volatile = ""
     var text: String { (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Dieselben Wörter mit Zeiten (Sekunden ab dem ersten Ton) – nur mit `timed`, zum Zuordnen der Stimmen.
+    var words: [SpeakerTimeline.Word] { finalWords + volatileWords }
+    private var finalWords: [SpeakerTimeline.Word] = []
+    private var volatileWords: [SpeakerTimeline.Word] = []
     /// Sicherheit der Erkennung (gewichtet nach Zeichen): (fertige Ergebnisse) + (laufendes Ergebnis).
     private var confFinal = (sum: 0.0, chars: 0)
     private var confVolatile = (sum: 0.0, chars: 0)
@@ -78,17 +82,30 @@ final class AnalyzerSession {
         return (sum, chars)
     }
 
+    private static func words(_ t: AttributedString, after last: Double) -> [SpeakerTimeline.Word] {
+        var out: [SpeakerTimeline.Word] = [], last = last
+        for run in t.runs {
+            let range = run[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self]
+            let start = range?.start.seconds ?? last, end = range?.end.seconds ?? last
+            out.append(.init(text: String(t[run.range].characters), start: start, end: end))
+            last = end
+        }
+        return out
+    }
+
     private static var downloading = false
 
     /// Liefert eine Sitzung, wenn Gerät und Sprache unterstützt werden und das Sprachmodell installiert ist.
     /// Fehlt das Modell, startet der Download im Hintergrund und es gibt `nil` (dieses Mal greift der alte Erkenner).
     /// `fast`: Zwischenergebnisse sofort statt nach mehreren Sekunden (etwas ungenauer) – fürs Telefonat, wo jede Pause zählt.
-    static func make(language: String, fast: Bool = false) async -> AnalyzerSession? {
+    /// `timed`: zusätzlich Zeiten je Wort (`words`).
+    static func make(language: String, fast: Bool = false, timed: Bool = false) async -> AnalyzerSession? {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language))
         else { return nil }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                            reportingOptions: fast ? [.volatileResults, .fastResults] : [.volatileResults], attributeOptions: [.transcriptionConfidence])
+                                            reportingOptions: fast ? [.volatileResults, .fastResults] : [.volatileResults],
+                                            attributeOptions: timed ? [.transcriptionConfidence, .audioTimeRange] : [.transcriptionConfidence])
         switch await AssetInventory.status(forModules: [transcriber]) {
         case .installed:
             break
@@ -99,7 +116,7 @@ final class AnalyzerSession {
             return nil
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { return nil }
-        return AnalyzerSession(transcriber: transcriber, format: format, language: language)
+        return AnalyzerSession(transcriber: transcriber, format: format, language: language, timed: timed)
     }
 
     private static func download(for transcriber: SpeechTranscriber) {
@@ -119,8 +136,11 @@ final class AnalyzerSession {
         }
     }
 
-    private init(transcriber: SpeechTranscriber, format: AVAudioFormat, language: String) {
+    private let timed: Bool
+
+    private init(transcriber: SpeechTranscriber, format: AVAudioFormat, language: String, timed: Bool) {
         self.language = language
+        self.timed = timed
         self.transcriber = transcriber
         self.analyzer = SpeechAnalyzer(modules: [transcriber])
         let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
@@ -128,8 +148,21 @@ final class AnalyzerSession {
         self.feeder = Feeder(input: input, target: format)
     }
 
-    /// Alles bisher Gehörte sofort fertig auswerten, ohne die Sitzung zu beenden.
-    func flush() async { try? await analyzer.finalize(through: nil) }
+    /// Nach `flush` erfindet das Modell aus Rauschen oder Musik gern ein „you“ – solche Stücke fallen weg,
+    /// auf Englisch nur, wenn seither keine Stimme zu hören war.
+    var quietSinceFlush: (() -> Bool)?
+    private var flushed = false
+
+    /// Alles bisher Gehörte sofort fertig auswerten, ohne die Sitzung zu beenden. Zerlegt den Satz an dieser Stelle,
+    /// kostet also Genauigkeit – für den endgültigen Text besser eine zweite Sitzung ohne `flush` mitlaufen lassen.
+    func flush() async {
+        try? await analyzer.finalize(through: nil)
+        flushed = true
+    }
+
+    private static func isInvented(_ piece: String) -> Bool {
+        piece.lowercased().components(separatedBy: CharacterSet.letters.inverted).allSatisfy { ["", "you", "thank"].contains($0) }
+    }
 
     /// Startet Ergebnis-Empfang und Analyse im Hintergrund; Fehler kommen über `onError`.
     func start() {
@@ -137,15 +170,23 @@ final class AnalyzerSession {
             do {
                 for try await result in transcriber.results {
                     guard let self else { return }
-                    let piece = String(result.text.characters)
+                    var piece = String(result.text.characters)
+                    if self.flushed, Self.isInvented(piece), !self.language.hasPrefix("en") || self.quietSinceFlush?() == true { continue }
+                    // Nach dem Zerlegen fehlt das Leerzeichen zwischen den Stücken
+                    if self.flushed, let a = self.finalized.last, !a.isWhitespace, let b = piece.first, b.isLetter || b.isNumber { piece = " " + piece }
                     let sc = Self.score(result.text)
+                    var words = self.timed ? Self.words(result.text, after: self.finalWords.last?.end ?? 0) : []
+                    if piece.first == " ", let w = words.first, w.text.first != " " { words[0].text = " " + w.text }
                     if result.isFinal {
+                        self.finalWords += words
+                        self.volatileWords = []
                         self.finalized += piece
                         self.volatile = ""
                         self.confFinal = (self.confFinal.sum + sc.sum, self.confFinal.chars + sc.chars)
                         self.confVolatile = (0, 0)
                     } else {
                         self.volatile = piece
+                        self.volatileWords = words
                         self.confVolatile = sc
                     }
                     self.onText?(self.text)
@@ -160,17 +201,27 @@ final class AnalyzerSession {
         }
     }
 
-    /// Beendet die Eingabe, wartet (höchstens 2 s) auf das endgültige Ergebnis und liefert den Text.
-    func finish() async -> String {
+    /// Hing die Auswertung beim Beenden? Dann ist `text` womöglich unvollständig.
+    private(set) var timedOut = false
+
+    /// Beendet die Eingabe, wartet (höchstens `limit` Sekunden) auf das endgültige Ergebnis und liefert den Text.
+    func finish(limit: Double = 2) async -> String {
         feeder.finish()
         let analyzer = analyzer
-        let watchdog = Task {
-            try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { await analyzer.cancelAndFinishNow() }
+        var done = false
+        Task {
+            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+            await resultsTask?.value
+            done = true
         }
-        try? await analyzer.finalizeAndFinishThroughEndOfInput()
-        watchdog.cancel()
-        await resultsTask?.value
+        // Nicht auf den Abbruch selbst warten: Hängt die Auswertung, hängt er mit
+        let deadline = Date().addingTimeInterval(limit)
+        while !done, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        if !done {
+            timedOut = true
+            resultsTask?.cancel()
+            Task { await analyzer.cancelAndFinishNow() }
+        }
         onText = nil
         onError = nil
         return text

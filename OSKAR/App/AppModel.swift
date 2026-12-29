@@ -218,6 +218,10 @@ final class AppModel {
         #endif
         // Diagnose: „-oskarTestWake a.aiff,b.aiff“ → „Hey Oskar“ an Dateien prüfen
         if let files = UserDefaults.standard.string(forKey: "oskarTestWake") { Task { await WakeWord.selfTest(files) } }
+        #if DEBUG
+        // Diagnose: „-oskarTestVoices bekannt.wav,gemisch.wav“ → Stimmfilter an Dateien prüfen
+        if let files = UserDefaults.standard.string(forKey: "oskarTestVoices") { Task { await VoiceGate.selfTest(files) } }
+        #endif
         // Diagnose: „-oskarTestListen 1“ → einmal zuhören (Pegel im Protokoll)
         if UserDefaults.standard.string(forKey: "oskarTestListen") != nil {
             Task { try? await Task.sleep(for: .seconds(2)); listenOnce() }
@@ -447,6 +451,7 @@ final class AppModel {
 
     /// „Hey Oskar“ (Einstellungen): im Leerlauf auf die Anrede warten, dann zuhören wie nach dem Antippen.
     private func startWakeWord() {
+        KnownVoices.shared.prepare()
         WakeWord.shared.start(
             isAllowed: { [weak self] in
                 guard let self, !self.voiceMode, self.isFree || (self.alarmRinging && !self.isListening && !self.isBusy) else { return false }
@@ -1694,12 +1699,12 @@ final class AppModel {
         case .list: showCreations = true; return ""
         case .make(let wish): input = ["action": "make", "wish": .string(wish)]
         case .open(let name): input = ["action": "open", "name": .string(name)]
+        case .start(let name): input = ["action": "start", "name": .string(name)]
         case .close: input = ["action": "close"]
         case .undo: input = ["action": "undo"]
         case .redo: input = ["action": "redo"]
         }
         guard case .make(let wish) = cmd else {
-        case .start(let name): input = ["action": "start", "name": .string(name)]
             var out = ToolOutput.text("")
             await ToolBox.report("creation", input) { out = await CreationTool.run(input); return out }
             // Nur der erste Satz ist für den Nutzer, danach folgt der Inhalt fürs Modell
@@ -1985,6 +1990,12 @@ final class AppModel {
                 defer { isListening = false; hearing = false }
                 let heard = try await SpeechInput.shared.listen(language: listenLanguage, afterWakeWord: afterWakeWord)
                 hearing = false
+                // Nur bekannte Stimmen: sagen, warum nichts passiert – außer der Fernseher hat „Hey Oskar“ gerufen
+                if heard.isEmpty, SpeechInput.shared.ignoredOthers {
+                    partial = ""
+                    if !afterWakeWord { lines.append(.init(role: .system, text: "Nicht beantwortet – das war keine bekannte Stimme.")) }
+                    return
+                }
                 #if os(macOS)
                 // Stimme erzeugt keine Eingabe – wer redet, während man weg ist, muss sich vor der Kamera ausweisen.
                 // isListening bleibt bis dahin an, damit ein zweites Antippen keine parallele Runde startet.
@@ -2036,7 +2047,8 @@ final class AppModel {
         }
         // Full-Duplex über Haru statt Hören-Antworten-Schleife (nicht bei Simulationen – die brauchen die Rolle –
         // und nicht beim Mitschauen, dessen Fragen über `send` laufen)
-        if Prefs.haruEnabled, simulation == nil, !CopilotSession.shared.active {
+        // Haru bekommt den Ton direkt und kann Stimmen nicht unterscheiden – bei „nur bekannte Stimmen“ also ohne Haru.
+        if Prefs.haruEnabled, simulation == nil, !CopilotSession.shared.active, KnownVoices.shared.mode != .only {
             voiceMode = true
             startHaru()
             return

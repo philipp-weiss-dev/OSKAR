@@ -38,7 +38,7 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 | Bereich | Was OSKAR kann |
 |---|---|
 | **Drei Gehirne** | Apple Intelligence (auf dem Gerät, offline; am Mac wahlweise Qwen3.5 4B), KIT KI-Toolbox (OpenAI-kompatibel) und Claude. „Automatisch“ probiert lokal → KIT → Claude und springt bei Ausfall weiter. Alle teilen dieselben Werkzeuge. |
-| **Stimme** | Spracherkennung auf dem Gerät, auf Wunsch freihändig mit „Hey Oskar“ (Einstellungen → Zuhören per Sprache, ab macOS/iOS 26); Antworten mit der Offline-Stimme **Thorsten** (Piper via sherpa-onnx) oder Apple-Stimmen. Satzweises Streaming, Aussprache-Wörterbuch mit Lautschrift (`[IPA]`), korrekte Daten, Uhrzeiten und Abkürzungen. Spricht weiter, wenn er eine andere App öffnet. |
+| **Stimme** | Spracherkennung auf dem Gerät, auf Wunsch freihändig mit „Hey Oskar“ (Einstellungen → Zuhören per Sprache, ab macOS/iOS 26). Mit angelernten **bekannten Stimmen** blendet OSKAR andere Stimmen aus und hört auf Wunsch nur auf diese. Antworten mit der Offline-Stimme **Thorsten** (Piper via sherpa-onnx) oder Apple-Stimmen. Satzweises Streaming, Aussprache-Wörterbuch mit Lautschrift (`[IPA]`), korrekte Daten, Uhrzeiten und Abkürzungen. Spricht weiter, wenn er eine andere App öffnet. |
 | **Schwarm** | 3D-Partikelschwarm als Gesicht: reagiert auf Zuhören, Denken, Sprechen, Emotionen – und auf Musik (Stimmungsmix der Emotionen, im Takt des Songs). |
 | **Werke** | Auf Zuruf baut OSKAR Mini-Apps und Bilder zum Anfassen („Bau mir eine App, um die Urlaubskosten aufzuteilen“): Der Schwarm skizziert erst Aufbauten, zieht dann in kleinen Trupps die Teile des Entwurfs und bleibt danach Teil des Werks: Er sitzt darin und zeigt dessen wichtigsten Wert als Ring, Füllstand, Balken, Linie oder Kugel. Jedes Werk bekommt Aufbau und Farbton passend zur Sache. OSKAR probiert es selbst aus, prüft Kontrast, Größen, Beschriftung, Tastaturbedienung und die schmale Ansicht, repariert Fehler und stellt es vor. Änderungen per Sprache, jede rückgängig zu machen; Werke und ihre Daten bleiben gespeichert. Sie laufen abgeschottet, ohne Internet und ohne Zugriff auf Dateien. Braucht KIT oder Claude. |
 | **Morning Briefing** | Mehrere Wecker und Timer – auf iPhone und iPad über AlarmKit, auf dem Mac klingelt OSKAR selbst (Uhrzeit, Datum, Wiederholung, Klingelton pro Runde). Danach erzählt OSKAR Termine („in 40 Minuten“), wann du losmusst, Wetter mit Kleidungstipp, Erinnerungen – mit Faktenprüfung gegen Halluzinationen – und startet Musik (passend zum Tag oder fester Song/Playlist). |
@@ -80,6 +80,7 @@ Große Modelle und Fremdcode liegen nicht im Repository (`Vendor/`, `OSKAR/Resou
 | Stimme Thorsten + sherpa-onnx | `./Tools/fetch-thorsten.sh` | CC0 / Apache-2.0 |
 | Englisches Lippenlesen (Auto-AVSR, auf dem Gerät) | Siehe [Tools/avsr](Tools/avsr/README.md) – erzeugt die Core-ML-Modelle, Xcode bündelt sie automatisch | Code Apache-2.0, Gewichte auf LRS3 trainiert → **nur Forschung/privat** |
 | Deutsches Lippenlesen (MultiVSR, auf dem Mac) | Siehe [Tools/lipserver](Tools/lipserver/server.py) | ohne Lizenz veröffentlicht → **nur privat** |
+| Bekannte Stimmen (WeSpeaker ResNet34-LM, über sherpa-onnx) | `./Tools/fetch-speaker-id.sh` (~27 MB, nach `fetch-thorsten.sh`) | Code Apache-2.0, Gewichte CC BY 4.0 (auf VoxCeleb trainiert) |
 | Spotify | Client-ID von developer.spotify.com in den Einstellungen | – |
 
 Ohne diese Komponenten baut und läuft die App; die jeweilige Funktion ist dann ausgeblendet bzw. als „fehlt“ markiert.
@@ -107,6 +108,7 @@ Tools/          Skripte: Stimme laden, Wecktöne, App-Icon, Lippenlese-Server, M
 
 - API-Schlüssel und Zugangsdaten liegen ausschließlich im **Schlüsselbund** des Geräts – nie im Code oder in den Einstellungen.
 - Spracherkennung, Thorsten, Lippenlesen auf dem Gerät und Apple Intelligence laufen **offline**.
+- Für **bekannte Stimmen** speichert OSKAR nur einen Stimmabdruck auf dem Gerät, keine Aufnahme; er ist nicht Teil des Profil-Exports. „Nur auf bekannte Stimmen hören“ ist kein Schloss: Eine Aufnahme oder gute Nachahmung kann durchkommen.
 - Anfragen an KIT oder Claude gehen nur an den jeweils gewählten Dienst.
 - Sicherheitsprobleme bitte vertraulich melden: siehe [SECURITY.md](SECURITY.md).
 

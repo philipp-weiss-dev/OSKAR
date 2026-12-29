@@ -9,6 +9,8 @@ OSKAR/Resources/LipReading/
 OSKAR/Resources/LipReadingMac/
 # Gesichtserkennung SFace (erzeugt mit Tools/faceid/convert.py)
 OSKAR/Resources/FaceID/
+# Stimmerkennung WeSpeaker (lädt Tools/fetch-speaker-id.sh)
+OSKAR/Resources/SpeakerID/
 
 # Werkzeuge
 .build/
