@@ -262,7 +262,7 @@ struct SettingsView: View {
                     if !spotifyMessage.isEmpty { Text(spotifyMessage).font(.footnote).foregroundStyle(.secondary) }
                     Toggle("Schwarm bewegt sich zur Song-Stimmung", isOn: $musicVisualizer)
                 } header: { Text("Spotify") } footer: {
-                    Text("Für automatisches Abspielen (Spotify Premium): auf developer.spotify.com eine App anlegen, als Redirect-URI \(SpotifyAuth.redirectURI) eintragen, „Web API“ aktivieren, Client-ID hier einfügen und anmelden. Für die Song-Stimmung fragt OSKAR das eingestellte Modell einmal pro Song nach Titel und Interpret.")
+                    Text("Für automatisches Abspielen (Spotify Premium): auf developer.spotify.com eine App anlegen, als Redirect-URI \(SpotifyAuth.redirectURI) eintragen, „Web API“ aktivieren, Client-ID hier einfügen und anmelden. Damit OSKAR auch deine eigenen Playlists findet, melde dich nach dem Update einmal ab und wieder an. Für die Song-Stimmung fragt OSKAR das eingestellte Modell einmal pro Song nach Titel und Interpret.")
                 }
 
                 #if os(macOS)

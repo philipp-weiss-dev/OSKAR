@@ -38,7 +38,7 @@ enum ToolBox {
             tool("get_travel_time", "Geschätzte Autofahrzeit in Minuten vom aktuellen Standort zu einer Adresse.",
                  ["destination": str("Adresse oder Ortsname")], required: ["destination"]),
             tool("play_music", "Spielt einen Song, Künstler oder eine Playlist in der Spotify-App ab. Jeder Aufruf ersetzt die laufende Musik – mehrere Songs nacheinander deshalb in EINEM Aufruf, mit „;“ getrennt.",
-                 ["query": str("Suchbegriff, z. B. 'Last Christmas Wham!'. Mehrere nacheinander: 'Poker Face Lady Gaga; Perfect Ed Sheeran'")], required: ["query"]),
+                 ["query": str("Suchbegriff, z. B. 'Last Christmas Wham!'. Mehrere nacheinander: 'Poker Face Lady Gaga; Perfect Ed Sheeran'. Bei einer Playlist immer 'Playlist' vor den Namen setzen, bei eigenen 'meine Playlist', z. B. 'meine Playlist Sommer'; heißt sie selbst Playlist: 'Playlist Playlist'. Irgendetwas von einem Künstler: 'Musik von P!nk'")], required: ["query"]),
             tool("music_control", "Steuert die laufende Spotify-Wiedergabe: pausieren, fortsetzen, nächster/vorheriger Song, Lautstärke.",
                  ["action": str("Eins von: pause, resume, next, previous, volume"),
                   "volume": num("Nur bei action=volume: Lautstärke 0–100")], required: ["action"]),
@@ -624,10 +624,20 @@ enum ToolBox {
     /// Bestätigter, schlichter Erfolg am Mac? Dann die vorbereitete Bestätigung statt einer weiteren Modellrunde.
     /// Im Zweifel nil: Fragen, Hinweise, Abgelehntes und Gescheitertes formuliert immer das Modell.
     static func simpleSuccess(_ calls: [(name: String, input: JSON)], _ outputs: [ToolOutput]) -> String? {
+        if let music = musicSuccess(calls, outputs) { return music }
         guard let quickReply, calls.count == 1, calls[0].name == "task_result", outputs.count == 1, !outputs[0].isError,
               calls[0].input["simple"]?.bool == true, taskResult?.success == true, OskarAgent.actedOnMac,
               lastStepFailed == nil, !declinedThisTurn, webContent == nil, !Task.isCancelled, !wantsAnswer(currentRequest) else { return nil }
         return quickReply()
+    }
+
+    /// Reiner Musikwunsch und es spielt: fertig. Sonst schließt oder prüft das Modell danach noch Fenster.
+    private static func musicSuccess(_ calls: [(name: String, input: JSON)], _ outputs: [ToolOutput]) -> String? {
+        guard calls.count == 1, outputs.count == 1, !outputs[0].isError, ["play_music", "music_control"].contains(calls[0].name),
+              !declinedThisTurn, !Task.isCancelled, callsThisTurn.allSatisfy({ $0.hasPrefix("play_music") || $0.hasPrefix("music_control") }),
+              MusicTurn.finished(request: currentRequest, query: calls[0].name == "play_music" ? calls[0].input["query"]?.string ?? "" : nil,
+                                 result: outputs[0].content.string ?? "") else { return nil }
+        return AppModel.shortConfirmation(calls[0].name, calls[0].input)
     }
 
     /// Will der Nutzer etwas erfahren, nicht nur etwas getan haben?
@@ -1024,7 +1034,8 @@ enum ToolBox {
                 let min = await TravelService.travelMinutes(to: input["destination"]?.string ?? "", from: loc)
                 return min.map { .text("Ca. \($0) Minuten mit dem Auto.") } ?? .error("Route nicht gefunden.")
             case "play_music":
-                return .text(await SpotifyService.play(query: input["query"]?.string ?? ""))
+                let r = await SpotifyService.play(query: input["query"]?.string ?? "")
+                return .text(r.hasPrefix("Spiele „") ? r + "\n[Läuft bereits, von Spotify bestätigt. Für die Musik ist nichts weiter zu tun: kein Fenster öffnen, schließen, lesen oder prüfen, kein task_result.]" : r)
             case "music_control":
                 return .text(await SpotifyService.control(input["action"]?.string ?? "", volume: input["volume"]?.int))
             case "remember_fact":

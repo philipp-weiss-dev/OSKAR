@@ -823,7 +823,7 @@ struct MusicTool: Tool {
     let name = "play_music"
     let description = "Spielt einen Song, Künstler oder eine Playlist in Spotify. Mehrere Songs nacheinander in einem Aufruf."
     @Generable struct Arguments {
-        @Guide(description: "Suchbegriff, z. B. Titel und Künstler. Mehrere Songs mit ; trennen") var query: String
+        @Guide(description: "Suchbegriff, z. B. Titel und Künstler. Mehrere Songs mit ; trennen. Bei einer Playlist: Playlist und dann ihr Name") var query: String
     }
     func call(arguments a: Arguments) async throws -> String {
         await runTool(name, ["query": .string(a.query)])

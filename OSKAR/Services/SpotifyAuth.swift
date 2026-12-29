@@ -13,11 +13,14 @@ import AppKit
 final class SpotifyAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = SpotifyAuth()
     static let redirectURI = "oskar://spotify-callback"
-    private static let scopes = "user-modify-playback-state user-read-playback-state"
+    private static let scopes = "user-modify-playback-state user-read-playback-state playlist-read-private playlist-read-collaborative"
 
     private var session: ASWebAuthenticationSession?
     private var accessToken = ""
     private var expiry = Date.distantPast
+    /// Von Spotify bestätigte Rechte des aktuellen Tokens. Ältere Anmeldungen kennen die Playlist-Rechte noch nicht.
+    private var granted = ""
+    var canReadPlaylists: Bool { granted.contains("playlist-read-private") }
 
     var isLoggedIn: Bool { !Keychain.get("spotifyRefreshToken").isEmpty }
 
@@ -85,6 +88,7 @@ final class SpotifyAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
             throw err("Spotify-Anmeldung fehlgeschlagen: \(json["error_description"]?.string ?? json["error"]?.string ?? "unbekannt")")
         }
         accessToken = token
+        granted = json["scope"]?.string ?? ""
         expiry = Date().addingTimeInterval(Double(json["expires_in"]?.int ?? 3600))
         if let refresh = json["refresh_token"]?.string { Keychain.set("spotifyRefreshToken", refresh) }
     }

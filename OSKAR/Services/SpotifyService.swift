@@ -35,11 +35,13 @@ enum SpotifyService {
                 let r = try await playViaAPI(query, kind: kind)
             MusicVisualizer.shared.songStarted()
             return r
+            } catch let problem as PlaylistProblem {
+                log(problem.localizedDescription)
+                return problem.localizedDescription
             } catch {
-                // Fallback unten – Grund mitliefern, damit er im Chat sichtbar ist.
                 log("Autoplay fehlgeschlagen: \(error.localizedDescription)")
-                let fallback = await openOnly(query)
-                return "\(fallback) (Autoplay fehlgeschlagen: \(error.localizedDescription))"
+                // Nicht die Spotify-Suche öffnen: Das risse den Nutzer aus OSKAR, ohne dass etwas spielt.
+                return "Das konnte ich nicht abspielen: \(error.localizedDescription)"
             }
         }
         return await openOnly(query)
@@ -184,7 +186,13 @@ enum SpotifyService {
         }
         var tracks: [Track] = [], missing: [String] = []
         for part in SongList.split(query) {
-            if spotifyURI(from: part) == nil, let several = try await severalSongs(part, token: token) {
+            if spotifyURI(from: part) == nil, let wish = PlaylistWish.parse(part) {
+                tracks.append(try await playlist(wish, token: token))
+            } else if let name = ArtistWish.parse(part) {
+                if let t = try await artist(name, token: token) { tracks.append(t) }
+                else if let t = try await search(name, token: token) { tracks.append(t) }
+                else { missing.append(name) }
+            } else if spotifyURI(from: part) == nil, let several = try await severalSongs(part, token: token) {
                 tracks += several
             } else if let t = try await resolve(part, kind: kind, token: token) {
                 tracks.append(t)
@@ -225,7 +233,7 @@ enum SpotifyService {
         return "spotify:\(parts[parts.count - 2]):\(parts[parts.count - 1])"
     }
 
-    /// Was soll gespielt werden? Link → genau das; Playlist → Playlist-Suche; sonst Songsuche.
+    /// Was soll gespielt werden? Link → genau das; Playlist → eigene, dann öffentliche Playlists; sonst Songsuche.
     private static func resolve(_ query: String, kind: PlayKind, token: String) async throws -> Track? {
         if let uri = spotifyURI(from: query) {
             let p = uri.split(separator: ":"); let type = String(p[1]), id = String(p[2])
@@ -243,22 +251,86 @@ enum SpotifyService {
                          isContext: true)
         }
         if kind == .playlist {
-            var c = URLComponents(string: "https://api.spotify.com/v1/search")!
-            c.queryItems = [.init(name: "q", value: query), .init(name: "type", value: "playlist"), .init(name: "limit", value: "10"),
-                            .init(name: "market", value: Locale.current.region?.identifier ?? "DE")]
-            let (data, _) = try await request(c.url!, token: token)
-            // Spotify liefert hier teils null-Einträge
-            let items = (try JSON.parse(data)["playlists"]?["items"]?.array ?? []).compactMap { item -> Track? in
-                guard let uri = item["uri"]?.string else { return nil }
-                return Track(uri: uri, name: item["name"]?.string ?? "Playlist",
-                             artist: item["owner"]?["display_name"]?.string ?? "", isContext: true)
-            }
-            let wanted = words(query)
-            let best = items.max { words($0.name).intersection(wanted).count < words($1.name).intersection(wanted).count } ?? items.first
-            if let best { log("Playlist „\(query)“ → \(best.name) (\(best.uri))") }
-            return best
+            // Eigene zuerst: „Playlist-Name“ in den Einstellungen meint meist die eigene
+            let wish = PlaylistWish.parse(query) ?? PlaylistWish(name: query, full: query)
+            if let own = try? await ownPlaylist(wish, token: token) { return own }
+            return try await publicPlaylist(query, token: token)
         }
         return try await search(query, token: token)
+    }
+
+    /// Künstler als Ganzes abspielen („was von Pink“). `nil`, wenn keiner so heißt.
+    private static func artist(_ name: String, token: String) async throws -> Track? {
+        var c = URLComponents(string: "https://api.spotify.com/v1/search")!
+        c.queryItems = [.init(name: "q", value: name), .init(name: "type", value: "artist"), .init(name: "limit", value: "10"),
+                        .init(name: "market", value: Locale.current.region?.identifier ?? "DE")]
+        let (data, _) = try await request(c.url!, token: token)
+        let found = (try JSON.parse(data)["artists"]?["items"]?.array ?? []).compactMap { item -> Track? in
+            guard let uri = item["uri"]?.string, let title = item["name"]?.string else { return nil }
+            return Track(uri: uri, name: title, artist: "", isContext: true)
+        }
+        // Spotify sortiert nach Bekanntheit: der erste gleichnamige gewinnt, sonst der erste, der den Namen enthält
+        let wanted = ArtistWish.key(name)
+        guard !wanted.isEmpty else { return nil }
+        let best = found.first { ArtistWish.key($0.name) == wanted } ?? found.first { ArtistWish.key($0.name).contains(wanted) }
+        log("Künstler „\(name)“ → \(best?.name ?? "keiner") (aus \(found.map(\.name).joined(separator: ", ")))")
+        return best
+    }
+
+    /// Klare Meldung statt Spotify-Suche, wenn eine gewünschte Playlist nicht zu finden ist.
+    private struct PlaylistProblem: LocalizedError { let errorDescription: String? }
+
+    /// Gesagter oder getippter Playlist-Wunsch: eigene und gefolgte Playlists zuerst, sonst die öffentliche Suche.
+    private static func playlist(_ wish: PlaylistWish, token: String) async throws -> Track {
+        if let own = try await ownPlaylist(wish, token: token) { return own }
+        // Ohne Rechte nicht einfach eine fremde Playlist gleichen Namens starten
+        guard SpotifyAuth.shared.canReadPlaylists else {
+            throw PlaylistProblem(errorDescription: "Deine Playlists darf ich noch nicht sehen. Melde dich in den Einstellungen einmal von Spotify ab und wieder an.")
+        }
+        if wish.bare { throw PlaylistProblem(errorDescription: "Welche Playlist meinst du?") }
+        if !wish.mine, let found = try await publicPlaylist(wish.name, token: token) { return found }
+        throw PlaylistProblem(errorDescription: "Keine Playlist „\(wish.name)“ gefunden.")
+    }
+
+    /// In den eigenen und gefolgten Playlists suchen. `nil`, wenn keine passt oder die Rechte fehlen.
+    private static func ownPlaylist(_ wish: PlaylistWish, token: String) async throws -> Track? {
+        guard SpotifyAuth.shared.canReadPlaylists else { log("Eigene Playlists: Rechte fehlen, neu anmelden"); return nil }
+        var all: [Track] = []
+        var next = URL(string: "https://api.spotify.com/v1/me/playlists?limit=50")
+        while let url = next, all.count < 1000 {
+            let (data, status) = try await request(url, token: token)
+            guard status == 200 else { throw err("Playlists nicht lesbar (Spotify-Fehler \(status)).") }
+            let j = try JSON.parse(data)
+            all += playlists(j["items"])
+            next = j["next"]?.string.flatMap { URL(string: $0) }
+        }
+        guard let i = wish.bestIndex(in: all.map(\.name)) else {
+            log("Eigene Playlists: „\(wish.name)“ nicht unter \(all.count)")
+            return nil
+        }
+        log("Eigene Playlist „\(wish.name)“ → \(all[i].name) (\(all[i].uri))")
+        return all[i]
+    }
+
+    private static func publicPlaylist(_ query: String, token: String) async throws -> Track? {
+        var c = URLComponents(string: "https://api.spotify.com/v1/search")!
+        c.queryItems = [.init(name: "q", value: query), .init(name: "type", value: "playlist"), .init(name: "limit", value: "10"),
+                        .init(name: "market", value: Locale.current.region?.identifier ?? "DE")]
+        let (data, _) = try await request(c.url!, token: token)
+        let items = playlists(try JSON.parse(data)["playlists"]?["items"])
+        let wanted = words(query)
+        let best = items.max { words($0.name).intersection(wanted).count < words($1.name).intersection(wanted).count } ?? items.first
+        if let best { log("Playlist „\(query)“ → \(best.name) (\(best.uri))") }
+        return best
+    }
+
+    /// Spotify liefert hier teils null-Einträge.
+    private static func playlists(_ items: JSON?) -> [Track] {
+        (items?.array ?? []).compactMap { item in
+            guard let uri = item["uri"]?.string else { return nil }
+            return Track(uri: uri, name: item["name"]?.string ?? "Playlist",
+                         artist: item["owner"]?["display_name"]?.string ?? "", isContext: true)
+        }
     }
 
     /// Spotify-App wecken, ohne dass der Nutzer OSKAR verlassen muss, und auf das Gerät warten.
@@ -535,13 +607,19 @@ enum SpotifyService {
         let songs = SongList.split(wish)
         let query = songs.first ?? wish
         let note = songs.count > 1 ? " Mehrere Songs nacheinander gehen nur mit Spotify-Anmeldung." : ""
-        if let track = try? await searchWithClientCredentials(query) {
+        let playlist = PlaylistWish.parse(query)?.name
+        if playlist == nil, let track = try? await searchWithClientCredentials(query) {
+            #if os(macOS)
+            await openHidden(track.uri)
+            #else
             openURL(track.uri)
+            #endif
             return "„\(track.name)“ von \(track.artist) in Spotify geöffnet.\(note)"
         }
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? query
+        let term = playlist ?? query
+        let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? term
         openURL("spotify:search:\(encoded)")
-        return "Spotify-Suche nach „\(query)“ geöffnet. Für automatisches Abspielen in den Einstellungen bei Spotify anmelden.\(note)"
+        return "Spotify-Suche nach „\(term)“ geöffnet. Für automatisches Abspielen in den Einstellungen bei Spotify anmelden.\(note)"
     }
 
     private static func searchWithClientCredentials(_ query: String) async throws -> Track? {
@@ -558,14 +636,55 @@ enum SpotifyService {
     }
 
     #if os(macOS)
-    private static func launchHidden() async {
-        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client") else { return }
+    private static let bundleID = "com.spotify.client"
+    private static var keepBehind: Task<Void, Never>?
+
+    /// Spotify starten, ohne dass es nach vorn kommt.
+    private static func launchHidden() async { await openHidden(nil) }
+
+    /// Spotify starten oder einen Link darin öffnen – OSKAR (oder was gerade vorn ist) bleibt vorn.
+    private static func openHidden(_ link: String?) async {
+        let ws = NSWorkspace.shared
+        guard let app = ws.urlForApplication(withBundleIdentifier: bundleID) else { return }
+        let front = ws.frontmostApplication
+        // Schaut der Nutzer gerade selbst in Spotify, bleibt es, wo es ist
+        let watching = front?.bundleIdentifier == bundleID
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+        // War das Fenster schon offen, nur eingreifen, wenn es nach vorn springt
+        let wasVisible = running.map { !$0.isHidden } ?? false
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = false
-        cfg.hides = true
+        cfg.hides = !wasVisible
         cfg.addsToRecentItems = false
-        _ = try? await NSWorkspace.shared.openApplication(at: app, configuration: cfg)
-        log("Spotify versteckt gestartet")
+        if !watching { holdBack(front: front, hide: !wasVisible) }
+        if let url = link.flatMap({ URL(string: $0) }) {
+            _ = try? await ws.open([url], withApplicationAt: app, configuration: cfg)
+        } else {
+            _ = try? await ws.openApplication(at: app, configuration: cfg)
+        }
+        log("Spotify im Hintergrund geöffnet")
+    }
+
+    /// Spotify hält sich beim Start nicht immer an „versteckt“ und holt sich nach vorn, sobald sein Fenster fertig ist.
+    /// Einige Sekunden aufpassen und sofort zurückwechseln – außer der Nutzer klickt selbst darauf.
+    private static func holdBack(front: NSRunningApplication?, hide: Bool) {
+        keepBehind?.cancel()
+        let begun = Date()
+        keepBehind = Task {
+            while !Task.isCancelled, Date().timeIntervalSince(begun) < 12 {
+                if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+                    let active = app.isActive
+                    let click = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+                    if active, click < 0.5, click < Date().timeIntervalSince(begun) { return }
+                    if active || (hide && !app.isHidden) { app.hide() }
+                    if active {
+                        front?.activate()
+                        log("Spotify wollte nach vorn – zurückgewechselt")
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
     #endif
 

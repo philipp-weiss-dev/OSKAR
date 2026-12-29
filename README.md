@@ -47,7 +47,7 @@ Weckern, die prüfen, ob du wirklich aufgestanden bist, und einem lebendigen 3D-
 | **Apps & Orte** | Orte in der Nähe suchen (MapKit) und auf der Karte zeigen, Navigation (Apple Karten, Google Maps, Waze), WhatsApp, Telefon, Uber … Welche App für welche Aktion genutzt wird, ist einstellbar. |
 | **Browser** | Eigener, bildschirmfüllender Browser, den OSKAR selbst bedienen kann, wenn eine Aufgabe es braucht. |
 | **Dateien** | OSKAR liest PDF (auch gescannt), Word, Excel, PowerPoint, OpenDocument, EPUB, ZIP, Bilder und Aufnahmen, auch direkt aus seinem Browser. Am Mac erstellt er PDF, Word, Excel, PowerPoint, Bilder und Textformate, mit gesetzten Formeln; Standardordner ist Downloads, überschrieben wird nie. |
-| **Spotify** | Suche, Wiedergabe und Steuerung über Web-API und iOS-SDK, auch aus dem Sperrbildschirm nach dem Briefing. |
+| **Spotify** | Suche, Wiedergabe (auch eigene Playlists: „spiele meine Playlist Sommer“) und Steuerung über Web-API und iOS-SDK, auch aus dem Sperrbildschirm nach dem Briefing. |
 | **Persönlichkeit** | Charakter, Ton und Wissen über dich frei einstellbar; Gedächtnis für Fakten. Profil inkl. Schlüssel verschlüsselt exportieren/importieren. |
 | **Lautlos sprechen** | Lippenlesen über die Frontkamera ([SilentSpeechKit](Packages/SilentSpeechKit)): eigene Sätze anlernen, **freies englisches Lippenlesen komplett auf dem Gerät** oder Deutsch über einen lokalen Server. |
 | **Mac** | Vollbild und Computersteuerung: OSKAR bedient jede App selbstständig – Fenster über die Bedienungshilfen lesen und bedienen, Menüs, Apple Notizen durchsuchen/lesen/anlegen, AppleScript, Kurzbefehle, notfalls Screenshot und Klicks. In den Einstellungen freizuschalten. |
