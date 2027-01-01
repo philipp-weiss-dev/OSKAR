@@ -112,6 +112,15 @@ enum BoardSelfTest {
         }
         check(BoardScript.parse("quader gelb: 10 10 30 20").isEmpty, "Unbekannter Zeichenbefehl steht nicht als Text da")
         for (a, b) in [("Na+", "Na⁺"), ("e-", "e⁻"), ("δ+", "δ⁺"), ("H δ+", "H δ⁺"), ("δ- zeigt zum Ion", "δ⁻ zeigt zum Ion"), ("Cl−", "Cl⁻"), ("SO4 2-", "SO₄²⁻"), ("H2O", "H₂O"), ("A", "A"), ("Hallo", "Hallo"), ("x+", "x+"), ("Kraft F", "Kraft F")] { check(BoardPicture.chemical(a) == b, "\(a) → \(BoardPicture.chemical(a))") }
+        // Formeln ohne Dollarzeichen: gesetzt statt als rohe Befehle (01.01.2027: „3 \cdot 4 \;=\; 4 + 4 + 4“)
+        for (s, want) in [(#"3 \cdot 4 \;=\; 4 + 4 + 4 \;=\; 12"#, "3 ⋅ 4 = 4 + 4 + 4 = 12"), (#"Fläche: A = \frac{1}{2} g \cdot h"#, "Fläche: A = 1/2g ⋅ h"), (#"Also gilt \(a \le b\) immer"#, "Also gilt a ≤ b immer"),
+                          (#"Winkel \alpha und \beta, zusammen 90°"#, "Winkel α und β, zusammen 90°"), (#"Rabatt 50 \% auf alles"#, "Rabatt 50 % auf alles"), (#"$3 \cdot 4 = 12"#, "3 ⋅ 4 = 12"), (#"$$a \cdot b$$"#, "a ⋅ b"),
+                          (#"3 \\cdot 4"#, "3 ⋅ 4"), (#"Kraft\;=\;Masse"#, "Kraft = Masse"), (#"\textbf{Merke}: Punkt vor Strich"#, "Merke: Punkt vor Strich"), (#"\textcolor{gelb}{Merke dir} das"#, "Merke dir das"),
+                          (#"F_{res} = m \cdot a"#, "F_res = m ⋅ a"), ("Kostet 5$ oder 3 Euro", "Kostet 5$ oder 3 Euro"), ("Erst a, dann b", "Erst a, dann b"), (#"Kosten 5 \$ und 6 \$"#, "Kosten 5 $ und 6 $")] {
+            let got = BoardMath.spoken(s).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+            check(got == want, "Formel ohne Dollar „\(s)“ → „\(got)“ statt „\(want)“")
+            check(BoardMath.paragraph(s, size: 20, width: 600).width > 0, "„\(s)“ bleibt leer")
+        }
         func clean(_ sheet: BoardDrawing.Sheet, _ name: String) {
             let b = sheet.room.boxes
             if name == "kreis", let d = sheet.room.discs.first { check(b.filter { hypot($0.midX - d.center.x, $0.midY - d.center.y) < d.rx }.count == 3, "kreis: M und beide r stehen im Kreis") }

@@ -50,7 +50,13 @@ enum JSON: Codable, Sendable, Equatable {
     }
     var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
 
-    func data() throws -> Data { try JSONEncoder().encode(self) }
+    /// Feste Feldreihenfolge: Ein Dictionary liefert sie sonst bei jedem Aufruf anders. Dann sieht dieselbe Anfrage für den
+    /// Server jedes Mal neu aus, und er muss Anweisungen und Werkzeuge (16.000 Token) von vorn lesen statt aus dem Cache.
+    func data() throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = .sortedKeys
+        return try enc.encode(self)
+    }
     static func parse(_ data: Data) throws -> JSON { try JSONDecoder().decode(JSON.self, from: data) }
 
     /// Werkzeugeingabe eines Modells. Manche schreiben LaTeX darin mit nur einem \ („\(“, „\sum“) – das ist ungültiges JSON

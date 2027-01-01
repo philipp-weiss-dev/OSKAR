@@ -27,7 +27,8 @@ enum BoardPicture {
     static func label(_ raw: String, size: CGFloat) -> BoardBox {
         let s = chemical(raw)
         let math = s.contains("\\") || s.contains("^") || s.contains("_") || s.contains("=")
-        return math && !s.contains("$") ? BoardMath.formula(s, size: size) : BoardMath.paragraph(s, size: size, width: 260, centered: true)
+        // Mit Befehlen trennt der Fließtext selbst Wörter und Formel („Kraft \vec{F}“)
+        return math && !s.contains("$") && !s.contains("\\") ? BoardMath.formula(s, size: size) : BoardMath.paragraph(s, size: size, width: 260, centered: true)
     }
     /// Beschriftung mit ihrer Mitte an einer Stelle.
     static func put(_ b: BoardBox, center c: CGPoint) -> [BoardInk] { b.inks.map { $0.moved(c.x - b.width / 2, c.y + (b.up - b.down) / 2) } }

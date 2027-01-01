@@ -17,6 +17,13 @@ enum BoardMath {
         for (a, b) in [("\\[", "\\]"), ("\\(", "\\)"), ("$$", "$$"), ("$", "$")] where t.hasPrefix(a) && t.hasSuffix(b) && t.count > a.count + b.count {
             t = String(t.dropFirst(a.count).dropLast(b.count))
         }
+        // Doppelt maskiert („\\cdot“) wäre sonst ein Zeilenumbruch und das Wort „cdot“
+        if t.contains("\\\\"), !t.contains("\\begin") {
+            t = t.replacing(/\\\\([A-Za-z]+|[;,!])/) { m in
+                let w = String(m.1)
+                return !w.first!.isLetter || MathParser.symbols[w] != nil || MathParser.names[w] != nil || ["frac", "dfrac", "sqrt", "text", "left", "right", "textcolor", "vec", "quad"].contains(w) ? "\\" + w : String(m.0)
+            }
+        }
         return t
     }
 
@@ -56,10 +63,90 @@ enum BoardMath {
     }
 
     nonisolated private static func pieces(_ s: String) -> [(text: String, math: Bool)] {
-        let parts = s.components(separatedBy: "$")
-        // Ungerade Zahl von Zeichen: Dollar sind wörtlich gemeint
-        guard parts.count > 2, parts.count % 2 == 1 else { return [(s, false)] }
-        return parts.enumerated().map { ($1, $0 % 2 == 1) }.filter { !$0.0.isEmpty }
+        var s = s
+        if s.contains("\\(") || s.contains("\\[") || s.contains("$$") {
+            s = s.replacing(/\\\((.+?)\\\)|\\\[(.+?)\\\]|\$\$(.+?)\$\$/) { m in "$" + (m.1 ?? m.2 ?? m.3 ?? "") + "$" }
+        }
+        // „\$“ ist ein Dollarzeichen, keine Formelgrenze
+        let parts = s.replacingOccurrences(of: "\\$", with: "\u{E0FE}").components(separatedBy: "$").map { $0.replacingOccurrences(of: "\u{E0FE}", with: "\\$") }
+        // Ungerade Zahl von Zeichen: Dollar sind wörtlich gemeint – außer bei einer Formel, deren zweites fehlt
+        guard parts.count > 2, parts.count % 2 == 1 else { return loose(command(s) ? parts.joined() : s) }
+        return parts.enumerated().flatMap { $0 % 2 == 1 ? [($1, true)] : loose($1) }.filter { !$0.0.isEmpty }
+    }
+
+    nonisolated private static func command(_ s: String) -> Bool { s.contains(/\\[A-Za-z,;:!> \\]/) }
+
+    /// Modelle vergessen die Dollarzeichen („3 \cdot 4 \;=\; 12“, „Fläche: A = \frac{1}{2} g h“). Dann gilt als Formel, was Befehle enthält,
+    /// samt Zahlen, Zeichen und einzelnen Buchstaben daneben. Rohe Befehle stehen so nie an der Tafel.
+    nonisolated private static func loose(_ s: String) -> [(text: String, math: Bool)] {
+        guard s.contains("\\") else { return [(s, false)] }
+        // Stücke zwischen Leerzeichen; Klammern, \left…\right und Umgebungen bleiben ganz
+        var tokens: [String] = [], now = "", depth = 0, i = s.startIndex
+        func blank(_ t: String) -> Bool { t.allSatisfy(\.isWhitespace) }
+        while i < s.endIndex {
+            let ch = s[i], next = s.index(after: i)
+            if ch == "\\", next < s.endIndex {
+                let rest = s[i...]
+                if rest.hasPrefix("\\begin{") || rest.prefixMatch(of: /\\left(?![A-Za-z])/) != nil { depth += 1 }
+                if rest.hasPrefix("\\end{") || rest.prefixMatch(of: /\\right(?![A-Za-z])/) != nil { depth = max(0, depth - 1) }
+                if !now.isEmpty, blank(now) { tokens.append(now); now = "" }
+                now += String(ch) + String(s[next]); i = s.index(after: next)
+                continue
+            }
+            if ch == "{" { depth += 1 } else if ch == "}" { depth = max(0, depth - 1) }
+            if depth == 0, !now.isEmpty, blank(now) != ch.isWhitespace { tokens.append(now); now = "" }
+            now.append(ch); i = next
+        }
+        if !now.isEmpty { tokens.append(now) }
+
+        func literal(_ t: String) -> String { t.replacing(/\\([^A-Za-z]|$)/) { String($0.1) } }
+        /// Könnte zu einer Formel gehören: keine Wörter, außer in Klammern, als Index oder als Funktionsname.
+        func fits(_ t: String) -> Bool {
+            t.replacing(/[_^]\p{L}+/, with: "").replacing(/\{[^{}]*\}/, with: "").matches(of: /\p{L}{2,}/).allSatisfy { MathParser.names[String($0.0)] != nil }
+        }
+        var out: [(text: String, math: Bool)] = [], run: [String] = []
+        func flush() {
+            guard !run.isEmpty else { return }
+            var tail: [String] = [], lead: [String] = []
+            while let l = run.last, blank(l) { tail.insert(run.removeLast(), at: 0) }
+            while let f = run.first, blank(f) { lead.append(run.removeFirst()) }
+            let t = run.joined(), math = command(t)
+            out.append((lead.joined(), false)); out.append((math ? worded(t) : literal(t), math)); out.append((tail.joined(), false))
+            run = []
+        }
+        for t in tokens {
+            if blank(t) || command(t) || fits(t) { run.append(t) } else { flush(); out.append((literal(t), false)) }
+        }
+        flush()
+        // Benachbarter Text wird wieder ein Stück, damit Wortabstände erhalten bleiben
+        return out.reduce(into: []) { a, p in
+            if p.text.isEmpty { return }
+            if !p.math, let l = a.last, !l.math { a[a.count - 1].text += p.text } else { a.append(p) }
+        }
+    }
+
+    /// Ganze Wörter in einer solchen Formel aufrecht und mit Wortabständen.
+    nonisolated private static func worded(_ s: String) -> String {
+        let s = s.replacing(/(\\(?:textcolor|color)\s*\{[^{}]*\}\s*)\{([^{}\\]*\p{L}{4,}[^{}\\]*)\}/) { "\($0.1){\\text{\($0.2)}}" }
+        var out = "", word = "", depth = 0, escaped = false
+        func flush() { out += !escaped && word.count >= 4 && MathParser.names[word] == nil ? "\\text{\(word)}" : word; word = ""; escaped = false }
+        for ch in s {
+            if ch.isLetter, depth == 0 { word.append(ch); continue }
+            flush()
+            if ch == "{" { depth += 1 } else if ch == "}" { depth = max(0, depth - 1) }
+            escaped = ch == "\\"
+            out.append(ch)
+        }
+        flush()
+        return out
+    }
+
+    /// Ein Satz mit Formel darin („Also gilt hier \frac{a}{b}“) – als reine Formel gesetzt verlöre er die Wortabstände.
+    nonisolated static func sentence(_ s: String) -> Bool {
+        guard !s.contains("\\begin") else { return false }
+        var t = s
+        while let r = t.range(of: #"\{[^{}]*\}"#, options: .regularExpression) { t.replaceSubrange(r, with: "") }
+        return t.range(of: #"(?<![\\\p{L}])\p{L}{4,}[:,]?\s+\p{L}{2,}"#, options: .regularExpression) != nil
     }
 
     // MARK: Fließtext

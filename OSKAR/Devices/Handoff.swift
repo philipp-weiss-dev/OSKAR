@@ -636,7 +636,7 @@ final class Handoff {
         #else
         if CameraRemote.shared.isOpen { return .busy }
         #endif
-        let occupied = model.isBusy || model.isListening || model.voiceMode || model.haruActive || model.simulation != nil
+        let occupied = model.isBusy || model.isListening || model.voiceMode || model.simulation != nil
             || CopilotSession.shared.active || SpeechOutput.shared.isSpeaking
         return occupied ? .busy : nil
     }

@@ -202,10 +202,10 @@ enum BoardScript {
         switch l.kind {
         case .title: return BoardMath.spoken(l.body)
         case .text: return BoardMath.spoken(l.body)
-        case .formula: return MathNode.parse(BoardMath.uncolored(l.body)).plain
-        case .graph, .also: return "Graph: " + (l.body.split(separator: ";").first.map(String.init) ?? l.body)
-        case .bars, .flow: return l.body
-        case .lattice: return "Gitter: " + l.body
+        case .formula: return BoardMath.sentence(l.body) ? BoardMath.spoken(l.body) : MathNode.parse(BoardMath.uncolored(l.body)).plain
+        case .graph, .also: return "Graph: " + BoardMath.spoken(l.body.split(separator: ";").first.map(String.init) ?? l.body)
+        case .bars, .flow: return BoardMath.spoken(l.body)
+        case .lattice: return "Gitter: " + BoardMath.spoken(l.body)
         default: return nil
         }
     }

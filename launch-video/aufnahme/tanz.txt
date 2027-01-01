@@ -1,0 +1,9 @@
+fenster 1920x1080
+vorne
+zu
+warte 5
+vorne
+warte 2
+vorne
+warte 34
+ende

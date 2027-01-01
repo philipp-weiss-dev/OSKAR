@@ -28,7 +28,11 @@ final class OskarAgent {
     Brauchst du ein Werkzeug, darfst du vorher in wenigen Worten sagen, was du tust („Ich schau mal in deinen Kalender.“).
     """
 
-    static var systemPrompt: String {
+    static var systemPrompt: String { systemPrompt(lessons: true) }
+
+    /// `lessons: false` lässt die Erfahrungen weg, die zur Anfrage passen – der Text bleibt dann von Frage zu Frage gleich,
+    /// und der Server kann ihn aus dem Cache nehmen.
+    static func systemPrompt(lessons: Bool) -> String {
         #if os(macOS)
         let control = Prefs.computerControl ? """
          Du darfst den Mac selbstständig bedienen wie ein Mensch – jede App. Vorgehen, vom zuverlässigsten zum letzten Mittel: \
@@ -150,7 +154,7 @@ final class OskarAgent {
         schlägt ein Werkzeug fehl, lies die Fehlermeldung und korrigiere den Aufruf, statt auf Umwege (Kopieren, Duplizieren, Klicken) auszuweichen. \
         Lege nichts an, was der Nutzer nicht wollte (keine Kopien oder Hilfsnotizen).
 
-        \(Lessons.promptBlock)
+        \(lessons ? Lessons.promptBlock : "")
 
         \(Humanity.systemBlock)
 

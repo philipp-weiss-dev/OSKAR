@@ -7,7 +7,7 @@ struct WakeWordSection: View {
 
     var body: some View {
         Section {
-            Toggle("Mit „Hey Oskar“ aktivieren", isOn: $on)
+            Toggle(names.count > 1 ? "Mit „Hey“ und Namen aktivieren" : "Mit „Hey Oskar“ aktivieren", isOn: $on)
                 .disabled(!WakeWord.supported)
                 .onChange(of: on) { _, v in
                     Prefs.wakeWord = v
@@ -16,7 +16,7 @@ struct WakeWordSection: View {
             if on, WakeWord.supported {
                 switch wake.state {
                 case .waiting:
-                    Label("Wartet auf „Hey Oskar“", systemImage: "waveform").font(.footnote).foregroundStyle(.green)
+                    Label("Wartet auf " + names.map { "„Hey \($0)“" }.formatted(.list(type: .or).locale(Locale(identifier: "de"))), systemImage: "waveform").font(.footnote).foregroundStyle(.green)
                 case .paused:
                     Label("Macht Pause, solange OSKAR beschäftigt ist", systemImage: "pause.circle").font(.footnote).foregroundStyle(.secondary)
                 case .problem(let text):
@@ -28,9 +28,12 @@ struct WakeWordSection: View {
         } header: { Text("Zuhören per Sprache") } footer: { Text(footer) }
     }
 
+    private var names: [String] { ["Oskar"] + Personas.custom.map(\.spokenName) }
+
     private var footer: String {
         guard WakeWord.supported else { return "Braucht macOS 26 bzw. iOS 26." }
-        let common = "Sag „Hey Oskar“ und gleich deine Frage dazu – ohne Antippen. Dafür bleibt das Mikrofon offen (oranger Punkt). Erkannt wird nur auf dem Gerät; was nicht an OSKAR gerichtet ist, wird sofort verworfen. "
+        let others = names.count > 1 ? "Mit dem Namen einer anderen Persona, z. B. „Hey \(names[1])“, antwortet gleich sie. " : ""
+        let common = "Sag „Hey Oskar“ und gleich deine Frage dazu – ohne Antippen. \(others)Dafür bleibt das Mikrofon offen (oranger Punkt). Erkannt wird nur auf dem Gerät; was nicht an OSKAR gerichtet ist, wird sofort verworfen. "
         #if os(macOS)
         return common + "Funktioniert auch, wenn OSKAR im Hintergrund läuft."
         #else

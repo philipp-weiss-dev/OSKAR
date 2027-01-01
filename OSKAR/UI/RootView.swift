@@ -4,9 +4,6 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var input = ""
     @State private var showSettings = false
-    #if os(macOS)
-    @State private var haru = HaruConversation.shared
-    #endif
     @State private var showSafeWake = false
     @State private var showSimulation = false
     @State private var showCopilot = false
@@ -220,22 +217,12 @@ struct RootView: View {
         iconButton("gearshape", label: "Einstellungen") { showSettings = true }
     }
 
-    private var bannerText: String {
-        #if os(macOS)
-        if haru.isActive {
-            if case .running = haru.state { return "Gespräch mit Haru – „Oskar, …“ für Aufträge, „Danke, das war's“ zum Beenden" }
-            return haru.statusText
-        }
-        #endif
-        return "Gespräch läuft – sag „Danke, das war's“"
-    }
-
     /// Zeigt an, dass ein Gespräch oder eine Simulation läuft – mit Knopf zum Beenden.
     private var modeBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: model.simulation != nil ? "theatermasks.fill" : "waveform")
                 .foregroundStyle(accent)
-            Text(model.simulation.map { "Simulation: \($0.title)" } ?? bannerText)
+            Text(model.simulation.map { "Simulation: \($0.title)" } ?? "Gespräch läuft – sag „Danke, das war's“")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.white.opacity(0.85))
                 .lineLimit(1)

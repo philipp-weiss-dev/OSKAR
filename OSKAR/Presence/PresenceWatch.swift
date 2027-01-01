@@ -126,7 +126,7 @@ final class PresenceWatch {
     /// (also mehrfach pro Abwesenheit) – der Empfänger muss das vertragen (idempotent).
     @ObservationIgnored var onAway: (() -> Void)?
 
-    /// Freihändiges Gespräch (Gesprächsmodus, Haru) jetzt nicht starten: Die Prüfung ist eingerichtet, aber
+    /// Freihändiges Gespräch (Gesprächsmodus) jetzt nicht starten: Die Prüfung ist eingerichtet, aber
     /// niemand Vertrautes gilt als da (weg, gerade in Prüfung oder zurück, ohne sicher erkannt zu sein).
     var blocksHandsFree: Bool {
         guard Prefs.presenceOn, timer != nil, Prefs.presenceVerify, FaceGate.shared.isTrained else { return false }
@@ -155,7 +155,7 @@ final class PresenceWatch {
     /// Stimme zuletzt einer vertrauten Person vor der Kamera zugeordnet / abgewiesen.
     @ObservationIgnored private var voiceTrustedAt = Date.distantPast
     @ObservationIgnored private var voiceDeniedAt = Date.distantPast
-    /// `noteVoice` hat schon eine Prüfung angestoßen (Haru meldet sich oft – nicht jedes Mal neu).
+    /// `noteVoice` hat schon eine Prüfung angestoßen (nicht jedes Mal neu).
     @ObservationIgnored private var voiceAdmitting = false
     /// Diese Abwesenheit wurde schon als feststehend gemeldet (nur die normale Bestätigung – Abweisungen melden immer).
     @ObservationIgnored private var awayConfirmedFor: Date?
@@ -344,9 +344,9 @@ final class PresenceWatch {
 
     // MARK: Stimme
 
-    /// Jemand hat mit OSKAR gesprochen (erkannte Äußerung, Haru-Gespräch). Zählt als Aktivität – solange
+    /// Jemand hat mit OSKAR gesprochen (erkannte Äußerung). Zählt als Aktivität – solange
     /// niemand tippt, schaut OSKAR mit angelernten Personen aber regelmäßig nach, wer da spricht.
-    /// Ist man gerade weg (z. B. Haru redet weiter, ohne vorher `admitVoice` zu fragen), wird wie bei `admitVoice`
+    /// Ist man gerade weg (ohne dass vorher `admitVoice` gefragt wurde), wird wie bei `admitVoice`
     /// nachgesehen: vertraut → zurück; sonst abgewiesen und `onAway` (→ Zuhören beenden), bei Unbekannten mit Foto/Sperre.
     func noteVoice() {
         voiceAt = Date()
@@ -438,7 +438,7 @@ final class PresenceWatch {
         case .unsure:
             if lock { Self.lockScreen() }
         default:
-            // Stimme ohne Gesicht: meist man selbst außer Sichtweite, ein Fernseher oder Harus Echo – kein
+            // Stimme ohne Gesicht: meist man selbst außer Sichtweite, ein Fernseher oder OSKARs Echo – kein
             // Eindringling. Nur abweisen und weg bleiben (kein Besuch, kein Foto, keine iMessage, keine Sperre).
             break
         }

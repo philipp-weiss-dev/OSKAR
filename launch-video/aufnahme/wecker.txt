@@ -1,0 +1,19 @@
+fenster 1920x1080
+vorne
+warte 2.5
+feld
+warte 1.2
+tippe Weck mich morgen um 6:10.
+warte 0.5
+senden
+fertig 40
+warte 5
+zu
+warte 1
+wecker
+warte 3
+klick 120 250
+warte 4
+klick 489 360
+warte 7
+ende

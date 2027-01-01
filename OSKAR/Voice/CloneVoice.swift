@@ -273,7 +273,7 @@ struct CloneVoice: Codable, Identifiable, Hashable {
 
 #if os(macOS)
 /// Startet den lokalen Stimm-Server (Python aus ~/OSKARVoice/.venv) und erzeugt damit Sätze in der geklonten Stimme.
-/// Der Server stirbt mit OSKAR (EOF auf stdin, wie bei Haru) und lauscht nur auf 127.0.0.1 mit Zufalls-Token.
+/// Der Server stirbt mit OSKAR (EOF auf stdin) und lauscht nur auf 127.0.0.1 mit Zufalls-Token.
 @MainActor
 @Observable
 final class CloneVoiceServer {
@@ -289,23 +289,30 @@ final class CloneVoiceServer {
     @ObservationIgnored private var pending = ""
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let token = UUID().uuidString
-    /// Gelernte Geschwindigkeit: Rechenzeit ≈ Faktor × (1,9 s + 0,022 s je Zeichen), Audio ≈ Sekunden je Zeichen.
-    @ObservationIgnored private var speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.65; case 5...7: 0.75; default: 1.0 }
+    /// Gelernte Geschwindigkeit: Rechenzeit ≈ Faktor × (0,8 s + 0,0415 s je Zeichen), Audio ≈ Sekunden je Zeichen.
+    /// (Gemessen mit 33 bis 225 Zeichen – eine zu flache Gerade unterschätzt lange Stücke, und mitten in der Antwort wird es still.)
+    @ObservationIgnored private var speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.4; case 5...7: 0.5; default: 0.8 }
     @ObservationIgnored private(set) var secondsPerChar = 0.058
 
     /// Ist die eigene Stimme gerade aktiv (gewählt und Server bereit)? Dann plant SpeechOutput lückenlos voraus.
     var isActive: Bool { phase == .ready && CloneVoice.voice(for: Personas.activeVoiceID) != nil }
 
     /// Geschätzte Rechenzeit für so viele Zeichen.
-    func estimateSeconds(chars: Int) -> Double { speedFactor * (1.9 + 0.022 * Double(chars)) }
+    func estimateSeconds(chars: Int) -> Double { speedFactor * Self.work(chars) }
+    private static func work(_ chars: Int) -> Double { 0.8 + 0.0415 * Double(chars) }
+    /// So viele Zeichen werden in dieser Zeit fertig.
+    func chars(in seconds: Double) -> Int { max(0, Int((seconds / speedFactor - 0.8) / 0.0415)) }
 
     /// Nach einem Wechsel der Klang-Feinheit neu einschätzen (weniger Schritte = schneller).
     func qualityChanged() {
-        speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.65; case 5...7: 0.75; default: 1.0 }
+        speedFactor = switch Prefs.cloneVoiceSteps { case ...4: 0.4; case 5...7: 0.5; default: 0.8 }
     }
 
     static var folder: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("OSKARVoice") }
     static var python: URL { folder.appendingPathComponent(".venv/bin/python") }
+    /// Chatterbox V3, vorbereitet von Tools/voice/prepare-v3.py. Fehlt es, läuft das ältere Modell aus dem Hugging-Face-Cache.
+    static var modelV3: URL { folder.appendingPathComponent("models/chatterbox-v3") }
+    static var hasV3: Bool { FileManager.default.fileExists(atPath: modelV3.appendingPathComponent("model.safetensors").path) }
     /// mlx-audio ist installiert (Tools/voice/setup.sh).
     static var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: python.path) }
 
@@ -337,11 +344,11 @@ final class CloneVoiceServer {
         env["OSKAR_VOICE_TOKEN"] = token
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         if let v = CloneVoice.voice(for: Personas.activeVoiceID) { env["OSKAR_VOICE_WARM"] = v.file.path }
-        // Modell liegt im Cache – kein Netz nötig
-        if FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub/models--mlx-community--chatterbox-8bit").path) {
-            env["HF_HUB_OFFLINE"] = "1"
-        }
+        if Self.hasV3 { env["OSKAR_VOICE_MODEL"] = Self.modelV3.path }
+        // Modell und Tokenizer liegen auf dem Mac – kein Netz nötig
+        let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
+        func cached(_ repo: String) -> Bool { FileManager.default.fileExists(atPath: cache.appendingPathComponent("models--mlx-community--\(repo)").path) }
+        if cached("S3TokenizerV2"), Self.hasV3 || cached("chatterbox-8bit") { env["HF_HUB_OFFLINE"] = "1" }
         p.environment = env
         let stdin = Pipe()
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
@@ -442,10 +449,10 @@ final class CloneVoiceServer {
         v.file.deletingLastPathComponent().appendingPathComponent("\(v.id)-saetze", isDirectory: true)
     }
 
-    /// Schlüssel: Stimme (mit Änderungsdatum der Aufnahme), Sprache, Text.
+    /// Schlüssel: Modell, Stimme (mit Änderungsdatum der Aufnahme), Sprache, Text – nach einem Modellwechsel neu erzeugen.
     private static func phraseKey(_ text: String, _ v: CloneVoice, _ lang: String) -> String {
         let mtime = (try? FileManager.default.attributesOfItem(atPath: v.file.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let raw = "\(Int(mtime))|\(lang.prefix(2))|\(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+        let raw = "\(hasV3 ? "v3|" : "")\(Int(mtime))|\(lang.prefix(2))|\(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
         // stabiler, dateinamentauglicher Hash (FNV-1a)
         var h: UInt64 = 0xcbf29ce484222325
         for b in raw.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
@@ -504,7 +511,7 @@ final class CloneVoiceServer {
     }
 
     /// Satz in der Stimme erzeugen. nil, wenn der Server (noch) nicht bereit ist – dann spricht die normale Stimme.
-    func synthesize(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String) async -> AVAudioPCMBuffer? {
+    func synthesize(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, answer: Bool = false) async -> AVAudioPCMBuffer? {
         if process == nil { start() }
         guard phase == .ready else { return nil }
         // Vorab erzeugter fester Satz? Dann sofort (kurze Bestätigungen klingen in jeder Stimmung gleich passend)
@@ -513,23 +520,117 @@ final class CloneVoiceServer {
         let cold = Date().timeIntervalSince(lastUse) > 120 && warming == nil
         // Läuft gerade das Vorwärmen, kurz darauf warten (es holt genau das ins RAM, was jetzt gebraucht wird)
         if let w = warming { await w.value }
-        return await request(text, voice: voice, emotion: emotion, language: language, learn: !cold)
+        return await request(text, voice: voice, emotion: emotion, language: language, learn: !cold, answer: answer)
     }
 
-    private func request(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, learn: Bool = false) async -> AVAudioPCMBuffer? {
+    /// Wie `synthesize`, aber der Anfang kommt schon, während der Rest noch rechnet (`rest` nil = alles in einem Teil).
+    /// Der Server fängt nur früh an, wenn der Rest bei seinem gemessenen Tempo rechtzeitig fertig wird.
+    func synthesizeEarly(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String) async
+        -> (start: AVAudioPCMBuffer, rest: Task<AVAudioPCMBuffer?, Never>?)? {
+        if process == nil { start() }
+        guard phase == .ready else { return nil }
+        if let hit = cachedPhrase(text, voice, language) { return (hit, nil) }
+        let cold = Date().timeIntervalSince(lastUse) > 120 && warming == nil
+        if let w = warming { await w.value }
         let t0 = Date()
-        guard let data = await requestData(text, voice: voice, emotion: emotion, language: language) else { return nil }
+        guard let req = await speakRequest(text, voice: voice, emotion: emotion, language: language, answer: true, stream: true) else { return nil }
+        lastUse = Date()
+        let reader = PartReader(req)
+        guard let (data, more) = await reader.next(), let first = Self.decodeWAV(data) else { return nil }
+        let done: @MainActor (Double, Double) -> Void = { [weak self] seconds, share in
+            guard let self else { return }
+            let took = Date().timeIntervalSince(t0)
+            self.lastUse = Date()
+            self.lastMs = Int(took * 1000)
+            if !cold { self.learnSpeed(text, seconds: seconds, took * share) }
+        }
+        let firstSeconds = Double(first.frameLength) / first.format.sampleRate
+        guard more else { done(firstSeconds, 1); return (first, nil) }
+        return (first, Task {
+            guard let (data, _) = await reader.next(), let buf = Self.decodeWAV(data) else { return nil }
+            // In zwei Teilen kostet es etwa ein Viertel mehr – die folgenden Stücke kommen wieder am Stück
+            done(firstSeconds + Double(buf.frameLength) / buf.format.sampleRate, 0.75)
+            return buf
+        })
+    }
+
+    /// Liest die Teile einer laufenden Antwort: 4 Byte Länge, 1 Byte „es folgt noch etwas“, WAV.
+    /// Blockweise über einen Delegate – `URLSession.bytes` liefert Byte für Byte und kostet bei Ton über eine Sekunde.
+    private final class PartReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let blocks: AsyncStream<Data>
+        private let feed: AsyncStream<Data>.Continuation
+        private var buffer = Data()
+
+        init(_ req: URLRequest) {
+            (blocks, feed) = AsyncStream.makeStream()
+            super.init()
+            let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+            session.dataTask(with: req).resume()
+            session.finishTasksAndInvalidate()
+        }
+
+        func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive r: URLResponse) async -> URLSession.ResponseDisposition {
+            (r as? HTTPURLResponse)?.statusCode == 200 ? .allow : .cancel
+        }
+        func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { feed.yield(data) }
+        func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) { feed.finish() }
+
+        /// Nächster Teil; nil, wenn die Antwort vorher endet. Nie zweimal gleichzeitig aufrufen.
+        func next() async -> (Data, Bool)? {
+            guard await fill(5) else { return nil }
+            let head = [UInt8](buffer.prefix(5))
+            let n = (0..<4).reduce(0) { $0 | Int(head[$1]) << (8 * $1) }
+            guard n > 44, n < 50_000_000, await fill(5 + n) else { return nil }
+            let body = Data(buffer.dropFirst(5).prefix(n))
+            buffer = Data(buffer.dropFirst(5 + n))
+            return (body, head[4] != 0)
+        }
+
+        private func fill(_ n: Int) async -> Bool {
+            var it = blocks.makeAsyncIterator()
+            while buffer.count < n {
+                guard let d = await it.next() else { return false }
+                buffer.append(d)
+            }
+            return true
+        }
+    }
+
+    /// Laufende Nummer der Antwort – der Server bricht bis zu einer Nummer ab, ein verspätetes Stopp trifft so nie die nächste.
+    @ObservationIgnored private var answerNumber = 1
+
+    /// Nutzer hat unterbrochen: die laufende Antwort nicht zu Ende rechnen – sonst wartet die nächste darauf.
+    func cancelAnswer() {
+        guard phase == .ready, let port, let url = URL(string: "http://127.0.0.1:\(port)/stop") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(token, forHTTPHeaderField: "X-Token")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["answer": answerNumber])
+        answerNumber += 1
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    private func request(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, learn: Bool = false, answer: Bool = false) async -> AVAudioPCMBuffer? {
+        let t0 = Date()
+        guard let data = await requestData(text, voice: voice, emotion: emotion, language: language, answer: answer) else { return nil }
         let took = Date().timeIntervalSince(t0)
         lastMs = Int(took * 1000)
         let buf = Self.decodeWAV(data)
-        guard learn else { return buf }
-        return learnSpeed(text, buf, took)
+        if learn { learnSpeed(text, seconds: buf.map { Double($0.frameLength) / $0.format.sampleRate }, took) }
+        return buf
     }
 
-    private func requestData(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String) async -> Data? {
-        guard phase == .ready, let port else { return nil }
+    private func requestData(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, answer: Bool = false) async -> Data? {
+        guard let req = await speakRequest(text, voice: voice, emotion: emotion, language: language, answer: answer, stream: false) else { return nil }
         lastUse = Date()
         defer { lastUse = Date() }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
+    private func speakRequest(_ text: String, voice: CloneVoice, emotion: Emotion?, language: String, answer: Bool, stream: Bool) async -> URLRequest? {
+        guard phase == .ready, let port else { return nil }
         guard let url = URL(string: "http://127.0.0.1:\(port)/speak") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -538,34 +639,32 @@ final class CloneVoiceServer {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let code = String(language.prefix(2))
         var body: [String: Any] = ["text": text, "ref": voice.file.path, "lang": code == "nb" ? "no" : code,
-                                   "exaggeration": Self.livelyExaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps]
+                                   "exaggeration": Self.livelyExaggeration(emotion), "cfg": 0.5, "steps": Prefs.cloneVoiceSteps,
+                                   "answer": answer ? answerNumber : 0, "stream": stream]
         // In dieser Stimmung eingesprochenes Material als Vorlage nehmen (wenn vorhanden)
         let windows = voice.moodWindows(for: emotion)
         if let emotion, !windows.isEmpty { body["mood"] = emotion.rawValue; body["windows"] = windows }
         // Aussprache aus einer muttersprachlichen Vorlage dieser Sprache (falls eingerichtet), Klang bleibt die eigene Stimme
         if let accent = await voice.accentReference(for: code == "nb" ? "no" : code) { body["accent_ref"] = accent.path }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return data
+        return req
     }
 
-    private func learnSpeed(_ text: String, _ buf: AVAudioPCMBuffer?, _ took: Double) -> AVAudioPCMBuffer? {
+    private func learnSpeed(_ text: String, seconds: Double?, _ took: Double) {
         // Mitlernen, wie schnell dieser Mac ist und wie lang die Stimme spricht
         let chars = max(text.count, 1)
         // Langsamer werden sofort übernehmen, schneller nur vorsichtig
         // (nur aus normal langen Stücken lernen – kurze und der erste Satz einer neuen Stimme verzerren)
-        let measured = took / (1.9 + 0.022 * Double(chars))
+        let measured = took / Self.work(chars)
         if chars >= 30 {
-            speedFactor = min(3, max(0.4, measured > speedFactor ? 0.5 * speedFactor + 0.5 * measured : 0.8 * speedFactor + 0.2 * measured))
+            speedFactor = min(5, max(0.2, measured > speedFactor ? 0.5 * speedFactor + 0.5 * measured : 0.7 * speedFactor + 0.3 * measured))
         }
         #if DEBUG
         print("[OSKAR.Voice] \(chars) Zeichen: \(String(format: "%.2f", took)) s, Faktor \(String(format: "%.2f", speedFactor)), \(String(format: "%.3f", secondsPerChar)) s/Zeichen")
         #endif
-        if let buf, chars >= 20 {
-            secondsPerChar = min(0.12, max(0.035, 0.7 * secondsPerChar + 0.3 * Double(buf.frameLength) / buf.format.sampleRate / Double(chars)))
+        if let seconds, chars >= 20 {
+            secondsPerChar = min(0.12, max(0.035, 0.7 * secondsPerChar + 0.3 * seconds / Double(chars)))
         }
-        return buf
     }
 
     #if DEBUG
@@ -667,8 +766,11 @@ POST /speak  {"text": "...", "ref": "/pfad/stimme.wav", "lang": "de", "exaggerat
               "mood": "traurig", "windows": [[12.5, 31.0], ...],   (mood/windows optional: Vorlage aus diesen Abschnitten)
               "accent_ref": "/pfad/muttersprachlich.wav"}          (optional: Aussprache von dort, Klang von ref)
              → audio/wav (16 Bit, Mono, Abtastrate des Modells)
+             Mit "stream": true kommt ein langes Stück in zwei Teilen (je 4 Byte Länge, 1 Byte „es folgt noch etwas“, WAV): der Anfang,
+             sobald er lang genug ist, um den Rest in Ruhe fertig zu rechnen. Die Satzmelodie entsteht trotzdem am Stück.
+POST /stop   {"answer": n} bricht Anfragen bis zur Antwort-Nummer n ab (Nutzer hat unterbrochen) – sonst blockieren sie die nächste.
 """
-import io, json, os, stat, sys, threading, time, wave
+import io, json, math, os, stat, struct, sys, threading, time, wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -702,6 +804,9 @@ import mlx.core as mx  # noqa: E402
 import numpy as np  # noqa: E402
 from mlx_audio.tts.utils import load_model  # noqa: E402
 
+# Modell im Arbeitsspeicher festhalten: lagert macOS es aus, dauert der nächste Satz ein Vielfaches
+mx.set_wired_limit(min(int(2.5e9), int(mx.device_info()["max_recommended_working_set_size"])))
+mx.set_cache_limit(int(4e8))
 model = load_model(MODEL)
 RATE = model.sample_rate
 lock = threading.Lock()
@@ -835,10 +940,10 @@ def _join(x, y, n):
     return np.concatenate([x[:-n], mid, y[n:]])
 
 
-def tighten(a, max_gap=0.34, xfade=0.03):
+def tighten(a, max_gap=0.34, xfade=0.03, head=True, tail=True):
     """Chatterbox macht zwischen Sätzen im Stück oft lange Pausen. Pausen über max_gap kürzen – aber weich überblendet
     (30 ms), und nur in echter Stille; Ausklang und Atem davor/danach bleiben ganz. Ränder nur grob kürzen (0,25 s davor,
-    0,45 s danach) – den sanften Ausklang am Ende macht OSKAR selbst."""
+    0,45 s danach) – den sanften Ausklang am Ende macht OSKAR selbst. head/tail=False: dort geht der Satz weiter, nichts kürzen."""
     f = RATE // 100
     n = len(a) // f
     if n < 10:
@@ -850,7 +955,7 @@ def tighten(a, max_gap=0.34, xfade=0.03):
     idx = np.where(loud)[0]
     if len(idx) == 0:
         return a
-    first, last = max(0, idx[0] - 25), min(n, idx[-1] + 1 + 45)
+    first, last = max(0, idx[0] - 25) if head else 0, min(n, idx[-1] + 1 + 45) if tail else n
     keep = int(max_gap * 100)
     pieces, cur, i = [], first, first
     while i < last:
@@ -866,7 +971,7 @@ def tighten(a, max_gap=0.34, xfade=0.03):
             i = j
         else:
             i += 1
-    pieces.append(a[cur * f: min(len(a), last * f)])
+    pieces.append(a[cur * f: min(len(a), last * f) if tail else len(a)])
     out = pieces[0]
     for p in pieces[1:]:
         out = _join(out, p, int(xfade * RATE))
@@ -892,18 +997,164 @@ def shorter_gen(conds, secs):
     return c
 
 
-def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None, accent_ref=None, gen_secs=6):
+def speed_up_flow():
+    """Klangteil durchgehend in halber Genauigkeit rechnen – die Bibliothek fällt sonst unbemerkt auf volle zurück. Die leere
+    Aufmerksamkeits-Maske entfällt. Gemessen: doppelt so schnell, Abweichung -58 dB (unhörbar)."""
+    import mlx_audio.tts.models.chatterbox.s3gen.decoder as decoder_module
+    half, full = mx.float16, mx.float32
+    dec = model.s3gen.flow.decoder
+    est = dec.estimator
+    est.set_dtype(half)
+    decoder_module.mask_to_bias = lambda mask, dtype: None
+    embed = est.time_embeddings
+    est.time_embeddings = lambda t: embed(t.astype(full)).astype(half)
+
+    def solve(x, t_span, mu, mask, spks, cond):
+        pair = lambda v: mx.concatenate([v, mx.zeros_like(v)], axis=0).astype(half)
+        mu, spks, cond = pair(mu), pair(spks), pair(cond)
+        mask = mx.concatenate([mask, mask], axis=0).astype(half)
+        x, ts, rate = x.astype(full), t_span.tolist(), dec.inference_cfg_rate
+        for now, then in zip(ts, ts[1:]):
+            d = est(mx.concatenate([x, x], axis=0).astype(half), mask, mu, mx.array([now, now]), spks, cond).astype(full)
+            x = x + (then - now) * ((1 + rate) * d[:1] - rate * d[1:])
+            mx.async_eval(x)
+        return x
+
+    object.__setattr__(dec, "solve_euler", solve)
+
+
+def speech_tokens(text, lang, cond, cfg, limit, temperature=0.8, penalty=1.2, min_p=0.05):
+    """Text → Sprach-Bausteine, einer nach dem anderen. Rechnet wie T3.inference der Bibliothek, aber ohne Leerlauf: der
+    nächste Baustein entsteht schon, während der vorige geprüft wird."""
+    from mlx_audio.lm.models.cache import make_prompt_cache
+    t3 = model.t3
+    hp = t3.hp
+    ids = model._tokenize_text(text, lang)
+    edge = lambda v: mx.full((2, 1), v, dtype=mx.int32)
+    ids = mx.concatenate([edge(hp.start_text_token), mx.concatenate([ids, ids], axis=0), edge(hp.stop_text_token)], axis=1)
+    x = t3._prepare_inference_context(t3_cond=cond, text_tokens=ids, cfg_weight=max(cfg, 1e-6)).astype(mx.float16)
+    cache = make_prompt_cache(t3.tfmr)
+    every = mx.arange(hp.speech_tokens_dict_size)
+
+    def step(x, seen):
+        h = t3.tfmr.model(inputs=None, input_embeddings=x, cache=cache)
+        l = t3.speech_head(h[:, -1:, :]).squeeze(1).astype(mx.float32)
+        l = l[0:1] + cfg * (l[0:1] - l[1:2])
+        l = mx.where(seen, mx.where(l < 0, l * penalty, l / penalty), l)
+        l = l - mx.logsumexp(l, axis=-1, keepdims=True)
+        l = mx.where(l < mx.max(l, axis=-1, keepdims=True) + math.log(min_p), -mx.inf, l)
+        y = mx.random.categorical(l / temperature)
+        return y, seen | (every == y)
+
+    y, seen = step(x, every == hp.start_speech_token)
+    mx.async_eval(y, seen)
+    for n in range(limit):
+        e = (t3.speech_emb(y[None]) + t3.speech_pos_emb.get_fixed_embedding(n + 1)).astype(mx.float16)
+        following, seen = step(mx.concatenate([e, e], axis=0), seen)
+        mx.async_eval(following, seen)
+        token = int(y.item())
+        if token == hp.stop_speech_token:
+            return
+        if token < 6561:
+            yield token
+        y = following
+
+
+# Wie schnell dieser Mac gerade ist: Bausteine je Sekunde, Sekunden Klangteil je Baustein (samt Vorlage)
+pace = {"tokens": None, "sound": None}
+
+
+def _learn(key, value):
+    pace[key] = value if pace[key] is None else 0.5 * pace[key] + 0.5 * value
+
+
+def render_sound(tokens, conds, final):
+    """Sprach-Bausteine → Ton. final=False: der Satz geht noch weiter (die letzten drei Bausteine sind nur Vorausschau)."""
+    t0 = time.time()
+    s3 = model.s3gen
+    mel = s3.flow_inference(mx.array(tokens)[None], ref_dict=conds.gen, finalize=final)
+    wav = np.array(s3.hift_inference(mel)[0].astype(mx.float32)).reshape(-1).astype(np.float32)
+    fade = np.array(s3.trim_fade)
+    if len(wav) >= len(fade):
+        wav[: len(fade)] *= fade
+    _learn("sound", (time.time() - t0) / (len(tokens) + conds.gen["prompt_token"].shape[1]))
+    return wav
+
+
+def quiet_cut(a, window=0.7):
+    """Leiseste Stelle im letzten Stück – dort stoßen Anfang und Rest aneinander."""
+    f = RATE // 100
+    n = len(a) // f
+    rms = np.sqrt((a[: n * f].reshape(n, f) ** 2).mean(axis=1))
+    smooth = np.convolve(rms, np.ones(3) / 3, mode="same")
+    lo, hi = max(1, n - int(window * 100)), n - 3
+    return (lo + int(np.argmin(smooth[lo:hi]))) * f + f // 2
+
+
+stopped = 0   # Antworten bis zu dieser Nummer sind abgebrochen
+
+
+class Stopped(Exception):
+    pass
+
+
+def synth(text, ref, lang, exaggeration, cfg, steps=10, mood=None, windows=None, accent_ref=None, stream=False, answer=0):
+    """Liefert (Ton, folgt noch etwas): den Text in einem Teil, mit stream=True bei Bedarf in zwei."""
+    # „Fein“ (10 Schritte) nimmt die volle Klang-Vorlage: trifft die Stimme messbar besser, rechnet aber etwa doppelt so lang
+    gen_secs = 10 if steps >= 10 else 6
+    def check():
+        if answer and answer <= stopped:
+            raise Stopped("abgebrochen")
+
     with lock:
+        check()
         model.s3gen.flow.n_timesteps = max(2, min(10, steps))
-        conds = conditionals(ref, exaggeration, mood, windows) if ref else None
-        if conds is not None and accent_ref and os.path.exists(accent_ref):
+        conds = conditionals(ref, exaggeration, mood, windows)
+        if accent_ref and os.path.exists(accent_ref):
             conds = with_accent(conds, accent_ref, exaggeration)
+        conds.t3.emotion_adv = mx.ones((1, 1, 1)) * exaggeration
         conds = shorter_gen(conds, gen_secs)
-        parts = [r.audio for r in model.generate(text, conds=conds, exaggeration=exaggeration, cfg_weight=cfg,
-                                                 lang_code=lang, verbose=False)]
-        audio = np.array(mx.concatenate(parts) if len(parts) > 1 else parts[0], dtype=np.float32)
+        prompt = conds.gen["prompt_token"].shape[1]
+        tokens, cut, early = [], 0, None
+        expected = 1.6 * len(text) + 10
+        t0 = time.time()
+        waited = 0.0
+        # Obergrenze: redet das Modell nach dem Satz wirr weiter, ist irgendwann Schluss
+        for token in speech_tokens(text, lang, conds.t3, cfg, limit=min(1000, 80 + 5 * len(text))):
+            check()
+            tokens.append(token)
+            n = len(tokens)
+            if not stream or early is not None or n < 40 or n % 5 or pace["sound"] is None:
+                continue
+            # Reicht der Ton bis hierher, um den Rest fertig zu rechnen? (30 % Sicherheit; mindestens 1 s muss noch kommen)
+            total = max(expected, n + 25)
+            rest = (total - n) * (time.time() - t0) / n + pace["sound"] * (total + prompt)
+            if expected - n < 25 or n / 25 - 0.8 < 1.3 * rest:
+                continue
+            t1 = time.time()
+            early = render_sound(tokens, conds, final=False)
+            cut = quiet_cut(early)
+            waited = time.time() - t1
+            yield tighten(early[:cut], tail=False), True
+        if not tokens:
+            raise ValueError("Kein Ton entstanden")
+        _learn("tokens", len(tokens) / max(1e-3, time.time() - t0 - waited))
+        check()
+        audio = render_sound(tokens, conds, final=True)
         mx.clear_cache()
-    audio = tighten(audio)
+        if early is None:
+            yield tighten(audio), False
+        else:
+            # Naht: 10 ms vom Anfang in den fertig gerechneten Satz überblenden
+            n = min(RATE // 100, len(early) - cut, len(audio) - cut)
+            rest = audio[cut:].copy()
+            if n > 0:
+                t = np.linspace(0, 1, n, dtype=np.float32)
+                rest[:n] = early[cut: cut + n] * (1 - t) + rest[:n] * t
+            yield tighten(rest, head=False), False
+
+
+def to_wav(audio):
     pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -928,25 +1179,61 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"model": MODEL, "rate": RATE}).encode())
 
     def do_POST(self):
-        if self.headers.get("X-Token") != TOKEN or self.path != "/speak":
+        global stopped
+        if self.headers.get("X-Token") != TOKEN or self.path not in ("/speak", "/stop"):
             return self._reply(403, b"{}")
+        if self.path == "/stop":
+            stopped = max(stopped, int(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["answer"]))
+            return self._reply(200, b"{}")
+        sent = False
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             t0 = time.time()
-            wav = synth(req["text"], req.get("ref") or None, req.get("lang", "de"),
-                        float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)),
-                        req.get("mood"), req.get("windows"), req.get("accent_ref"))
-            print(f"[voice] {len(req['text'])} Zeichen in {time.time() - t0:.2f} s", flush=True)
-            self._reply(200, wav, "audio/wav")
+            stream = bool(req.get("stream"))
+            parts = synth(req["text"], req["ref"], req.get("lang", "de"),
+                          float(req.get("exaggeration", 0.5)), float(req.get("cfg", 0.5)), int(req.get("steps", 10)),
+                          req.get("mood"), req.get("windows"), req.get("accent_ref"), stream,
+                          int(req.get("answer") or 0))
+            if not stream:
+                wav = to_wav(next(parts)[0])
+                parts.close()
+                print(f"[voice] {len(req['text'])} Zeichen in {time.time() - t0:.2f} s", flush=True)
+                return self._reply(200, wav, "audio/wav")
+            audio, more = next(parts)
+            first = to_wav(audio)
+            at = time.time() - t0
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sent = True
+            self.wfile.write(struct.pack("<IB", len(first), more) + first)
+            self.wfile.flush()
+            for audio, more in parts:
+                wav = to_wav(audio)
+                self.wfile.write(struct.pack("<IB", len(wav), more) + wav)
+            print(f"[voice] {len(req['text'])} Zeichen: Anfang nach {at:.2f} s, fertig nach {time.time() - t0:.2f} s", flush=True)
+        except Stopped:
+            if sent:
+                self.close_connection = True
+            else:
+                self._reply(499, b"{}")
         except Exception as e:  # Fehler an OSKAR melden, Server bleibt stehen
             print(f"[voice] error: {e}", flush=True)
+            if sent:
+                self.close_connection = True   # Antwort läuft schon – OSKAR merkt am fehlenden Ende, dass etwas fehlt
+                return
             self._reply(500, json.dumps({"error": str(e)}).encode())
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 # Aufwärmen, damit der erste echte Satz nicht die Kompilierung bezahlt
+speed_up_flow()
 try:
-    synth("Hallo.", os.environ.get("OSKAR_VOICE_WARM") or None, "de", 0.5, 0.5)
+    if os.environ.get("OSKAR_VOICE_WARM"):
+        for text in ("Hallo.", "Schön, dass du da bist."):   # der zweite Satz misst das echte Tempo
+            pace.update(tokens=None, sound=None)
+            list(synth(text, os.environ["OSKAR_VOICE_WARM"], "de", 0.5, 0.5, steps=6))
 except Exception as e:
     print(f"[voice] warmup: {e}", flush=True)
 print(f"[voice] ready on port {server.server_address[1]}", flush=True)

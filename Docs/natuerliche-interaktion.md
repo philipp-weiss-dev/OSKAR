@@ -1,5 +1,7 @@
 # OSKAR menschlicher machen – Plan für natürliche Gespräche
 
+> Stand 01.01.2027: Haru wurde aus OSKAR entfernt. Der Gesprächsmodus läuft über die normale Gesprächsschleife; die Haru-Stellen unten sind nur noch Planungsgeschichte.
+
 Ziel: OSKAR antwortet so schnell wie ein Mensch (erstes Geräusch < 0,5 s, Inhalt < 1,5 s), lässt sich unterbrechen
 und unterbricht selbst, wenn es passt – und spricht in einem Fluss statt in Satzstücken.
 

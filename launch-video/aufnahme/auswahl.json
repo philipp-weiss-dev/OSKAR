@@ -1,0 +1,68 @@
+{
+  "song1": {
+    "aufnahme": "song",
+    "marke": "taste",
+    "ab": -0.6,
+    "dauer": 7.4
+  },
+  "song2": {
+    "aufnahme": "song",
+    "marke": "senden",
+    "ab": 1.272,
+    "dauer": 9.2
+  },
+  "wecker": {
+    "aufnahme": "wecker",
+    "marke": "taste",
+    "ab": 0.5,
+    "dauer": 7.4
+  },
+  "safewake": {
+    "aufnahme": "wecker",
+    "marke": "klick 489",
+    "ab": -1.3,
+    "dauer": 3.8
+  },
+  "werk1": {
+    "aufnahme": "werk",
+    "marke": "senden",
+    "ab": -1.2,
+    "dauer": 2.6
+  },
+  "werk2": {
+    "aufnahme": "werk",
+    "marke": "fenster ",
+    "ab": 101.8,
+    "dauer": 5.8
+  },
+  "tafel1": {
+    "aufnahme": "tafel",
+    "marke": "fenster ",
+    "ab": 8.9,
+    "dauer": 3.8
+  },
+  "tafel2": {
+    "aufnahme": "tafel",
+    "marke": "fenster ",
+    "ab": 12.39,
+    "dauer": 3.8
+  },
+  "packliste": {
+    "aufnahme": "packliste",
+    "marke": "status",
+    "ab": -1.5,
+    "dauer": 3.0
+  },
+  "klimax": {
+    "aufnahme": "klimax",
+    "marke": "status",
+    "ab": -3.2,
+    "dauer": 3.8
+  },
+  "tanz": {
+    "aufnahme": "tanz",
+    "marke": "fenster ",
+    "ab": 30.499,
+    "dauer": 5.6
+  }
+}

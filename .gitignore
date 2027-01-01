@@ -22,3 +22,12 @@ __pycache__/
 # Kokoro-Umwandlung (groß, wird erzeugt)
 Tools/kokoro/model/
 Tools/kokoro/.venv/
+
+# Launch-Video: Song und Ausgabe bleiben lokal
+launch-video/assets/song.*
+launch-video/out/
+launch-video/node_modules/
+
+launch-video/public/schrift.ttf
+launch-video/public/ton.wav
+launch-video/public/szenen/

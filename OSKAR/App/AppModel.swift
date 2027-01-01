@@ -186,13 +186,10 @@ final class AppModel {
         AppIconSync.refresh()
         agent.prewarm()
         #if os(macOS)
-        // Haru-Server, die einen Absturz von OSKAR überlebt haben, belegen sonst viele GB Speicher
-        HaruServer.cleanUpOrphans()
         if CloneVoiceServer.neededByAnyPersona { CloneVoiceServer.shared.start() }
         // Nach einem Absturz mitten im Anruf stünde das Mikrofon sonst noch auf dem virtuellen Gerät
         CallDevices.restoreInput()
         CallSession.shared.onBegin = { [weak self] in
-            if self?.haruActive == true { self?.stopConversation() }
             AudioRewind.shared.stop() // Telefonate landen auch nicht im 60-Sekunden-Puffer
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
@@ -445,13 +442,13 @@ final class AppModel {
         // Nachtschicht: macht Platz, solange hier gesprochen, zugehört oder gedacht wird
         NightShift.shared.isForegroundBusy = { [weak self] in
             guard let self else { return false }
-            return self.isBusy || self.isListening || self.voiceMode || self.haruActive || self.simulation != nil || SpeechOutput.shared.isSpeaking || Self.cameraOpen
+            return self.isBusy || self.isListening || self.voiceMode || self.simulation != nil || SpeechOutput.shared.isSpeaking || Self.cameraOpen
         }
         NightShift.shared.start()
         #if os(macOS)
         MusicDucker.shared.recover()
         MacAlarms.shared.start(
-            isListening: { [weak self] in self?.isListening == true || self?.haruActive == true },
+            isListening: { [weak self] in self?.isListening == true },
             report: { [weak self] text in self?.announce(text, .report, speak: false) },
             startBriefing: { [weak self] in self?.briefAfterAlarm() })
         PhoneAlarms.shared.report = { [weak self] text in self?.announce(text, .report, speak: false) }
@@ -463,7 +460,7 @@ final class AppModel {
         #endif
     }
 
-    /// „Hey Oskar“ (Einstellungen): im Leerlauf auf die Anrede warten, dann zuhören wie nach dem Antippen.
+    /// „Hey Oskar“ bzw. „Hey Jarvis“ (Einstellungen): im Leerlauf auf die Anrede warten, dann zuhören wie nach dem Antippen.
     private func startWakeWord() {
         KnownVoices.shared.prepare()
         WakeWord.shared.start(
@@ -474,7 +471,9 @@ final class AppModel {
                 #endif
                 return true
             },
-            onWake: { [weak self] in
+            onWake: { [weak self] persona in
+                // „Hey Jarvis“: Wer gerufen wird, übernimmt – außer es klingelt, dann geht es um den Wecker
+                if let self, !self.alarmRinging { self.switchPersona(to: persona) }
                 Handoff.shared.userIsHere()
                 SwarmSignal.shared.gesture(.perk)
                 self?.listenOnce(afterWakeWord: true)
@@ -902,7 +901,7 @@ final class AppModel {
 
     /// Wie `isFree`, aber Mithören zählt nicht (im Gesprächsmodus hört er während der eigenen Antwort mit).
     private var isQuiet: Bool {
-        !isBusy && !remarking && !haruActive && simulation == nil && !Self.cameraOpen
+        !isBusy && !remarking && simulation == nil && !Self.cameraOpen
             && !SpeechOutput.shared.isSpeaking && !SpeechOutput.shared.isActive && !alarmRinging
     }
 
@@ -1795,8 +1794,7 @@ final class AppModel {
 
     func submitTyped(_ text: String) {
         // Auch getippte Fragen werden vorgelesen – abschaltbar unter Einstellungen → Stimme.
-        // Während Haru spricht, nicht dazwischenreden (Haru würde OSKARs Stimme sonst als Nutzer hören)
-        let speak = !haruActive && (voiceMode || UserDefaults.standard.object(forKey: "speakTypedReplies") as? Bool ?? true)
+        let speak = voiceMode || UserDefaults.standard.object(forKey: "speakTypedReplies") as? Bool ?? true
         Task { await send(text, speak: speak) }
     }
 
@@ -2074,17 +2072,9 @@ final class AppModel {
         QuietCompany.shared.end()
         #if os(macOS)
         // Gilt man als weg (oder ist nicht sicher erkannt), startet kein freihändiges Zuhören – sonst könnte jemand
-        // anderes einfach mit OSKAR bzw. Haru reden.
+        // anderes einfach mit OSKAR reden.
         if PresenceWatch.shared.blocksHandsFree {
             lines.append(.init(role: .system, text: "Gesprächsmodus nicht gestartet – niemand Vertrautes vor der Kamera."))
-            return
-        }
-        // Full-Duplex über Haru statt Hören-Antworten-Schleife (nicht bei Simulationen – die brauchen die Rolle –
-        // und nicht beim Mitschauen, dessen Fragen über `send` laufen)
-        // Haru bekommt den Ton direkt und kann Stimmen nicht unterscheiden – bei „nur bekannte Stimmen“ also ohne Haru.
-        if Prefs.haruEnabled, simulation == nil, !CopilotSession.shared.active, KnownVoices.shared.mode != .only {
-            voiceMode = true
-            startHaru()
             return
         }
         #endif
@@ -2102,15 +2092,6 @@ final class AppModel {
         guard voiceMode else { return }
         // Nach dem Gespräch spricht wieder OSKAR
         Personas.resetToDefault()
-        #if os(macOS)
-        if HaruConversation.shared.isActive {
-            voiceMode = false
-            status = ""
-            partial = ""
-            HaruConversation.shared.stop()   // ruft onEnded(.stopped)
-            return
-        }
-        #endif
         voiceMode = false
         SpeechOutput.shared.conversationAudio = false
         AudioHub.shared.release("conversation")
@@ -2125,73 +2106,6 @@ final class AppModel {
         isListening = false
         hearing = false
     }
-
-    /// Läuft gerade ein Haru-Gespräch? Dann spricht OSKAR nichts dazwischen.
-    var haruActive: Bool {
-        #if os(macOS)
-        return HaruConversation.shared.isActive
-        #else
-        return false
-        #endif
-    }
-
-    #if os(macOS)
-    /// Gesprächsmodus über Haru: Haru plaudert, OSKAR schreibt mit und übernimmt Aufträge („Oskar, …“).
-    private func startHaru() {
-        let haru = HaruConversation.shared
-        haru.onUser = { [weak self] text in
-            self?.lines.append(.init(role: .user, text: text))
-            self?.partial = ""
-        }
-        // Hat Haru in dieser Sitzung eine nur lokale Antwort bekommen („Wo war ich?“), kann jeder spätere Satz daraus schöpfen
-        var knowsLocal = false
-        haru.onOskar = { [weak self] text in self?.lines.append(.init(role: .oskar, text: text, localOnly: knowsLocal)) }
-        haru.onPartial = { [weak self] text in self?.partial = text }
-        // Sprechen zählt als Anwesenheit; ist man weg, prüft OSKAR, wer da spricht (ggf. Sperre → onAway beendet Haru)
-        haru.onUserSpeech = { PresenceWatch.shared.noteVoice() }
-        haru.onCommand = { [weak self] task in
-            guard let self else { return }
-            // Haru-Sitzung endet gleich danach; der normale Assistent übernimmt (schreibt den Auftrag selbst in den Chat)
-            self.voiceMode = false
-            self.status = ""
-            self.partial = ""
-            Task {
-                guard await PresenceWatch.shared.admitVoice() else {
-                    self.lines.append(.init(role: .system, text: "Nicht ausgeführt – niemand Vertrautes vor der Kamera."))
-                    return
-                }
-                await self.send(task, speak: true)
-            }
-        }
-        // Hybrid: Auftrag im Hintergrund erledigen, Haru sagt das Ergebnis – das Gespräch läuft weiter
-        haru.onBackgroundTask = { [weak self] task in
-            guard let self else { return nil }
-            guard await PresenceWatch.shared.admitVoice() else {
-                self.lines.append(.init(role: .system, text: "Nicht ausgeführt – niemand Vertrautes vor der Kamera."))
-                return nil
-            }
-            guard let answer = await self.send(task, speak: false) else { return nil }
-            if self.lines.last(where: { $0.role == .oskar && $0.text == answer })?.localOnly == true { knowsLocal = true }
-            let plain = EmotionText(answer).plain.replacingOccurrences(of: Emotion.silentMarker, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return plain.isEmpty ? nil : plain
-        }
-        haru.onEnded = { [weak self] reason in
-            guard let self else { return }
-            self.voiceMode = false
-            self.status = ""
-            self.partial = ""
-            if let m = reason.message { self.lines.append(.init(role: .system, text: m)) }
-            if case .userEnded = reason {
-                QuietCompany.shared.end()
-                let bye = Prefs.language.hasPrefix("en") ? "Alright, talk soon." : "Alles klar, bis später."
-                self.lines.append(.init(role: .oskar, text: bye))
-                Task { await SpeechOutput.shared.speak(bye) }
-            }
-        }
-        haru.start()
-    }
-    #endif
 
     private func conversationLoop() async {
         var silentRounds = 0
@@ -2570,8 +2484,6 @@ final class AppModel {
     // MARK: Simulation
 
     func startSimulation(title: String, scenario: String, language: String, speak: Bool = true) async {
-        // Haru kann keine Rolle spielen – erst beenden, die Simulation läuft im klassischen Gesprächsmodus
-        if haruActive { stopConversation() }
         do {
             let sim = try RolePlay(title: title, scenario: scenario, language: language)
             simulation = sim
@@ -2685,10 +2597,9 @@ final class AppModel {
     /// Wecker mit Briefing gestoppt. Denkt OSKAR gerade noch an etwas anderem, kurz warten statt das Briefing auszulassen.
     /// Zugehört wird dabei nicht mehr, sonst hielte OSKAR sein eigenes Briefing für eine Frage.
     private func briefAfterAlarm() {
-        // Sofort: Die Gesprächsschleife ginge sonst gleich in die nächste Runde. Haru schreibt erst noch den Zuruf mit.
-        if !haruActive { stopConversation() }
+        // Sofort: Die Gesprächsschleife ginge sonst gleich in die nächste Runde.
+        stopConversation()
         Task {
-            if haruActive { stopConversation() }
             for _ in 0..<240 where isBusy { try? await Task.sleep(for: .milliseconds(250)) }
             stopConversation()   // inzwischen neu begonnen
             if isListening { SpeechInput.shared.cancel() }

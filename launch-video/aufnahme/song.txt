@@ -1,0 +1,15 @@
+fenster 1920x1080
+vorne
+warte 2.5
+feld
+warte 2.5
+tippe Spiel einen Song.
+warte 1.1
+tippe  Mach es cinematisch.
+warte 0.7
+senden
+fertig 40
+warte 0.4
+zu
+warte 16
+ende

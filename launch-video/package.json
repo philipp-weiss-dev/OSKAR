@@ -1,0 +1,22 @@
+{
+  "name": "oskar-launch",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "ton": "uv run --python 3.12 --with numpy,scipy,soundfile,pyloudnorm ton/mischen.py",
+    "vorschau": "remotion render src/index.ts Film out/vorschau.mp4 --scale=0.5 --crf=23 --log=error",
+    "film": "remotion render src/index.ts Film out/roh.mp4 --codec=h264 --crf=14 --pixel-format=yuv420p --color-space=bt709 --muted --log=error && ton/fertig.sh",
+    "thumbnail": "remotion still src/index.ts Thumbnail out/thumbnail.png"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.553",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.553"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "typescript": "^7.1.2"
+  }
+}

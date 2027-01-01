@@ -93,11 +93,6 @@ struct SettingsView: View {
                         settingsRow("Anwesenheit", detail: Prefs.presenceOn ? (Prefs.presenceVerify ? "An – prüft, wer zurückkommt" : "An") : "Aus", symbol: "figure.walk.arrival")
                     }
                     NavigationLink {
-                        HaruSettingsView()
-                    } label: {
-                        settingsRow("Gesprächsmodus mit Haru", detail: Prefs.haruEnabled ? "An – Full-Duplex, lokal" : "Aus", symbol: "person.wave.2")
-                    }
-                    NavigationLink {
                         SituationRemindersView()
                     } label: {
                         let n = SituationWatch.shared.reminders.count

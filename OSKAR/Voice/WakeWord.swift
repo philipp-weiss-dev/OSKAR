@@ -12,7 +12,8 @@ extension Prefs {
     }
 }
 
-/// „Hey Oskar“: wartet im Leerlauf auf die Anrede und startet dann das normale Zuhören.
+/// „Hey Oskar“ (oder „Hey“ und der Name einer anderen Persona): wartet im Leerlauf auf die Anrede und startet dann das
+/// normale Zuhören. Wer gerufen wird, übernimmt.
 ///
 /// Erkannt wird nur auf dem Gerät (SpeechAnalyzer). Gehörtes ohne Anrede wird laufend verworfen; behalten werden nur die
 /// letzten Sekunden Ton im Arbeitsspeicher, damit „Hey Oskar, wie wird das Wetter?“ in einem Zug funktioniert:
@@ -31,14 +32,17 @@ final class WakeWord {
     }
 
     @ObservationIgnored private var isAllowed: () -> Bool = { false }
-    @ObservationIgnored private var onWake: () -> Void = {}
+    @ObservationIgnored private var onWake: (String) -> Void = { _ in }
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private let tape = Tape()
-    /// Laufende Erkennung (AnalyzerSession – gespeicherte Properties dürfen keine @available-Typen haben).
-    @ObservationIgnored private var session: AnyObject?
+    /// Laufende Erkennung, je Sprache eine (AnalyzerSession – gespeicherte Properties dürfen keine @available-Typen haben).
+    /// Nur die eingestellte Sprache reicht nicht: Der englische Erkenner macht aus deutschen Sätzen samt Namen Unsinn.
+    @ObservationIgnored private var sessions: [AnyObject] = []
     @ObservationIgnored private var lastText = Date()
     @ObservationIgnored private var triggeredAt: Date?
+    /// Wen die letzte Anrede gemeint hat (Persona-ID).
+    @ObservationIgnored private(set) var called = Persona.defaultID
     @ObservationIgnored private var retryAt = Date.distantPast
     /// Prüft gerade, ob eine bekannte Stimme gerufen hat.
     @ObservationIgnored private var checking = false
@@ -48,7 +52,7 @@ final class WakeWord {
     private init() {}
 
     /// Einmal beim Start der App. `isAllowed`: Ist OSKAR gerade frei (hört, denkt und spricht nicht)?
-    func start(isAllowed: @escaping () -> Bool, onWake: @escaping () -> Void) {
+    func start(isAllowed: @escaping () -> Bool, onWake: @escaping (_ persona: String) -> Void) {
         self.isAllowed = isAllowed
         self.onWake = onWake
         refresh()
@@ -91,11 +95,11 @@ final class WakeWord {
         if engine == nil {
             guard Date() >= retryAt else { return }
             await open()
-        } else if #available(macOS 26.0, iOS 26.0, *), let s = session as? AnalyzerSession, !s.text.isEmpty {
+        } else if #available(macOS 26.0, iOS 26.0, *), case let texts = (sessions as? [AnalyzerSession] ?? []).map(\.text), texts.contains(where: { !$0.isEmpty }) {
             let quiet = Date().timeIntervalSince(lastText)
-            if quiet > Self.nameAloneAfter, Self.isNameAlone(s.text) {
-                wakeUp()
-            } else if quiet > 4 || s.text.count > 600 {
+            if quiet > Self.nameAloneAfter, let id = texts.lazy.compactMap({ Self.nameAlone($0) }).first {
+                wakeUp(id)
+            } else if quiet > 4 || texts.contains(where: { $0.count > 600 }) {
                 // Gehörtes war nicht für OSKAR → verwerfen und frisch weiterhören
                 await renewSession()
             }
@@ -111,7 +115,7 @@ final class WakeWord {
     private func open() async {
         guard await SpeechInput.requestPermissions() else { return fail("Zugriff auf Mikrofon oder Spracherkennung fehlt.") }
         await renewSession()
-        guard session != nil else { return fail("Sprachmodell noch nicht bereit – wird geladen oder fehlt für diese Sprache.") }
+        guard !sessions.isEmpty else { return fail("Sprachmodell noch nicht bereit – wird geladen oder fehlt für diese Sprache.") }
         // Während des Wartens kann sich alles geändert haben (angetippt, ausgeschaltet)
         guard Prefs.wakeWord, !Task.isCancelled, mayListen else { return close() }
         let engine = AVAudioEngine()
@@ -142,34 +146,49 @@ final class WakeWord {
 
     private func renewSession() async {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
-        guard let new = await AnalyzerSession.make(language: Prefs.language, fast: true) else { return }
-        guard triggeredAt == nil else { return new.cancel() }   // inzwischen ausgelöst
-        new.onText = { [weak self] text in self?.heard(text) }
-        new.onError = { [weak self] _ in self?.fail("Spracherkennung unterbrochen.") }
-        let old = session as? AnalyzerSession
-        session = new
+        let new = await Self.makeSessions()
+        guard !new.isEmpty else { return }
+        guard triggeredAt == nil else { return new.forEach { $0.cancel() } }   // inzwischen ausgelöst
+        for (i, s) in new.enumerated() {
+            s.onText = { [weak self] text in self?.heard(text) }
+            // Fällt die zweite Sprache aus, weiter mit der eingestellten
+            if i == 0 { s.onError = { [weak self] _ in self?.fail("Spracherkennung unterbrochen.") } }
+        }
+        let old = sessions as? [AnalyzerSession] ?? []
+        sessions = new
         lastText = Date()
-        tape.feed { new.feeder.append($0) }
-        old?.cancel()
-        new.start()
+        let feeders = new.map(\.feeder)
+        tape.feed { b in feeders.forEach { $0.append(b) } }
+        old.forEach { $0.cancel() }
+        new.forEach { $0.start() }
+    }
+
+    /// Erkenner für die eingestellte und eine weitere Sprache, in der OSKAR zuhört.
+    @available(macOS 26.0, iOS 26.0, *)
+    private static func makeSessions() async -> [AnalyzerSession] {
+        var out: [AnalyzerSession] = []
+        for l in SpeechInput.listenLanguages(primary: Prefs.language).prefix(2) {
+            if let s = await AnalyzerSession.make(language: l, fast: true) { out.append(s) }
+        }
+        return out
     }
 
     private func heard(_ text: String) {
         lastText = Date()
-        if Self.contains(text) { wakeUp() }
+        if let c = Self.call(in: text) { wakeUp(c.persona) }
     }
 
-    private func wakeUp() {
+    private func wakeUp(_ id: String) {
         guard triggeredAt == nil, !checking, engine != nil, mayListen else { return }
         // Nur bekannte Stimmen: erst prüfen, wer da ruft (einen klingelnden Wecker darf jeder ausmachen)
-        guard KnownVoices.shared.mode == .only, !Self.alarmRings else { return trigger() }
+        guard KnownVoices.shared.mode == .only, !Self.alarmRings else { return trigger(id) }
         checking = true
-        let heard = session
+        let heard = sessions.first
         Task {
             let admitted = await KnownVoices.shared.admitsCall(tape.buffers)
             checking = false
-            guard session === heard, engine != nil, mayListen else { return }
-            if admitted { trigger() } else { await renewSession() }
+            guard sessions.first === heard, engine != nil, mayListen else { return }
+            if admitted { trigger(id) } else { await renewSession() }
         }
     }
 
@@ -181,11 +200,12 @@ final class WakeWord {
         #endif
     }
 
-    private func trigger() {
+    private func trigger(_ id: String) {
         guard triggeredAt == nil else { return }
+        called = id
         triggeredAt = Date()
         tape.keepAll()
-        onWake()
+        onWake(id)
     }
 
     /// SpeechInput öffnet gleich das Mikrofon: Mithören beenden. Nach der Anrede gibt es den Ton der letzten Sekunden zurück.
@@ -201,8 +221,8 @@ final class WakeWord {
         engine?.stop()
         engine = nil
         tape.clear()
-        if #available(macOS 26.0, iOS 26.0, *) { (session as? AnalyzerSession)?.cancel() }
-        session = nil
+        if #available(macOS 26.0, iOS 26.0, *) { (sessions as? [AnalyzerSession])?.forEach { $0.cancel() } }
+        sessions = []
         triggeredAt = nil
         if state == .waiting { state = .paused }
         #if os(iOS)
@@ -221,15 +241,55 @@ final class WakeWord {
     // beides zählt, der bloße Name aber nur, wenn danach nichts kommt: „Oskar hat angerufen“ ist keine Anrede.
     private static let nameAloneAfter = 1.0
     private static let name = #"\bos[ck]+[ae]r?\b"#
-    private static let call = #"\b(?:hey|hei|hej|hay|ey|he|her|herr|hi|hallo|okay|ok)\b[\s,.!–-]*"# + name
+    private static let oskarCall = #"\b(?:hey|hei|hej|hay|ey|he|her|herr|hi|hallo|okay|ok)\b[\s,.!–-]*"# + name
 
-    private static func contains(_ text: String) -> Bool {
-        text.range(of: call, options: [.regularExpression, .caseInsensitive]) != nil
+    /// „Hey“ vor den übrigen Namen, samt Verhörern – ohne „Hallo“ und „Okay“: Personas können heißen wie echte Menschen.
+    private static let hey = #"\b(?:hey|hei|hej|hay|ey|he|her|herr|hi)\b[\s,.!–-]*"#
+    /// So wird „Hey“ auch noch verhört – zählt nur vor langen, unverwechselbaren Namen („Hello Altron“, aber nicht „Hallo Max“).
+    private static let heyMisheard = #"\b(?:hel|hell|hello|hallo|hiya|tell you|tell your)\b[\s,.!–-]*"#
+
+    /// Die erste Anrede im Text und wen sie meint.
+    private static func call(in text: String) -> (range: Range<String.Index>, persona: String)? {
+        var best = text.range(of: oskarCall, options: [.regularExpression, .caseInsensitive]).map { ($0, Persona.defaultID) }
+        let others = Personas.custom
+        for (greeting, personas) in [(hey, others), (heyMisheard, others.filter { Personas.soundKey($0.name).count >= 5 })] where !personas.isEmpty {
+            var from = text.startIndex
+            while let h = text.range(of: greeting, options: [.regularExpression, .caseInsensitive], range: from..<text.endIndex) {
+                if let b = best, b.0.lowerBound <= h.lowerBound { break }
+                if let (end, id) = spokenName(text[h.upperBound...], of: personas) { best = (h.lowerBound..<end, id); break }
+                from = h.upperBound
+            }
+        }
+        return best.map { (range: $0.0, persona: $0.1) }
     }
 
-    /// Nur der Name, höchstens mit einem kurzen (verhörten) Wort davor.
-    private static func isNameAlone(_ text: String) -> Bool {
-        text.range(of: "^\\W*(?:\\p{L}{1,4}\\W+)?" + name + "\\W*$", options: [.regularExpression, .caseInsensitive]) != nil
+    /// Beginnt der Text mit dem Namen einer dieser Personas (auch ähnlich klingend)? Dann: wo er endet und wer es ist.
+    private static func spokenName(_ text: Substring, of personas: [Persona]) -> (end: String.Index, id: String)? {
+        for p in personas {
+            let wanted = words(p.name[...]).map { $0.lowercased() }
+            let said = words(text).prefix(wanted.count)
+            guard !wanted.isEmpty, said.count == wanted.count, let end = said.last?.endIndex,
+                  zip(said, wanted).allSatisfy({ $0.lowercased() == $1 })
+                    || Personas.canonicalNames(in: said.joined(separator: " ")).lowercased() == p.name.lowercased() else { continue }
+            return (end, p.id)
+        }
+        return nil
+    }
+
+    private static func words(_ text: Substring) -> [Substring] { text.split { !$0.isLetter && !$0.isNumber } }
+
+    /// Nur ein Name, höchstens mit einem kurzen (verhörten) Wort davor – wen er meint.
+    private static func nameAlone(_ text: String) -> String? {
+        if text.range(of: "^\\W*(?:\\p{L}{1,4}\\W+)?" + name + "\\W*$", options: [.regularExpression, .caseInsensitive]) != nil {
+            return Persona.defaultID
+        }
+        let all = words(text[...])
+        guard let first = all.first else { return nil }
+        for start in first.count <= 4 ? all.prefix(2) : all.prefix(1) {
+            if let (end, id) = spokenName(text[start.startIndex...], of: Personas.custom),
+               !text[end...].contains(where: { $0.isLetter || $0.isNumber }) { return id }
+        }
+        return nil
     }
 
     /// Was nach „Hey Oskar“ kommt – nil, solange die Anrede (noch) nicht im Text steht.
@@ -242,14 +302,30 @@ final class WakeWord {
     /// Wo der Satz nach der Anrede beginnt.
     static func commandStart(in text: String) -> String.Index? {
         // Die genauere Erkennung verschluckt manchmal das „Hey“ – dann zählt der Name allein
-        guard let r = text.range(of: call, options: [.regularExpression, .caseInsensitive])
-                ?? text.range(of: name, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        return text[r.upperBound...].firstIndex { $0.isLetter || $0.isNumber } ?? text.endIndex
+        guard let end = call(in: text)?.range.upperBound ?? nameEnd(in: text) ?? misheardEnd(in: text) else { return nil }
+        return text[end...].firstIndex { $0.isLetter || $0.isNumber } ?? text.endIndex
+    }
+
+    private static func nameEnd(in text: String) -> String.Index? {
+        if let r = text.range(of: name, options: [.regularExpression, .caseInsensitive]) { return r.upperBound }
+        let called = Personas.custom.filter { $0.id == shared.called }
+        return called.isEmpty ? nil : words(text[...]).lazy.compactMap { spokenName(text[$0.startIndex...], of: called)?.end }.first
+    }
+
+    /// Gerufen wurde schon – versteht die genauere Erkennung den Namen ganz anders („Hey Travis“, „Hi, Charlie“), ist es das
+    /// Wort nach dem Gruß. Fehlt auch der Gruß, zählt ein ganzer Satz so, wie er ist: besser als die Frage zu verlieren.
+    private static func misheardEnd(in text: String) -> String.Index? {
+        let word = #"\b[\s,.!–-]*(?:[\p{L}\p{N}]+)?"#
+        for p in [#"\b(?:hey|hei|hej|hay)"# + word, #"^\W*(?:hi|hel|hello|hallo|hiya)"# + word] {
+            if let r = text.range(of: p, options: [.regularExpression, .caseInsensitive]) { return r.upperBound }
+        }
+        return words(text[...]).count >= 3 ? text.startIndex : nil
     }
 
     /// Die letzten Sekunden Ton (nur im Arbeitsspeicher), vom Audio-Thread beschrieben.
     private final class Tape: @unchecked Sendable {
-        private static let seconds = 4.0
+        /// (ein schwer verständlicher Name steht manchmal erst nach 5 s im Text – die Anrede muss dann noch drauf sein)
+        private static let seconds = 6.0
         /// Nach dem Auslösen bis zur Übergabe nichts wegwerfen – aber auch nicht endlos sammeln.
         private static let secondsKept = 12.0
         private let lock = NSLock()
@@ -296,22 +372,23 @@ final class WakeWord {
         for path in paths.split(separator: ",").map(String.init) {
             let label = (path as NSString).lastPathComponent
             guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { print("[OSKAR.Wake] \(label): nicht lesbar"); continue }
-            var made = await AnalyzerSession.make(language: Prefs.language, fast: true)
-            for _ in 0..<10 where made == nil {   // Sprachmodell noch nicht bereit
+            var quick = await makeSessions()
+            for _ in 0..<10 where quick.isEmpty {   // Sprachmodell noch nicht bereit
                 try? await Task.sleep(for: .seconds(1))
-                made = await AnalyzerSession.make(language: Prefs.language, fast: true)
+                quick = await makeSessions()
             }
-            guard let quick = made else { print("[OSKAR.Wake] \(label): kein Sprachmodell"); continue }
+            guard !quick.isEmpty else { print("[OSKAR.Wake] \(label): kein Sprachmodell"); continue }
             let tape = Tape()
-            tape.feed { quick.feeder.append($0) }
-            var woke: Double?
+            let feeders = quick.map(\.feeder)
+            tape.feed { b in feeders.forEach { $0.append(b) } }
+            var woke: Double?, who = ""
             let began = Date()
             var changed = Date()
-            quick.onText = { t in
+            for q in quick { q.onText = { t in
                 changed = Date()
-                if woke == nil, contains(t) { woke = Date().timeIntervalSince(began) - 1; tape.keepAll() }
-            }
-            quick.start()
+                if woke == nil, let c = call(in: t) { who = c.persona; shared.called = who; woke = Date().timeIntervalSince(began) - 1; tape.keepAll() }
+            } }
+            quick.forEach { $0.start() }
             let step = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
             // 1 s Stille (das Mikrofon läuft ja schon), die Datei, 2,5 s Stille
             for i in -10 ..< 600 {
@@ -320,20 +397,26 @@ final class WakeWord {
                 else if Double(i) / 10 > Double(file.length) / file.processingFormat.sampleRate + 2.5 { break }
                 else { b.frameLength = step; memset(b.floatChannelData![0], 0, Int(step) * 4) }
                 tape.append(b)
-                if woke == nil, isNameAlone(quick.text), Date().timeIntervalSince(changed) > nameAloneAfter {
+                if woke == nil, let id = quick.lazy.compactMap({ nameAlone($0.text) }).first, Date().timeIntervalSince(changed) > nameAloneAfter {
+                    who = id; shared.called = id
                     woke = Date().timeIntervalSince(began) - 1; tape.keepAll()
                 }
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            let quickText = await quick.finish()
+            var quickText = ""
+            for q in quick { quickText += (quickText.isEmpty ? "" : " / ") + (await q.finish()) }
             var then = "-"
-            if woke != nil, let exact = await AnalyzerSession.make(language: Prefs.language) {
-                for b in tape.buffers { exact.feeder.append(b) }
-                exact.start()
-                let t = await exact.finish()
-                then = "„\(t)“ → Auftrag: \(command(in: t).map { "„\($0)“" } ?? "nil")"
+            if woke != nil {
+                then = ""
+                for l in SpeechInput.listenLanguages(primary: Prefs.language) {
+                    guard let exact = await AnalyzerSession.make(language: l) else { continue }
+                    for b in tape.buffers { exact.feeder.append(b) }
+                    exact.start()
+                    let t = await exact.finish()
+                    then += "\(l) \(String(format: "%.2f", exact.confidence ?? 0)) → \(command(in: t).map { "„\($0)“" } ?? "nil (\(t))")  "
+                }
             }
-            print("[OSKAR.Wake] \(label): ausgelöst \(woke.map { String(format: "nach %.1f s", $0) } ?? "nein") | „\(quickText)“ | \(then)")
+            print("[OSKAR.Wake] \(label): ausgelöst \(woke.map { String(format: "nach %.1f s", $0) + " für " + (Personas.all.first { $0.id == who }?.name ?? "?") } ?? "nein") | „\(quickText)“ | \(then)")
             fflush(stdout)
         }
         print("[OSKAR.Wake] fertig"); fflush(stdout)

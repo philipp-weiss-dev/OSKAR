@@ -169,6 +169,8 @@ final class Assistant {
                         answer = try await claude.ask(text)
                     }
                 case .kit:
+                    kit.onSpeech = onSpeech
+                    defer { kit.onSpeech = nil }
                     answer = try await kit.ask(text)
                 case .local:
                     guard #available(iOS 26.0, macOS 26.0, *) else { continue }

@@ -245,7 +245,7 @@ struct KnownVoicesView: View {
     private var footer: String {
         var text = "Ausblenden: Sprichst du, während andere reden oder der Fernseher läuft, zählt nur, was du sagst. Reden zwei genau gleichzeitig, kann trotzdem etwas durcheinandergeraten.\n\nNur bekannte Stimmen: Alle anderen können OSKAR per Sprache nicht steuern, auch nicht mit „Hey Oskar“. "
         #if os(macOS)
-        text += "Einen klingelnden Wecker darf weiterhin jeder ausmachen. Das Gespräch läuft dann ohne Haru, weil Haru Stimmen nicht unterscheiden kann. "
+        text += "Einen klingelnden Wecker darf weiterhin jeder ausmachen. "
         #endif
         return text + "Das ist kein Schloss: Eine Aufnahme oder gute Nachahmung deiner Stimme kann durchkommen."
     }

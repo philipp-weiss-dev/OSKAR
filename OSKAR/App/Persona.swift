@@ -197,6 +197,8 @@ enum Personas {
             let patterns = [
                 // Anrede am Anfang: „Luna, …“ / „Hey Luna …“ / „Hallo Luna“ / nur der Name
                 #"^\s*(?:hey |hallo |hi |hello |ok |okay |jo |yo )?"# + name + #"\s*(?:[,!?:.]|$)"#,
+                // „Hey Luna wie wird das Wetter“ – gesprochen fehlt das Komma oft
+                #"^\s*hey,?\s+"# + name + #"(?![\p{L}\d])"#,
                 // Deutsch
                 #"\b(?:mit|zu|an)\s+"# + fill + n + #"\s+(?:\S+\s+){0,3}(?:reden|sprechen|quatschen|unterhalten|wechseln|schalten|gehen)"#,
                 // „gib mir Max 3 Tipps“ ist kein Wechsel → nach dem Namen muss der Satz enden (oder „bitte“, „zurück“ …)

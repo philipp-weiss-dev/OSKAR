@@ -199,6 +199,7 @@ final class SwarmBoard {
         case .formula:
             // Ein Satz ist keine Formel („Elektronegativität: O 3,44“) und würde ohne Wortabstände gesetzt
             if !l.body.contains(where: { "\\=^_".contains($0) }), l.body.range(of: #"\p{L}{5,}"#, options: .regularExpression) != nil { var t = l; t.kind = .text; return set(t, plots: []) }
+            if BoardMath.sentence(l.body) { var t = l; t.kind = .text; return set(t, plots: []) }
             // Ohne TeX-Befehle sind mehrere Leerzeichen als Abstand gemeint
             let body = l.body.contains("\\") ? l.body : l.body.replacingOccurrences(of: #"\s{2,}"#, with: #"\\quad "#, options: .regularExpression)
             var b = BoardMath.formula(body, size: unit * 1.3)

@@ -1,0 +1,11 @@
+fenster 1920x1080
+vorne
+warte 2.5
+feld
+warte 1.2
+tippe Mach mir eine Packliste für drei Tage Wandern als PDF.
+warte 0.5
+senden
+fertig 70
+warte 5
+ende

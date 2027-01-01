@@ -1,0 +1,13 @@
+fenster 1920x1080
+vorne
+warte 2.5
+feld
+warte 1.2
+tippe Bau mir eine App, die unsere Urlaubskosten aufteilt.
+warte 0.6
+senden
+warte 1.6
+zu
+fertig 240
+warte 14
+ende

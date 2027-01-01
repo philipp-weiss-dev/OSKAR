@@ -3,10 +3,10 @@ import AVFoundation
 import Speech
 import os
 
-/// Lokale Spracherkennung neben Haru – auf demselben Mikrofonstrom. Liefert den Text des laufenden Abschnitts;
+/// Lokale Spracherkennung für Telefonate – auf einem laufenden Tonstrom. Liefert den Text des laufenden Abschnitts;
 /// `cut()` beginnt einen neuen (nach jeder erkannten Äußerung). Ab macOS 26 SpeechAnalyzer, sonst SFSpeechRecognizer.
 @MainActor
-final class HaruTranscriber {
+final class CallTranscriber {
     /// Text seit dem letzten `cut()`.
     var onText: ((String) -> Void)?
     /// Der Erkenner hat den Abschnitt von sich aus abgeschlossen – jetzt verarbeiten (danach `cut()`).
@@ -52,31 +52,31 @@ final class HaruTranscriber {
         if #available(macOS 26.0, *), let session = await AnalyzerSession.make(language: language, fast: fast) {
             guard !stopped else { session.cancel(); return }
             session.onText = { [weak self] text in self?.analyzerText(text) }
-            session.onError = { error in SpotifyService.log("Haru: Spracherkennung (Analyzer) – \(error.localizedDescription)") }
+            session.onError = { error in SpotifyService.log("Anruf: Spracherkennung (Analyzer) – \(error.localizedDescription)") }
             let feeder = session.feeder
             sink.set { feeder.append($0) }
             analyzerCancel = { session.cancel() }
             analyzerFlush = { await session.flush() }
             session.start()
             available = true
-            SpotifyService.log("Haru: Mitschrift über SpeechAnalyzer (\(language)).")
+            SpotifyService.log("Anruf: Mitschrift über SpeechAnalyzer (\(language)).")
             return
         }
         guard !stopped else { return }
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            SpotifyService.log("Haru: Spracherkennung nicht erlaubt – ohne Mitschrift und Sprachbefehle.")
+            SpotifyService.log("Anruf: Spracherkennung nicht erlaubt – ohne Mitschrift und Sprachbefehle.")
             available = false
             return
         }
         guard let r = SFSpeechRecognizer(locale: Locale(identifier: language)), r.isAvailable else {
-            SpotifyService.log("Haru: keine Spracherkennung für \(language) – ohne Mitschrift und Sprachbefehle.")
+            SpotifyService.log("Anruf: keine Spracherkennung für \(language) – ohne Mitschrift und Sprachbefehle.")
             available = false
             return
         }
         recognizer = r
         available = true
         startRequest()
-        SpotifyService.log("Haru: Mitschrift über SFSpeechRecognizer (\(language)\(r.supportsOnDeviceRecognition ? ", lokal" : "")).")
+        SpotifyService.log("Anruf: Mitschrift über SFSpeechRecognizer (\(language)\(r.supportsOnDeviceRecognition ? ", lokal" : "")).")
     }
 
     private var fast = false
@@ -181,7 +181,7 @@ final class HaruTranscriber {
         let quick = Date().timeIntervalSince(requestStarted) < 3
         quickFailures = quick ? quickFailures + 1 : 0
         if quickFailures >= 5 {
-            SpotifyService.log("Haru: Spracherkennung fällt wiederholt aus (\(error.localizedDescription)) – weiter ohne Mitschrift und Sprachbefehle.")
+            SpotifyService.log("Anruf: Spracherkennung fällt wiederholt aus (\(error.localizedDescription)) – weiter ohne Mitschrift und Sprachbefehle.")
             available = false
             generation += 1
             sink.set(nil)

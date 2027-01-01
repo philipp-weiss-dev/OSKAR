@@ -1,0 +1,12 @@
+fenster 1920x1080
+vorne
+warte 1.5
+feld
+warte 0.5
+tippe Öffne die Reisekasse und trag ein: Anna, Ben und Cem fahren mit. Anna hat 120 € für die Hütte bezahlt, Ben 90 € für das Auto, Cem 45,60 € fürs Essen. Alles für alle drei.
+senden
+warte 0.5
+zu
+fertig 75
+warte 9
+ende

@@ -1,4 +1,7 @@
 import AVFoundation
+#if os(macOS)
+import CoreAudio
+#endif
 
 /// Eine gemeinsame Audio-Engine für OSKARs Stimme – im Gesprächsmodus am Mac auch fürs Mikrofon.
 ///
@@ -29,7 +32,7 @@ final class AudioHub {
     /// Gesprächsmodus an/aus: Echounterdrückung für Lautsprecher-Betrieb (macOS; iOS macht das über den voiceChat-Modus).
     func setConversation(_ on: Bool) {
         #if os(macOS)
-        let want = on && Prefs.echoCancel && !HaruAudio.defaultInputIsBluetooth()
+        let want = on && Prefs.echoCancel && !Self.defaultInputIsBluetooth()
         guard want != voiceProcessing else { return }
         let wasRunning = engine.isRunning
         engine.stop()
@@ -70,3 +73,21 @@ final class AudioHub {
 
     func isUsed(by who: String) -> Bool { users.contains(who) }
 }
+
+#if os(macOS)
+extension AudioHub {
+    /// Ist der Standard-Eingang ein Bluetooth-Gerät (AirPods & Co.)?
+    static func defaultInputIsBluetooth() -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var dev = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr, dev != 0 else { return false }
+        addr.mSelector = kAudioDevicePropertyTransportType
+        var t: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &t) == noErr else { return false }
+        return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+    }
+}
+#endif

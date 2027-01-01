@@ -55,7 +55,7 @@ final class CallSession {
     @ObservationIgnored private var wire: CallWire?
     @ObservationIgnored private var mouth = CallMouth()
     @ObservationIgnored private var hearing = CallHearing()
-    @ObservationIgnored private var transcriber = HaruTranscriber()
+    @ObservationIgnored private var transcriber = CallTranscriber()
     @ObservationIgnored private var text = ""
     @ObservationIgnored private var textAt = Date.distantPast
     @ObservationIgnored private var notes: [String] = []
@@ -117,7 +117,7 @@ final class CallSession {
         for t in Self.sentences(plan.opening) + Self.sentences(Self.moment) + Self.sentences(Self.askUser) + [Self.stillThere] { clips[t] = await Self.voice(t) }
         guard clips.count > 3 else { throw CallError("Meine Stimme ließ sich nicht laden. Ich habe nicht angerufen.") }
         guard let cable = await CallDevices.loopback(asMicrophone: wire is PhoneWire) else { throw CallError(Self.noCable) }
-        mouth = CallMouth(); hearing = CallHearing(); transcriber = HaruTranscriber()
+        mouth = CallMouth(); hearing = CallHearing(); transcriber = CallTranscriber()
         TurnAudio.shared.reset()
         SmartTurn.shared.load()
         try mouth.start(on: cable)

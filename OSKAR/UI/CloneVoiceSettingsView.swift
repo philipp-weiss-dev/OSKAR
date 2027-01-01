@@ -78,11 +78,11 @@ struct CloneVoiceSettingsView: View {
                 }
                 .onChange(of: steps) { _, s in Prefs.cloneVoiceSteps = s; server.qualityChanged() }
                 if !CloneVoiceServer.isInstalled {
-                    Text("Einmalig im Terminal: sh Tools/voice/setup.sh (lädt mlx-audio und das Stimm-Modell, ca. 3 GB).")
+                    Text("Einmalig im Terminal: sh Tools/voice/setup.sh (lädt mlx-audio und das Stimm-Modell Chatterbox V3, ca. 3 GB).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Die Stimme wird lokal auf diesem Mac erzeugt (Chatterbox, Open Source). Aufnahmen und Texte verlassen den Mac nicht. Bis der Server bereit ist, spricht OSKAR mit der normalen Stimme. OSKAR fängt erst an zu sprechen, wenn genug vorausberechnet ist – dann gibt es keine Lücken mitten in der Antwort. „Schnell“ verkürzt die Wartezeit am Anfang, „Fein“ klingt etwas sauberer.")
+                Text("Die Stimme wird lokal auf diesem Mac erzeugt (Chatterbox, Open Source). Aufnahmen und Texte verlassen den Mac nicht. Bis der Server bereit ist, spricht OSKAR mit der normalen Stimme. OSKAR fängt erst an zu sprechen, wenn genug vorausberechnet ist – dann gibt es keine Lücken mitten in der Antwort. „Schnell“ verkürzt die Wartezeit am Anfang, „Fein“ trifft die Stimme am besten, rechnet aber etwa doppelt so lange.")
             }
 
             Section("Meine Stimmen") {

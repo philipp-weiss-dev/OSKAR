@@ -1,0 +1,13 @@
+fenster 1920x1080
+vorne
+warte 2.5
+feld
+warte 1.2
+tippe Schreib mir die pq-Formel an die Tafel.
+warte 0.5
+senden
+warte 0.8
+zu
+fertig 60
+warte 20
+ende

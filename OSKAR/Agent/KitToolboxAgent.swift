@@ -7,7 +7,12 @@ import Foundation
 final class KitToolboxAgent {
     nonisolated static let defaultBaseURL = "https://ki-toolbox.scc.kit.edu/api/v1"
     var onStatus: ((String) -> Void)?
+    /// Gesprochene Runde: Text geht satzweise hierhin, sobald er entsteht (nil = nicht streamen).
+    var onSpeech: ((String) -> Void)?
     private var history: [JSON] = []
+    /// Erfahrungen zur laufenden Anfrage und die Stelle ihrer Nutzernachricht. Sie stehen dort statt im System-Prompt, damit
+    /// dieser gleich bleibt (Cache des Servers), und kommen nur beim Senden dazu, nicht in den Verlauf.
+    private var turnLessons: (text: String, at: Int)?
     /// Eigener System-Prompt statt OSKARs (z. B. für Rollenspiele).
     private var systemOverride: String?
     private var lastActivity = Date.distantPast
@@ -68,6 +73,9 @@ final class KitToolboxAgent {
         let f = DateFormatter(); f.locale = Locale(identifier: Prefs.language); f.dateFormat = "EEEE, d. MMMM yyyy, HH:mm"
         let focus = history.isEmpty ? "" : " Neue Anfrage – bearbeite nur diese; frühere Nachrichten sind bloß Kontext, frühere Aufgaben sind erledigt."
         history.append(["role": "user", "content": .string("[Jetzt: \(f.string(from: Date())); \(DayContext.line()).\(focus)\(Humanity.turnNote())]\n\(text)")])
+        let lessons = Lessons.promptBlock
+        turnLessons = lessons.isEmpty ? nil : (lessons, checkpoint)
+        defer { turnLessons = nil }
         do {
             var nudges = 0
             var planChecked = false
@@ -76,7 +84,9 @@ final class KitToolboxAgent {
                 try Task.checkCancellation()
                 let wrapUp = round == OskarAgent.stepBudget
                 if wrapUp { history.append(["role": "user", "content": .string(OskarAgent.wrapUpNote)]) }
-                let message = try await complete(withTools: wrapUp ? false : Prefs.kitToolsEnabled)
+                // Nicht mehr vorab vorlesen, sobald am Mac gehandelt wurde: dann wird das Ergebnis erst geprüft
+                let speech = OskarAgent.actedOnMac || OskarAgent.actedOnWeb || ToolBox.taskResult != nil ? nil : onSpeech.map(SpeechGate.init)
+                let message = try await complete(withTools: wrapUp ? false : Prefs.kitToolsEnabled, speech: speech)
                 history.append(message)
                 guard let calls = message["tool_calls"]?.array, !calls.isEmpty else {
                     let answer = message["content"]?.string ?? ""
@@ -102,6 +112,7 @@ final class KitToolboxAgent {
                         history.append(["role": "user", "content": .string(OskarAgent.verifyNote(request: text))])
                         continue
                     }
+                    speech?.accept()
                     return OskarAgent.honestFinal(answer)
                 }
                 // Vor der ersten Aktion am Mac: Plan auf Sinn prüfen lassen (geplante Aufrufe werden noch nicht ausgeführt).
@@ -153,14 +164,19 @@ final class KitToolboxAgent {
     /// Anderes Modell als das eingestellte, z. B. ein schnelleres fürs Telefonat.
     private var modelOverride: String?
 
-    private func complete(withTools: Bool = Prefs.kitToolsEnabled) async throws -> JSON {
+    private func complete(withTools: Bool = Prefs.kitToolsEnabled, speech: SpeechGate? = nil) async throws -> JSON {
         guard !key.isEmpty else { throw err("Kein KI-Toolbox-API-Key hinterlegt.") }
         guard let url = URL(string: baseURL + "/chat/completions") else { throw err("Ungültige KI-Toolbox-URL.") }
+        var messages = history
+        if let l = turnLessons, messages.indices.contains(l.at), let asked = messages[l.at]["content"]?.string {
+            messages[l.at] = ["role": "user", "content": .string("\(l.text)\n\n\(asked)")]
+        }
         var body: [String: JSON] = [
             "model": .string(modelOverride ?? Personas.active.kitModel),
-            "messages": .array([["role": "system", "content": .string(systemOverride ?? OskarAgent.systemPrompt)]] + history),
+            "messages": .array([["role": "system", "content": .string(systemOverride ?? OskarAgent.systemPrompt(lessons: false))]] + messages),
         ]
         if withTools { body["tools"] = .array(tools) }
+        if speech != nil { body["stream"] = true }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -169,14 +185,23 @@ final class KitToolboxAgent {
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSON.object(body).data()
 
-        let data: Data, response: URLResponse
+        let json: JSON?, data: Data, status: Int
         do {
-            (data, response) = try await URLSession.shared.data(for: req)
+            let response: URLResponse
+            if let speech {
+                let bytes: URLSession.AsyncBytes
+                (bytes, response) = try await URLSession.shared.bytes(for: req)
+                (json, data) = try await Self.assemble(bytes.lines) { speech.add($0) }
+            } else {
+                (data, response) = try await URLSession.shared.data(for: req)
+                json = try? JSON.parse(data)
+            }
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        } catch let e as StreamError {
+            throw err("KI-Toolbox-Fehler: \(e.message.prefix(300))")
         } catch {
             throw err("KI-Toolbox nicht erreichbar – bist du im KIT-Netz oder per VPN verbunden?")
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let json = try? JSON.parse(data)
         guard status == 200, let message = json?["choices"]?.array?.first?["message"] else {
             let msg = json?["detail"]?.string ?? json?["error"]?["message"]?.string ?? String(data: data, encoding: .utf8) ?? ""
             throw err("KI-Toolbox-Fehler \(status): \(msg.prefix(300))")
@@ -185,6 +210,47 @@ final class KitToolboxAgent {
         var clean: [String: JSON] = ["role": "assistant", "content": message["content"] ?? ""]
         if let calls = message["tool_calls"], calls.array?.isEmpty == false { clean["tool_calls"] = calls }
         return .object(clean)
+    }
+
+    struct StreamError: Error { let message: String }
+
+    /// Setzt eine gestreamte Antwort wieder so zusammen, wie sie ungestreamt käme. Server, die nicht streamen (oder einen
+    /// Fehler melden), antworten am Stück – dann kommt dieses JSON unverändert zurück, samt Rohtext.
+    static func assemble<S: AsyncSequence>(_ lines: S, onText: (String) -> Void) async throws -> (JSON?, Data) where S.Element == String {
+        var text = "", plain = "", streamed = false, done = false
+        var calls: [Int: (id: String, name: String, arguments: String)] = [:]
+        for try await line in lines {
+            guard line.hasPrefix("data:") else { if plain.utf8.count < 2_000_000 { plain += line + "\n" }; continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { done = true; continue }
+            guard let event = try? JSON.parse(Data(payload.utf8)) else { continue }
+            if let e = event["error"], e != .null { throw StreamError(message: e["message"]?.string ?? e.string ?? "Antwort abgebrochen") }
+            guard let choice = event["choices"]?.array?.first else { continue }
+            streamed = true
+            if choice["finish_reason"]?.string != nil { done = true }
+            if let t = choice["delta"]?["content"]?.string, !t.isEmpty { text += t; onText(t) }
+            for c in choice["delta"]?["tool_calls"]?.array ?? [] {
+                let i = c["index"]?.int ?? max(0, calls.count - 1)
+                var call = calls[i] ?? ("", "", "")
+                if let id = c["id"]?.string, !id.isEmpty { call.id = id }
+                if let n = c["function"]?["name"]?.string, !n.isEmpty { call.name = n }
+                call.arguments += c["function"]?["arguments"]?.string ?? ""
+                calls[i] = call
+            }
+        }
+        guard streamed else {
+            let whole = Data(plain.utf8)
+            return (try? JSON.parse(whole), whole)
+        }
+        // Verbindung mittendrin weg: nie eine halbe Antwort oder halbe Werkzeugeingabe für vollständig halten
+        guard done else { throw StreamError(message: "Die Antwort brach mittendrin ab.") }
+        var message: [String: JSON] = ["role": "assistant", "content": .string(text)]
+        if !calls.isEmpty {
+            message["tool_calls"] = .array(calls.sorted { $0.key < $1.key }.map { _, c in
+                ["id": .string(c.id), "type": "function", "function": ["name": .string(c.name), "arguments": .string(c.arguments)]]
+            })
+        }
+        return (["choices": [["message": .object(message)]]], Data())
     }
 
     /// Briefing ohne Werkzeuge: JSON per Prompt anfordern und tolerant auslesen.
@@ -235,5 +301,53 @@ final class KitToolboxAgent {
 
     private func err(_ m: String) -> NSError {
         NSError(domain: "OSKAR.KIT", code: 1, userInfo: [NSLocalizedDescriptionKey: m])
+    }
+}
+
+/// Gibt entstehenden Text satzweise zum Vorlesen frei. Klingt er nach etwas, das gleich noch berichtigt werden könnte
+/// (Ankündigung, „erledigt“ ohne Werkzeug), bleibt ab da alles zurück, bis die Antwort geprüft ist.
+@MainActor
+final class SpeechGate {
+    private let target: (String) -> Void
+    private var text = ""
+    private var released = 0
+    private var held = false
+
+    init(_ target: @escaping (String) -> Void) { self.target = target }
+
+    func add(_ delta: String) {
+        text += delta
+        guard !held, delta.contains(where: { ".!?…:\n ".contains($0) }), let end = Self.sentenceEnd(text), end > released else { return }
+        guard !Self.doubtful(String(text.prefix(end))) else { held = true; return }
+        release(to: end)
+    }
+
+    /// Die Antwort gilt: den Rest freigeben.
+    func accept() { release(to: text.count) }
+
+    private func release(to end: Int) {
+        guard end > released else { return }
+        target(String(text.dropFirst(released).prefix(end - released)))
+        released = end
+    }
+
+    /// Zeichen bis hinter das letzte abgeschlossene Satzende (danach muss schon etwas folgen: „3.“ kann „3.5“ werden).
+    static func sentenceEnd(_ text: String) -> Int? {
+        var end: Int?, count = 0, closes = false
+        for c in text {
+            if c == "\n" || (closes && c.isWhitespace) { end = count + 1 }
+            closes = ".!?…:".contains(c)
+            count += 1
+        }
+        return end
+    }
+
+    /// Dieselben Prüfungen wie nach der fertigen Antwort (`KitToolboxAgent.ask`, `AppModel.sendTurn`).
+    static func doubtful(_ text: String) -> Bool {
+        let request = ToolBox.currentRequest.lowercased()
+        let aboutAlarm = (request.contains("wecker") || request.contains("weck mich")) && !ToolBox.callsThisTurn.contains("manage_alarms")
+        return aboutAlarm || !AlarmControl.setThisTurn.isEmpty
+            || OskarAgent.isAnnouncement(text) || OskarAgent.claimsUnperformedAction(text) || CreationTool.forgotEntry(text)
+            || ToolBox.callsThisTurn.isEmpty && !BoardScript.contains(text) && AppModel.claimsDone(text)
     }
 }
