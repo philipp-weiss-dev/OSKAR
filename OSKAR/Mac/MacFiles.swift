@@ -11,8 +11,11 @@ enum MacFiles {
             var dir: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &dir), dir.boolValue { return try list(url) }
             return try await read(url, part: part)
-        case "find": return try await find(query ?? "", in: try root(folder))
-        case "list": return try list(path.map(expand) ?? root(folder))
+        case "find":
+            // „suche in downloads/Schnitt“ ohne Suchwort meint: zeig, was drin ist
+            if norm(query ?? "").isEmpty, folder?.isEmpty == false { return try list(root(folder)) }
+            return try await find(query ?? "", in: try root(folder))
+        case "list": return try list(root(path ?? folder))
         case "reveal":
             let url = try existing(path)
             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -131,10 +134,9 @@ enum MacFiles {
         return "- \(display(url)) · \(kind) · \(date)\(hint)"
     }
 
-    /// Ordnerangabe in Alltagssprache → URL („Downloads“, „Download-Ordner“, „Schreibtisch“, „~/Projekte“ …).
-    static func root(_ folder: String?) throws -> URL {
+    /// Übliche Ordner mit ihren Alltagsnamen.
+    private static func known(_ raw: String) -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        guard let raw = folder?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return home }
         let f = norm(raw).replacingOccurrences(of: " ordner", with: "").replacingOccurrences(of: "ordner", with: "")
         let known: [(keys: [String], dir: String)] = [
             (["download", "downloads"], "Downloads"),
@@ -148,12 +150,18 @@ enum MacFiles {
         for k in known where k.keys.contains(f.trimmingCharacters(in: .whitespaces)) {
             return k.dir.isEmpty ? home : home.appendingPathComponent(k.dir)
         }
+        guard !raw.contains("/") else { return nil } // ein Pfad, in dem „icloud“ oder „programm“ nur vorkommt
         if f.contains("icloud") { return home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs") }
         if f.contains("programm") || f.contains("application") { return URL(fileURLWithPath: "/Applications") }
-        let url = expand(raw)
-        var dir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &dir), dir.boolValue else {
-            throw err("Ordner „\(raw)“ nicht gefunden. Nimm z. B. downloads, dokumente, schreibtisch oder einen Pfad.")
+        return nil
+    }
+
+    /// Ordnerangabe in Alltagssprache → URL („Downloads“, „Download-Ordner“, „Schreibtisch“, „~/Projekte“ …).
+    static func root(_ folder: String?) throws -> URL {
+        guard let raw = folder?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return FileManager.default.homeDirectoryForCurrentUser }
+        if let url = known(raw) { return url }
+        guard let url = locate(raw), isFolder(url) else {
+            throw err("Ordner „\(raw)“ nicht gefunden. Nimm z. B. downloads, dokumente, schreibtisch, downloads/Unterordner oder einen Pfad.")
         }
         return url
     }
@@ -162,11 +170,64 @@ enum MacFiles {
         URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
     }
 
-    private static func existing(_ path: String?) throws -> URL {
+    private static func isFolder(_ url: URL) -> Bool {
+        var dir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue
+    }
+
+    /// Vorhandene Datei oder Ordner zu einer Angabe, wie Menschen und Modelle sie machen: voller Pfad, „~/…“,
+    /// „downloads/Schnitt“, „Dokumente/Uni/Skript.pdf“ oder nur ein Name, der direkt in einem der üblichen Ordner liegt.
+    private static func locate(_ raw: String) -> URL? {
+        let raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fm = FileManager.default
+        if raw.hasPrefix("/") || raw.hasPrefix("~") {
+            let url = expand(raw)
+            return fm.fileExists(atPath: url.path) ? url : nil
+        }
+        let parts = raw.split(separator: "/").map(String.init)
+        guard let first = parts.first, !parts.contains("..") else { return nil }
+        let home = fm.homeDirectoryForCurrentUser
+        if parts.count > 1, let base = known(first) ?? (fm.fileExists(atPath: home.appendingPathComponent(first).path) ? home.appendingPathComponent(first) : nil) {
+            let url = parts.dropFirst().reduce(base) { $0.appendingPathComponent($1) }
+            if fm.fileExists(atPath: url.path) { return url }
+        }
+        for base in [home] + ["Downloads", "Desktop", "Documents", "Movies", "Pictures", "Music"].map({ home.appendingPathComponent($0) }) {
+            let url = parts.reduce(base) { $0.appendingPathComponent($1) }
+            if fm.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    static func existing(_ path: String?) throws -> URL {
         guard let path, !path.isEmpty else { throw err("path fehlt – erst mit find suchen.") }
-        let url = expand(path)
-        guard FileManager.default.fileExists(atPath: url.path) else { throw err("„\(path)“ gibt es nicht.") }
+        guard let url = locate(path) else { throw err("„\(path)“ gibt es nicht. Such mit mac_files find nach dem Namen.") }
         return url
+    }
+
+    /// Zielordner für neue Dateien; einen noch fehlenden Unterordner legt OSKAR an – nur an erlaubten Orten.
+    @MainActor
+    static func target(_ wish: String?, standard: String) throws -> URL {
+        let w = wish?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let url: URL
+        if let found = try? root(w.isEmpty ? standard : w) { url = found } else if w.hasPrefix("/") || w.hasPrefix("~") { url = expand(w) } else {
+            let parts = w.split(separator: "/").map(String.init)
+            guard !parts.contains("..") else { throw err("Ungültiger Ordner „\(w)“.") }
+            let base = parts.first.flatMap(known)
+            url = (base == nil ? parts[...] : parts.dropFirst()).reduce(try base ?? root(standard)) { $0.appendingPathComponent($1) }
+        }
+        guard FileMaker.allowed(url) else { throw err("Dort legt OSKAR keine Dateien an. Nimm downloads, dokumente, schreibtisch oder einen eigenen Ordner.") }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// Noch freier Name im Ordner („Film 2.mp4“) – überschrieben wird nie etwas.
+    static func free(_ name: String, in folder: URL) throws -> URL {
+        let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        for n in 1...500 {
+            let url = folder.appendingPathComponent(n == 1 ? name : ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+            if !FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        throw err("Es gibt schon zu viele Dateien mit diesem Namen.")
     }
 
     private static func display(_ url: URL) -> String {

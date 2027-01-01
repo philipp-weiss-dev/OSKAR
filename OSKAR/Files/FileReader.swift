@@ -190,12 +190,21 @@ enum FileReader {
     // MARK: Bilder
 
     static func recognize(_ image: CGImage) -> String {
-        let r = VNRecognizeTextRequest()
-        r.recognitionLevel = .accurate
-        r.recognitionLanguages = ["de-DE", "en-US"]
-        r.usesLanguageCorrection = true
-        try? VNImageRequestHandler(cgImage: image).perform([r])
-        return (r.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        // Die schnelle Hardware ist manchmal belegt oder ihr Zwischenspeicher voll – dann rechnet der Prozessor, statt „kein Text“ zu melden
+        for cpu in [false, true] {
+            let r = VNRecognizeTextRequest()
+            r.recognitionLevel = .accurate
+            r.recognitionLanguages = ["de-DE", "en-US"]
+            r.usesLanguageCorrection = true
+            if cpu { r.usesCPUOnly = true }
+            do {
+                try VNImageRequestHandler(cgImage: image).perform([r])
+                let text = (r.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+                if !text.isEmpty || cpu { return text }
+                print("[OSKAR.Datei] Texterkennung (Standard) fand nichts")
+            } catch { print("[OSKAR.Datei] Texterkennung (\(cpu ? "Prozessor" : "Standard")): \(error)") }
+        }
+        return ""
     }
 
     private static func image(_ url: URL) throws -> Content {

@@ -40,7 +40,9 @@ final class OskarAgent {
         Dateien und Ordner suchen, auflisten, zeigen oder öffnen nur mit mac_files – nie den Finder durchklicken; \
         Erinnerungen ausschließlich über create_reminder, get_reminders und edit_reminder – nie die Erinnerungen-App bedienen; \
         ihr Ergebnis nennt genau, was gespeichert ist, also nicht nachprüfen; \
-        2. mac_applescript für skriptfähige Apps (Mail, Finder, Safari, Musik, Kontakte, Office …) und run_shortcut für Kurzbefehle; \
+        Fotomediathek nur mit photos, Videos und Diashows schneiden nur mit video (ein Aufruf genügt); \
+        2. mac_applescript für skriptfähige Apps (Mail, Finder, Safari, Musik, Kontakte, Office …), run_shortcut für Kurzbefehle, \
+        mac_shell für alles, was im Terminal geht (Dateien umwandeln, verschieben, packen, auswerten …); \
         3. mac_apps open, dann mac_ui: inspect liest das Fenster als nummerierte Liste, press/set_text/menu bedienen es, \
         nach jeder Änderung erneut inspect zur Kontrolle; Tastenkürzel (mac_key) sind oft schneller als Klicks (die Liste von menu zeigt sie); \
         4. nur wenn das nicht reicht: mac_screenshot und mac_click; Ziehen und Ablegen mit mac_drag. \
@@ -97,7 +99,8 @@ final class OskarAgent {
         Erstellen kannst du Dateien mit create_file, nie über Drucken, AppleScript oder Shell. Erarbeite den Inhalt vollständig selbst \
         (bei einer Musterlösung jede Teilaufgabe mit Rechenweg und Ergebnis) und schreib ihn in die Datei, nicht in deine gesprochene Antwort. \
         Was unsicher oder unleserlich war, steht ehrlich in der Datei. Stilregeln fürs Vorlesen gelten nicht für Dateiinhalte. \
-        Eine Bitte um eine Änderung daran heißt: vollständig neu mit create_file.
+        Eine Bitte um eine Änderung daran heißt: vollständig neu mit create_file. \
+        Filme schneidest du selbst mit video, aus Dateien oder direkt aus der Fotomediathek – auch wenn der Nutzer „Schnitttool“ sagt oder du früher meintest, das nicht zu können.
         """
         #else
         let files = "Dateien: PDFs, Scans und Office-Dokumente, die in deinem Browser offen sind, liest du mit browser read. Dateien erstellen kannst du nur auf dem Mac."
@@ -348,7 +351,7 @@ final class OskarAgent {
     /// Hat diese Anfrage etwas am Mac getan? Dann vor der Antwort das Ergebnis im Fenster prüfen lassen.
     /// OSKARs eigener Browser zählt nicht: Suchen und Lesen sind Informationsbeschaffung, kein Mac-Fenster belegt sie.
     static var actedOnMac: Bool { ToolBox.callsThisTurn.contains { actingTools.contains($0) } }
-    static let actingTools: Set<String> = ["mac_ui", "mac_click", "mac_drag", "mac_key", "mac_type", "mac_apps", "open_app", "mac_applescript", "run_shortcut"]
+    static let actingTools: Set<String> = ["mac_ui", "mac_click", "mac_drag", "mac_key", "mac_type", "mac_apps", "open_app", "mac_applescript", "mac_shell", "run_shortcut"]
 
     /// Auf einer Webseite geklickt oder etwas eingetragen (Formular, Buchung …)? Das prüft die Erfolgskontrolle an der Seite.
     static var actedOnWeb: Bool { ToolBox.callsThisTurn.contains("browser_act") }

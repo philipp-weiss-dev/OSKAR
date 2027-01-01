@@ -51,6 +51,7 @@ enum LocalTuning {
         (#"⟦gezeigt⟧"#, ["replace_pointed_text"]),
         (#"\b(umbenenn|benenn|änder|korrigier)\w*\b.*erinnerung"#, ["edit_reminder"]),
         (#"https?:|www\.|\.(de|com|org|net)\b|webseite|website|\bseite\b|\blink\b|klick|formular|ausfüll|browser|internet|geöffnete"#, ["browser"]),
+        (#"\bvideos?\b|\bfilm\b|\bclips?\b|diashow|\bschneid\w*|\bschnitt\w*"#, ["video"]),
         (#"\bpdf\b|\bdatei\w*|\bdokument\w*|\bdownloads?\b|klausur|\bword\b|\bexcel\b|powerpoint|präsentation|musterlösung"#, ["create_file", "mac_files"]),
     ]
 

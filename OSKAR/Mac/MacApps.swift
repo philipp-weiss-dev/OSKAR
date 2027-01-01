@@ -127,11 +127,12 @@ enum MacScript {
                 throw err("OSKAR darf diese App noch nicht steuern: Systemeinstellungen → Datenschutz & Sicherheit → Automation → OSKAR freigeben.")
             }
             // „283:349: execution error: … (9001)“ → nur die eigentliche Meldung
-            let clean = msg.replacingOccurrences(of: #"^\d+:\d+: execution error: "#, with: "", options: .regularExpression)
+            let clean = msg.replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: #"^\d+:\d+: execution error: "#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"\s*\(-?\d+\)$"#, with: "", options: .regularExpression)
             throw err(clean.isEmpty ? "AppleScript-Fehler." : clean)
         }
-        let out = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        // AppleScript trennt Zeilen mit CR – „a.jpg\rb.jpg“ las das Modell als ein Wort
+        let out = r.out.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return out.isEmpty ? "OK" : out
     }
 
@@ -158,30 +159,12 @@ enum MacScript {
         return out.isEmpty ? "Kurzbefehl „\(name)“ ausgeführt." : "Ergebnis von „\(name)“: \(String(out.prefix(15000)))"
     }
 
-    struct Result: Sendable { let status: Int32; let out: String; let err: String }
-
-    static func run(_ exe: String, _ args: [String], timeout: Double) async throws -> Result {
-        try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: exe)
-                p.arguments = args
-                let out = Pipe(), errPipe = Pipe()
-                p.standardOutput = out; p.standardError = errPipe
-                do { try p.run() } catch { cont.resume(throwing: error); return }
-                let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-                // Erst lesen, dann warten – sonst blockiert ein voller Puffer den Prozess.
-                let o = out.fileHandleForReading.readDataToEndOfFile()
-                let e = errPipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                killer.cancel()
-                let timedOut = p.terminationReason == .uncaughtSignal
-                cont.resume(returning: Result(status: p.terminationStatus,
-                                              out: String(decoding: o, as: UTF8.self),
-                                              err: timedOut ? "Zeitüberschreitung nach \(Int(timeout)) s." : String(decoding: e, as: UTF8.self)))
-            }
+    static func run(_ exe: String, _ args: [String], timeout: Double) async throws -> Subprocess.Result {
+        let r = try await Subprocess.run(exe, args, timeout: timeout)
+        guard !r.timedOut else {
+            throw err("Zeitüberschreitung nach \(Int(timeout)) s. Ein Teil kann schon passiert sein – sieh nach, bevor du es wiederholst. Dauert es länger, gib timeout an.")
         }
+        return r
     }
 
     private static func err(_ m: String) -> NSError {

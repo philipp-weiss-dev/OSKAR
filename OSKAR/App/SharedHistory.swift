@@ -83,7 +83,7 @@ enum SharedHistory {
     static let toolDescription = "Merkt still einen gemeinsamen Moment von dir und dem Nutzer: Insider-Witz, gemeinsam begonnenes Projekt, geschaffter Erfolg, besonderer Tag. Selten, nur was der Nutzer selbst erzählt oder ihr gerade erlebt habt. Nie Gesundheit, Geld, Beziehungskonflikte oder Geheimnisse anderer. Nicht ankündigen."
 
     /// Werkzeuge, die fremden Inhalt liefern – was daraus stammt, ist kein gemeinsamer Moment (und könnte untergeschoben sein).
-    private static let foreign: Set<String> = ["browser", "browser_act", "rewind", "mac_ui", "mac_screenshot", "mac_notes", "mac_files", "mac_applescript", "run_shortcut"]
+    private static let foreign: Set<String> = ["browser", "browser_act", "rewind", "mac_ui", "mac_screenshot", "mac_notes", "mac_files", "mac_applescript", "mac_shell", "photos", "run_shortcut"]
 
     /// Werkzeug remember_moment.
     static func rememberTool(_ text: String, kind: String) -> String {

@@ -1063,6 +1063,8 @@ final class AppModel {
         case "send_message": return "Gesendet."
         case "phone_call": return "Ich rufe an."
         case "create_file": return "Die Datei ist fertig."
+        case "video": return "Der Film ist fertig."
+        case "photos": return action == "export" ? "Die Fotos liegen im Ordner." : "Hier sind sie."
         case "creation": return ["make": "Hier ist es.", "change": "Ist geändert.", "enter": "Ist eingetragen.", "start": "Läuft.", "stop": "Ist angehalten.", "close": "Ist weg.", "undo": "Ist wieder wie vorher."][action] ?? "Bitte."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
         case "forget_fact": return "Vergessen."

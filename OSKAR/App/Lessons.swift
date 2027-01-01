@@ -35,6 +35,9 @@ enum Lessons {
         let finderDetour = t.contains("finder") && !t.contains("mac_files")
             && (t.contains("cmd+shift+g") || t.contains("download") || t.contains("ordner") || t.contains("suche"))
         if finderDetour { return true }
+        // Aus der Zeit ohne Schnittwerkzeug: „ffmpeg suchen“, „Schnittplan als Werk bauen“, „Fotos per AppleScript exportieren“
+        if t.range(of: #"ffmpeg|dyld_library|videoschnitt|schnittplan|do shell script"#, options: .regularExpression) != nil
+            || t.contains("applescript") && t.range(of: #"mediathek|\bfotos\b|\bphotos\b"#, options: .regularExpression) != nil { return true }
         let remindersApp = t.contains("erinnerungen-app") || t.contains("reminders") || (t.contains("erinnerungen") && (t.contains("suchfeld") || t.contains("cmd+")))
         return remindersApp && !t.contains("create_reminder") && !t.contains("edit_reminder") && !t.contains("get_reminders")
     }

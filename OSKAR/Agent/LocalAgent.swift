@@ -90,7 +90,7 @@ final class LocalAgent {
         if Prefs.sharedMoments { all.append(RememberMomentTool()) }
         // Kein switch_persona fürs kleine lokale Modell – es ruft das Werkzeug sonst ohne Anlass (Wechsel per Name geht trotzdem)
         #if os(macOS)
-        all += [CreateFileAgentTool(), FilesAgentTool(), SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool(), PhoneCallTool()] as [any Tool]
+        all += [CreateFileAgentTool(), FilesAgentTool(), VideoAgentTool(), SituationReminderTool(), RewindAgentTool(), SendMessageAgentTool(), PhoneCallTool()] as [any Tool]
         if Prefs.computerControl, Prefs.pointContext { all.append(ReplacePointedTextAgentTool()) }
         #endif
         let chosen = all.filter { LocalTuning.coreTools.contains($0.name) || extras.contains($0.name) }
@@ -759,6 +759,33 @@ struct CreateFileAgentTool: Tool {
         @Guide(description: "Vollständiger Inhalt als Markdown") var content: String
     }
     func call(arguments a: Arguments) async throws -> String { await runTool(name, ["name": .string(a.name), "content": .string(a.content)]) }
+}
+
+@available(macOS 26.0, *)
+struct VideoAgentTool: Tool {
+    let name = "video"
+    let description = "Schneidet die letzten Fotos oder Videos aus der Fotomediathek oder eine Datei zu einem fertigen Film."
+    @Generable struct Arguments {
+        @Guide(description: "Wie viele der letzten Aufnahmen, 0 wenn eine Datei genannt ist") var count: Int
+        @Guide(description: "Was aus der Mediathek", .anyOf(["photo", "video", "all"])) var kind: String
+        @Guide(description: "Sekunden je Aufnahme, 0 wenn nicht genannt") var seconds: Double
+        @Guide(description: "Pfad einer Video- oder Fotodatei oder eines Ordners, sonst leer") var file: String
+        @Guide(description: "Bei einer Videodatei: ab Sekunde, sonst 0") var start: Double
+        @Guide(description: "Bei einer Videodatei: bis Sekunde, 0 = bis zum Ende") var end: Double
+    }
+    func call(arguments a: Arguments) async throws -> String {
+        var input: [String: JSON] = [:]
+        if a.seconds > 0 { input["seconds"] = .double(a.seconds) }
+        if a.file.isEmpty {
+            input["kind"] = .string(a.kind); input["count"] = .int(max(1, a.count))
+        } else {
+            var clip: [String: JSON] = ["source": .string(a.file)]
+            if a.start > 0 || a.end > 0 { clip["start"] = .double(a.start) }
+            if a.end > 0 { clip["end"] = .double(a.end) }
+            input["clips"] = .array([.object(clip)])
+        }
+        return await runTool(name, .object(input))
+    }
 }
 
 @available(macOS 26.0, *)

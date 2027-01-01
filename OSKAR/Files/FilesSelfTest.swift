@@ -3,7 +3,7 @@ import Foundation
 
 /// Selbsttest (nur Debug): `OSKAR_FILES_TEST=<Ordner>` erstellt jede Dateiart im Ordner und liest sie wieder.
 /// `OSKAR_FILES_READ` (Pfade, mit | getrennt) liest vorhandene Dateien, `OSKAR_FILES_WEB` (Adressen, mit |) über den internen Browser,
-/// `OSKAR_FILES_ASK` stellt danach eine echte Frage ans Modell.
+/// `OSKAR_FILES_MEDIA=<Ordner mit Fotos und Videos>` prüft Schnitt, Terminal und Pfadangaben, `OSKAR_FILES_ASK` stellt danach eine echte Frage ans Modell.
 @MainActor
 enum FilesSelfTest {
     static let sample = #"""
@@ -71,6 +71,7 @@ enum FilesSelfTest {
                 let rescued = MathNode.parse("\u{0C}rac{1}{2} \t" + "imes x").plain
                 print("[DATEI] \(rescued == "1/2 × x" ? "ok    " : "FALSCH") Rettung \(rescued)")
             }
+            if let clips = env["OSKAR_FILES_MEDIA"] { await MediaSelfTest.run(clips: clips, folder: folder) }
             for p in list("OSKAR_FILES_READ") {
                 let t = Date()
                 do {

@@ -100,6 +100,7 @@ enum CreationTool {
         + "Soll etwas eingetragen werden und dir fehlt ein Wert (z. B. Kalorien), such ihn und trag ihn in derselben Antwort ein. Gibt es mehrere Werte, nimm den naheliegendsten; frag nicht zurück und bitte den Nutzer nie, es selbst einzutragen. Sag danach kurz, was du eingetragen hast und dass der Wert geschätzt ist, falls er es ist. "
         + "start: ein Werk öffnen (name) und gleich loslaufen lassen, etwa Übung, Timer, Quiz oder Spiel – ein einziger Aufruf genügt, er drückt den Startknopf und prüft, ob es läuft. stop: das Laufende im offenen Werk anhalten. "
         + "„Starte/mach eine Atemübung“ heißt start, nie nur open. Gibt es kein passendes Werk, bau eins mit make. Behaupte nur, dass etwas läuft oder beendet ist, wenn das Ergebnis es sagt. "
+        + "Nie, um Videos oder Fotos zu schneiden: Ein Werk kommt nicht an Dateien heran, das macht das Werkzeug video. "
         + "open: gespeichertes Werk zeigen. close, undo, redo, list. Löschen geht nur in der Liste „Werke“. Bauen dauert etwas; schreib nie Code in deine Antwort."
 
     static func context(for request: String) async -> String? {

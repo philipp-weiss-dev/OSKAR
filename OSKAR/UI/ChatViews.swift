@@ -126,6 +126,13 @@ struct ToolStepInfo {
         case "mac_applescript":
             let first = s("script").split(separator: "\n").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
             (icon, title, detail) = ("applescript", "AppleScript", Self.clip(first, 70))
+        case "mac_shell": (icon, title, detail) = ("terminal", "Terminal", Self.clip(s("command"), 70))
+        case "photos":
+            let verb = ["export": "exportieren", "albums": "Alben"][action] ?? "ansehen"
+            (icon, title, detail) = ("photo.on.rectangle", "Fotos", join(verb, s("count").isEmpty ? "" : "die letzten \(s("count"))", q(s("album"))))
+        case "video":
+            let n = i["clips"]?.array?.count ?? 0
+            (icon, title, detail) = ("film", "Film", join("schneiden", n > 0 ? "\(n) Clips" : s("count").isEmpty ? "" : "die letzten \(s("count"))", q(s("name").isEmpty ? s("title") : s("name"))))
         default: (icon, title, detail) = ("wrench.and.screwdriver", step.name, "")
         }
     }

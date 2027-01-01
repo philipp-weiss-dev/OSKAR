@@ -100,6 +100,35 @@ enum ToolBox {
                            "folder": str("Optional: downloads (Standard), dokumente, schreibtisch, icloud oder ein vorhandener Ordnerpfad"),
                            "more": bool("true, wenn noch weiterer Inhalt für dieselbe Datei folgt"),
                            "open": bool("Optional: false, wenn die Datei nicht geöffnet werden soll")], required: ["name", "content"]))
+        let pick: [String: JSON] = [
+            "count": int("Die letzten N Aufnahmen aus der Fotomediathek"),
+            "kind": ["type": "string", "enum": ["photo", "video", "all"], "description": "photo, wenn der Nutzer „Fotos“ oder „Bilder“ sagt; video bei „Videos“; all bei „Aufnahmen“ oder beidem"],
+            "album": str("Optional: nur aus diesem Album"),
+            "from": str("Optional: ab wann, yyyy-MM-dd oder yyyy-MM-dd'T'HH:mm"), "to": str("Optional: bis wann"),
+            "favorites": bool("Optional: nur Favoriten")]
+        tools.append(tool("video", MediaTools.videoDescription,
+                          pick.merging([
+                            "clips": ["type": "array", "description": "Statt der Auswahl aus der Mediathek: einzelne Clips in Reihenfolge",
+                                      "items": ["type": "object", "properties": [
+                                        "source": str("Datei, Ordner (alle Aufnahmen darin) oder id aus photos list"),
+                                        "start": num("Nur Video: ab Sekunde"), "end": num("Nur Video: bis Sekunde"), "seconds": num("Länge im Film in Sekunden"),
+                                        "speed": num("1 = normal, 0.5 = Zeitlupe, 2 = doppelt so schnell"), "text": str("Einblendung unten im Bild"),
+                                        "effect": str("Wie effect, nur für diesen Clip")], "required": ["source"]]],
+                            "seconds": num("Länge je Clip in Sekunden; bei „ein bis zwei Sekunden“ 1.5. Weglassen = Fotos 1,5 s, Videos ganz"),
+                            "transition": ["type": "string", "enum": ["none", "crossfade", "black"], "description": "none = harter Schnitt (Standard), crossfade = Überblendung, black = Schwarzblende"],
+                            "effect": ["type": "string", "enum": ["none", "bw", "sepia", "warm", "cold", "vintage", "vivid"]],
+                            "format": ["type": "string", "enum": ["auto", "landscape", "portrait", "square"], "description": "auto richtet sich nach den Aufnahmen; portrait für TikTok, Reels, Story"],
+                            "zoom": bool("Fotos langsam heranzoomen"), "title": str("Titel am Anfang"),
+                            "music": str("Musikdatei auf dem Mac (mp3, m4a, wav). Spotify und Apple Music gehen nicht"),
+                            "sound": bool("Originalton der Videos behalten (Standard: ja, mit Musik nein)"),
+                            "uhd": bool("4K statt Full HD"), "to_photos": bool("Fertigen Film auch in die Fotomediathek legen"),
+                            "name": str("Dateiname des Films"), "folder": str("Zielordner, Standard downloads"),
+                            "open": bool("false, wenn der Film nicht geöffnet werden soll")]) { a, _ in a }, required: []))
+        tools.append(tool("photos", MediaTools.photosDescription,
+                          pick.merging(["action": ["type": "string", "enum": ["list", "export", "albums"]],
+                                        "ids": ["type": "array", "items": ["type": "string"], "description": "Bei export: bestimmte Aufnahmen (ids aus list)"],
+                                        "folder": str("Bei export: Zielordner, z. B. downloads/Urlaub (wird angelegt)"),
+                                        "format": str("Bei export: jpg wandelt Fotos um, sonst Original")]) { a, _ in a }, required: ["action"]))
         #endif
         tools.append(tool("creation", CreationTool.description,
                           ["action": str("make, change, enter, read, open, start, stop, close, undo, redo oder list"),
@@ -216,8 +245,12 @@ enum ToolBox {
                 tool("mac_key", "Drückt eine Tastenkombination, z. B. 'cmd+space', 'return', 'cmd+w', 'cmd+f'.",
                      ["combo": str("Tastenkombination")], required: ["combo"]),
                 tool("mac_scroll", "Scrollt vertikal. Positiv = nach unten.", ["lines": num("Zeilen")], required: ["lines"]),
-                tool("mac_applescript", "Führt AppleScript aus – ideal für skriptfähige Apps (Mail, Kalender, Finder, Safari, Musik, Kontakte, Erinnerungen, Pages, Numbers, Keynote, Microsoft Office …) und 'do shell script'. Liefert das Ergebnis als Text.",
-                     ["script": str("AppleScript-Quelltext")], required: ["script"]),
+                tool("mac_applescript", "Führt AppleScript aus – ideal für skriptfähige Apps (Mail, Kalender, Finder, Safari, Musik, Kontakte, Erinnerungen, Pages, Numbers, Keynote, Microsoft Office …). Terminal-Befehle dagegen mit mac_shell, Fotomediathek mit photos. Liefert das Ergebnis als Text.",
+                     ["script": str("AppleScript-Quelltext"), "timeout": num("Optional: Zeitlimit in Sekunden (Standard 60, höchstens 900)")], required: ["script"]),
+                tool("mac_shell", MacShell.description,
+                     ["command": str("Der Befehl, genau wie im Terminal"),
+                      "folder": str("Optional: Arbeitsordner, z. B. downloads/Urlaub (Standard: Benutzerordner)"),
+                      "timeout": num("Optional: Zeitlimit in Sekunden (Standard 120, höchstens 1800)")], required: ["command"]),
             ]
         }
         #else
@@ -287,6 +320,8 @@ enum ToolBox {
         case "manage_alarms": return "Kümmere mich um den Wecker …"
         case "browser": return "Schaue im Internet nach …"
         case "create_file": return "Erstelle die Datei …"
+        case "video": return "Schneide den Film …"
+        case "photos": return "Schaue in deine Fotos …"
         case "find_places": return "Suche in der Nähe …"
         case "navigate": return "Starte die Navigation …"
         case "show_places": return "Zeige es auf der Karte …"
@@ -301,6 +336,9 @@ enum ToolBox {
         default: return name.hasPrefix("mac_") ? "Bediene den Mac …" : "Arbeite …"
         }
     }
+
+    /// Zwischenstand eines Werkzeugs, das länger braucht („Schneide den Film … 40 %“).
+    static var progress: ((String) -> Void)?
 
     /// Werkzeuge, die seit der letzten Nutzernachricht aufgerufen wurden (für die Behauptungs-Prüfung).
     static var callsThisTurn: [String] = []
@@ -430,6 +468,8 @@ enum ToolBox {
             let following = i + 1 < calls.count ? calls[i + 1] : nil
             nextRef = following?.name == "mac_ui" || following?.name == "mac_drag" ? following?.input["ref"]?.int : nil
             onStatus?(statusText(for: call.name))
+            progress = onStatus
+            defer { progress = nil }
             let out = await run(call.name, input: call.input)
             if call.name == "mac_screenshot", images, !out.isError { screenshotAfterClick = true }
             if step {
@@ -491,7 +531,7 @@ enum ToolBox {
     /// nur Information will? Dann gleich aus dem Gelesenen antworten lassen (statt „die Seite ist in Chrome offen“).
     static func detourAfterReading(_ name: String, _ input: JSON) -> String? {
         guard let page = webContent, !OskarAgent.actedOnMac, !requestIsAboutScreen(currentRequest) else { return nil }
-        let detours: Set<String> = ["mac_ui", "mac_screenshot", "mac_apps", "mac_applescript", "mac_click", "mac_drag", "mac_key", "mac_type", "open_url", "open_app", "task_result"]
+        let detours: Set<String> = ["mac_ui", "mac_screenshot", "mac_apps", "mac_applescript", "mac_shell", "mac_click", "mac_drag", "mac_key", "mac_type", "open_url", "open_app", "task_result"]
         guard detours.contains(name) else { return nil }
         return "Nicht nötig: Du hast den Seiteninhalt (\(page.prefix(80))) bereits mit browser gelesen – er steht oben im Werkzeugergebnis. "
             + "Das ist eine Informationsfrage: Ziel ist, dem Nutzer die Antwort zu SAGEN, nicht ihm eine Seite zu zeigen. "
@@ -746,6 +786,7 @@ enum ToolBox {
     /// führt bei kleinen Modellen zu Irrwegen – deshalb hart umleiten.
     static func dedicatedToolHint(_ name: String, _ input: JSON) -> String? {
         if opensMirroring(name, input) { return MacApps.noMirroring }
+        if name == "mac_applescript" || name == "mac_shell" { return MediaTools.hint(for: input["script"]?.string ?? input["command"]?.string ?? "") }
         let uiTools: Set<String> = ["mac_ui", "mac_type", "mac_key", "mac_click", "mac_drag", "mac_scroll"]
         guard uiTools.contains(name) else { return nil }
         let named = (input["app"]?.string ?? "").lowercased()
@@ -780,8 +821,8 @@ enum ToolBox {
         switch name {
         case "open_app", "mac_ui", "mac_type", "mac_key", "mac_click", "mac_drag": return MacApps.isMirroring(input["app"]?.string ?? "")
         case "mac_apps": return ["open", "activate"].contains(input["action"]?.string ?? "open") && MacApps.isMirroring(input["name"]?.string ?? "")
-        case "mac_applescript":
-            return (input["script"]?.string ?? "").range(of: #"iphone[ -]?mirroring|iphone-(bildschirm)?synchronisierung|com\.apple\.screencontinuity"#,
+        case "mac_applescript", "mac_shell":
+            return (input["script"]?.string ?? input["command"]?.string ?? "").range(of: #"iphone[ -]?mirroring|iphone-(bildschirm)?synchronisierung|com\.apple\.screencontinuity"#,
                                                          options: [.regularExpression, .caseInsensitive]) != nil
         default: return false
         }
@@ -1309,7 +1350,17 @@ enum ToolBox {
                                                     id: input["id"]?.string, title: input["title"]?.string,
                                                     text: input["text"]?.string, folder: input["folder"]?.string))
             case "mac_applescript":
-                return .text(try await MacScript.appleScript(input["script"]?.string ?? ""))
+                return .text(try await MacScript.appleScript(input["script"]?.string ?? "", timeout: min(max(input["timeout"]?.double ?? 60, 5), 900)))
+            case "mac_shell":
+                return .text(try await MacShell.run(input["command"]?.string ?? "", folder: input["folder"]?.string, timeout: input["timeout"]?.double))
+            case "photos":
+                let found = try await MediaTools.photos(input)
+                if found.hasPrefix("Exportiert") { createdFile = true }
+                return .text(found)
+            case "video":
+                let film = try await MediaTools.video(input)
+                createdFile = true
+                return .text(film)
             case "run_shortcut":
                 if input["action"]?.string == "list" { return .text(try await MacScript.listShortcuts()) }
                 guard let n = input["name"]?.string, !n.isEmpty else { return .error("Name des Kurzbefehls fehlt.") }

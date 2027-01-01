@@ -171,6 +171,9 @@ enum Safety {
             if appleScriptChangesThings(script) {
                 return "AppleScript ausführen, das Daten oder Apps verändern kann:\n\n\(clip(script, 700))"
             }
+        case "mac_shell":
+            let command = input["command"]?.string ?? ""
+            if !MacShell.onlyLooks(command) { return "Terminal-Befehl ausführen, der etwas verändern kann:\n\n\(clip(command, 700))" }
         case "mac_ui":
             switch input["action"]?.string ?? "" {
             case "press":
