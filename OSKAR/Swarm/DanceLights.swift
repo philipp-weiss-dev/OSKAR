@@ -52,7 +52,7 @@ final class DanceLightsView: NSView {
         dots.removeAll(keepingCapacity: true)
         // Neben einem Werk tanzt er klein an seinem Platz – der Staub mit ihm, dichter und deshalb schwächer
         let seat = e.seat, scale = min(size.x, size.y) * 0.30 * seat.z, mid = SIMD2(size.x * seat.x, size.y * seat.y)
-        let show = e.dance.visible * e.presence * (1 - e.figureAmount) * (0.35 + 0.65 * seat.z)
+        let show = e.dance.visible * e.presence * (1 - e.figureAmount) * (1 - e.hostAmount) * (0.35 + 0.65 * seat.z)
         guard show > 0.005 else { return }
         func color(_ c: Persona.RGB) -> SIMD3<Float> { SIMD3(Float(c.r), Float(c.g), Float(c.b)) }
         let one = color(base.inner.mix(base.outer, 0.45)), two = color(second.inner.mix(second.outer, 0.45))

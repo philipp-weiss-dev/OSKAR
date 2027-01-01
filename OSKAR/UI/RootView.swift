@@ -17,6 +17,7 @@ struct RootView: View {
     @State private var browser = OskarBrowser.shared
     @State private var stage = CreationStage.shared
     @State private var store = CreationStore.shared
+    @State private var board = SwarmBoard.shared
     #if os(iOS)
     @State private var camera = CameraRemote.shared
     #endif
@@ -52,8 +53,8 @@ struct RootView: View {
             SwarmView()
                 .ignoresSafeArea()
                 // Chat offen → Schwarm tritt weichgezeichnet in den Hintergrund
-                .blur(radius: showInput && !stage.isOpen ? 14 : 0)
-                .opacity(showInput && !stage.isOpen ? 0.7 : 1)
+                .blur(radius: showInput && !stage.isOpen && !board.isOpen ? 14 : 0)
+                .opacity(showInput && !stage.isOpen && !board.isOpen ? 0.7 : 1)
                 // Doppelklick bricht den Denkprozess ab (muss vor dem Einzelklick stehen)
                 .onTapGesture(count: 2) { model.cancelThinking() }
                 .onTapGesture { model.tapToTalk() }
@@ -79,9 +80,12 @@ struct RootView: View {
                 if Self.isPhone {
                     // Unter Titel und Bannern am rechten Rand – die freie Fläche bleibt zum Antippen des Schwarms frei
                     if stage.isOpen { CreationStageView(accent: accent).padding(.trailing, 34).overlay(alignment: .topTrailing) { iconColumn } }
+                    else if board.isOpen { SwarmBoardSlot().padding(.trailing, 34).overlay(alignment: .topTrailing) { iconColumn } }
                     else { Color.clear.overlay(alignment: .topTrailing) { iconColumn } }
                 } else if stage.isOpen {
                     CreationStageView(accent: accent).padding(.top, 6)
+                } else if board.isOpen {
+                    SwarmBoardSlot().padding(EdgeInsets(top: 14, leading: 30, bottom: 14, trailing: 30))
                 } else {
                     Spacer()
                 }
@@ -350,7 +354,7 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: stage.isOpen ? min(chatHeight, 170) : chatHeight)
+                .frame(maxHeight: stage.isOpen || board.isOpen ? min(chatHeight, 170) : chatHeight)
                 .scrollIndicators(.hidden)
                 .environment(\.chatStyle, chatStyle)
                 .onChange(of: model.lines) { _, _ in
@@ -411,7 +415,7 @@ struct RootView: View {
             .overlay(alignment: corner) {
                 if copyable {
                     // Kopiert den reinen Text (ohne Emotions-Marken).
-                    CopyButton(text: line.role == .oskar ? EmotionText(line.text).plain : line.text)
+                    CopyButton(text: line.role == .oskar ? EmotionText(BoardScript.readable(line.text)).plain : line.text)
                         .padding(5)
                 }
             }
@@ -450,7 +454,7 @@ struct RootView: View {
     /// OSKAR-Antworten: Markdown sauber dargestellt. Tags in eckigen Klammern werden nicht angezeigt –
     /// sie steuern nur Schwarm und Stimmlage.
     private func oskarText(_ raw: String) -> some View {
-        MarkdownText(text: EmotionText(raw).plain)
+        MarkdownText(text: EmotionText(BoardScript.readable(raw)).plain)
     }
 
     private var inputBar: some View {

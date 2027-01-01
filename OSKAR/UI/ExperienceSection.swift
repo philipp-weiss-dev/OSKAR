@@ -4,6 +4,7 @@ import SwiftUI
 /// Eigene View: hält die ohnehin große Einstellungsliste für den Compiler klein.
 struct ExperienceSection: View {
     @AppStorage("swarmFigures") private var figures = true
+    @AppStorage("swarmBoard") private var board = true
     @AppStorage("voiceApproval") private var voiceApproval = true
     @AppStorage("quietCompanyOn") private var quietCompany = true
     @State private var liveliness = Prefs.liveliness
@@ -25,6 +26,8 @@ struct ExperienceSection: View {
             Text(liveliness.detail).font(.footnote).foregroundStyle(.secondary)
             Toggle("Schwarm formt Zeichen", isOn: $figures)
                 .onChange(of: figures) { _, on in if !on { SwarmSignal.shared.endTimer(); SwarmSignal.shared.clearFigure() } }
+            Toggle("Tafel im Schwarm beim Erklären", isOn: $board)
+                .onChange(of: board) { _, on in if !on { SwarmBoard.shared.close() } }
             Toggle("Stille Gesellschaft", isOn: $quietCompany)
                 .onChange(of: quietCompany) { _, on in if !on { QuietCompany.shared.end() } }
             #if os(macOS)

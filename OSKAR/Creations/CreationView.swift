@@ -35,7 +35,7 @@ struct CreationStageView: View {
         VStack(spacing: 0) {
             header
             ZStack {
-                if let web = stage.web { CreationWebSlot(web: web).id(ObjectIdentifier(web)).transition(.opacity) }
+                if let web = stage.web { CreationWebSlot(web: web).id(ObjectIdentifier(web)).transition(Self.swap) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Oben und unten löst sich der Inhalt im Dunkeln auf: ein Schleier darüber, keine Maske um die Web-Ansicht
@@ -59,6 +59,9 @@ struct CreationStageView: View {
         .accessibilityLabel(stage.current?.title ?? "Neues Werk")
     }
 
+    /// Die neue Seite ist gleich da, die alte geht erst, wenn jene gezeichnet ist – aber rasch, sonst steht beim Ausprobieren alles doppelt.
+    private static let swap = AnyTransition.asymmetric(insertion: .identity, removal: .opacity.animation(.linear(duration: 0.1).delay(0.05)))
+
     private var header: some View {
         HStack(spacing: 4) {
             // Ist sein Platz im Werk weggescrollt, wartet der Schwarm hier
@@ -80,8 +83,6 @@ struct CreationStageView: View {
             if stage.phase == .shown, let c = stage.current {
                 if c.canUndo { button("arrow.uturn.backward", "Letzte Änderung zurücknehmen") { Task { _ = await stage.undo() } } }
                 if c.canRedo { button("arrow.uturn.forward", "Änderung wiederherstellen") { Task { _ = await stage.redo() } } }
-                if stage.size != .klein { button("minus.magnifyingglass", "Kleiner") { stage.resize(stage.size.smaller) } }
-                if stage.size != .gross { button("plus.magnifyingglass", "Größer") { stage.resize(stage.size.bigger) } }
                 button("xmark", "Schließen") { stage.close() }
             } else if stage.isBuilding, !stage.note.isEmpty {
                 button("xmark", "Abbrechen") { stage.close() }

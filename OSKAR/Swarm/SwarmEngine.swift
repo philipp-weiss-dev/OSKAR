@@ -1,5 +1,10 @@
 import Foundation
 import simd
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// Was OSKAR gerade tut – steuert die Schwarmbewegung.
 enum SwarmMode: String, CaseIterable, Sendable {
@@ -18,6 +23,11 @@ final class SwarmSignal: @unchecked Sendable {
 
     /// Grundfarbe der Wolke – die der sprechenden Persona (OSKAR: Blau).
     var color = Persona.RGB.oskar
+    /// Seit wann eine andere Persona übernommen hat – der Schwarm wirbelt dann einmal in sich, während er die Farbe wechselt.
+    private(set) var turnedAt = Date.distantPast
+    /// Die Farbe kippt erst mitten im Wirbel, wenn er am engsten ist.
+    var holdsColor: Bool { Date().timeIntervalSince(turnedAt) < 0.7 }
+    func turn(to c: Persona.RGB) { color = c; turnedAt = Date() }
     /// Vorschau beim Einstellen einer Persona (überdeckt `color`, solange gesetzt).
     var previewColor: Persona.RGB?
 
@@ -204,8 +214,8 @@ final class SwarmSignal: @unchecked Sendable {
         timerBehind = nil
         if case .timer = shown?.figure { shown = nil }
     }
-    /// Umriss eines Werks auflösen; andere Figuren bleiben.
-    func endOutline() { if case .outline = shown?.figure { clearFigure() } }
+    /// Die Arbeit an einem Werk ist vorbei; andere Figuren bleiben.
+    func endWork() { if case .work = shown?.figure { clearFigure() } }
     /// Was gerade zu zeigen ist – vom Renderer pro Bild.
     func currentFigure(at now: Date = Date()) -> SwarmFigure? {
         if let s = shown, now < s.until { return s.figure }
@@ -227,8 +237,14 @@ final class SwarmSignal: @unchecked Sendable {
         guard sparks.count < 40 else { return }
         sparks.append(.init(area: area.offsetBy(dx: -canvas.minX, dy: -canvas.minY), inward: inward, count: count, delay: delay))
     }
-    /// „Bewegung reduzieren“: Beim Bauen stehen die Umrisse still.
+    /// „Bewegung reduzieren“: Beim Bauen sitzt der Schwarm nur an seinem Platz.
     @ObservationIgnored var calmWork = false
+    /// Ein Trupp beginnt an einem Teil: Das Werk deckt es im selben Takt auf.
+    @ObservationIgnored var onWork: ((SwarmWorkshop.Start) -> Void)?
+    /// Hier wurde im Werk beim Ausprobieren wirklich gedrückt (Schwarm-Einheiten).
+    @ObservationIgnored private var presses: [SIMD2<Float>] = []
+    func press(_ p: SIMD2<Float>) { if presses.count < 8 { presses.append(p) } }
+    func takePresses() -> [SIMD2<Float>] { defer { presses.removeAll() }; return presses }
     func takeSparks() -> [SwarmSparks.Request] { defer { sparks.removeAll() }; return sparks }
 
     // MARK: Platz auf dem Bildschirm
@@ -430,7 +446,8 @@ final class SwarmEngine {
     private var figure: SwarmFigure?
     /// Trupps, die beim Bauen eines Werks an dessen Umrissen arbeiten.
     private var workshop = SwarmWorkshop()
-    private var building: Bool { if case .outline = figure { true } else { false } }
+    func takeStarts() -> [SwarmWorkshop.Start] { workshop.takeStarts() }
+    private var building: Bool { if case .work = figure { true } else { false } }
     /// Beim Zifferblatt: Minute, für die die Zeiger berechnet sind.
     private var figureMinute = 0
     /// Plätze je Partikel (Index wie `particles`): vorherige und aktuelle Figur und wie weit dazwischen überblendet ist.
@@ -491,7 +508,7 @@ final class SwarmEngine {
     /// Größe und Höhe des Körpers (für den Lichtkern).
     var bodyScaleFactor: Float { 1 + bodyScale.x }
     /// Verschiebung durch die Haltung (für den Lichtkern).
-    var lifeShift: SIMD2<Float> { life.shift * (1 - dance.visible) * (1 - figureAmount) }
+    var lifeShift: SIMD2<Float> { life.shift * (1 - dance.visible) * (1 - figureAmount) * (1 - hostAmount) }
     var bodyLift: Float { bodyY.x }
     var glowBoost: Float { max(-0.3, glow.x) }
 
@@ -538,8 +555,9 @@ final class SwarmEngine {
         var baseline = Emotion.Feel()
         /// Figur, zu der sich der Schwarm ordnen soll (nil = Kugel).
         var figure: SwarmFigure?
-        /// Beim Bauen nur Umrisse zeigen, ohne schwirrende Trupps.
+        /// Beim Bauen ohne schwirrende Trupps.
         var calm = false
+        var presses: [SIMD2<Float>] = []
         var certainty: Float = 1
         var presence = SwarmSignal.Presence()
         /// Drop, Break und Gesang aus dem echten Ton.
@@ -548,7 +566,14 @@ final class SwarmEngine {
         var liveliness = Liveliness.natuerlich
         /// Für Timer und Uhr.
         var now = Date()
+        /// Offene Tafel, um die er sich legt (nil = keine).
+        var host: Host?
+        /// Beginn des letzten Persona-Wechsels.
+        var turnedAt = Date.distantPast
     }
+
+    /// Fläche der Tafel in Schwarm-Einheiten auf dem Bildschirm und der Ort, an dem gerade geschrieben wird.
+    struct Host { var center: SIMD2<Float>; var half: SIMD2<Float>; var pen: SIMD2<Float>? }
 
     /// `musicCut`: gerade über eine harte Song-Grenze (Drop, Break) gesprungen → Stimmung kurz schnell überblenden.
     func step(dt rawDt: Double, mode: SwarmMode, level: Float, emotion: Emotion = .neutral, music: MoodMix? = nil,
@@ -638,11 +663,13 @@ final class SwarmEngine {
         let lvl = smoothedLevel
 
         stepFigure(dt: dt, cues: cues)
+        stepTurn(dt: dt, cues.turnedAt)
+        stepHost(dt: dt, cues.host, lvl)
         stepPresence(dt: dt, cues.presence)
         life.step(dt, .init(mode: mode, level: lvl, pitch: cues.pitch, emotion: emotion, feel: feel,
                             company: !cues.gestures.isEmpty || cues.look != nil || cues.face != nil,
                             idea: cues.gestures.contains(.aha), done: cues.gestures.contains(.done), failed: cues.gestures.contains(.failed),
-                            busy: dance.visible > 0.01 || music != nil || cues.figure != nil || awayAmount > 0), cues.liveliness)
+                            busy: dance.visible > 0.01 || music != nil || cues.figure != nil || cues.host != nil || awayAmount > 0), cues.liveliness)
         // Tanzt er ganz, bestimmt der Tanz die Haltung
         let posture = dance.visible < 0.999 ? life.pose(toWorld.x, toWorld.y, toWorld.z) : nil
         let rings = cues.liveliness == .ruhig
@@ -663,6 +690,12 @@ final class SwarmEngine {
             var sum = SIMD3<Float>(repeating: 0)
             var radius: Float = 0
             var bright: Float = 0
+            let hosted: Float = hosting > 0 ? Self.stagger(hosting, delay: p.seed, spread: 0.5) : 0
+            if hosted > 0.999 {
+                let (spot, light, quick) = hostSpot(i, p, t, lvl)
+                settle(i, to: spot, bright: light, quick ? max(follow, 1 - exp(-dt * 15)) : follow, dances: 0)
+                continue
+            }
             let gathered: Float = figured && (building || !Self.staysSphere(i)) ? Self.stagger(gather, delay: p.seed, spread: 0.35) : 0
             if gathered > 0.999 {
                 // Punkt steht ganz in der Figur – die Kugelbewegung muss dafür nicht gerechnet werden
@@ -697,7 +730,10 @@ final class SwarmEngine {
                 settle(i, to: body + (spot - body) * gathered, bright: light + (figureLight - light) * gathered, follow, dances: 1 - gathered)
             } else {
                 if figured { light *= auraBright }
-                settle(i, to: body, bright: light, follow, dances: 1)
+                if hosted > 0 {
+                    let (spot, own, _) = hostSpot(i, p, t, lvl)
+                    settle(i, to: body + (spot - body) * hosted, bright: light + (own - light) * hosted, follow, dances: 1 - hosted)
+                } else { settle(i, to: body, bright: light, follow, dances: 1) }
             }
         }
     }
@@ -725,7 +761,7 @@ final class SwarmEngine {
             if next != figure || minute != figureMinute || places.isEmpty { arrange(next, now: cues.now); figureMinute = minute }
         }
         workshop.calm = cues.calm
-        if building { workshop.step(dt) } else if !workshop.isEmpty { workshop.clear() }
+        if building { for p in cues.presses { workshop.press(p) }; workshop.step(dt) } else if !workshop.isEmpty { workshop.clear() }
         let goal: Float = cues.figure == nil ? 0 : 1
         let stride = dt / Self.gatherTime
         gather += max(-stride, min(stride, goal - gather))
@@ -742,8 +778,8 @@ final class SwarmEngine {
             figure = next
             return
         }
-        if case .outline(let parts) = next {
-            workshop.plan(parts, count: particles.count)
+        if case .work(let parts) = next {
+            workshop.plan(parts)
             // Die Plätze rechnet die Werkstatt je Bild
             if !building || places.count != particles.count { places = [SwarmFigure.Point](repeating: .init(pos: .zero), count: particles.count) }
             placesFrom = places
@@ -799,6 +835,90 @@ final class SwarmEngine {
         let depth = 0.05 * sin(t * 0.7 + p.seed * 30)
         let light = 0.95 * place.bright * (1 + 0.35 * lvl) * (1 + glowBoost + laughShine) * feel.bright
         return (toWorld.x * v.x + toWorld.y * v.y + toWorld.z * depth, light)
+    }
+
+    // MARK: - Tafel
+
+    private var host: Host?
+    /// 0 = Kugel, 1 = Ring um die Tafel.
+    private var hosting: Float = 0
+    var hostAmount: Float { Self.smooth(hosting) }
+    private var hostSpin: Float = 0
+    /// Rand der Tafel in gleich langen Schritten, damit der Ring überall gleich dicht ist.
+    private var rim: [SIMD2<Float>] = []
+    private var rimFor = SIMD2<Float>(repeating: 0)
+    /// Der Trupp, der schreibt: wie sehr er unterwegs ist und seine letzten Orte (neuester zuletzt).
+    private var crew: Float = 0
+    private var crewTrail: [SIMD2<Float>] = []
+
+    private func stepHost(dt: Float, _ next: Host?, _ lvl: Float) {
+        if let next {
+            // Die Fläche gleitet mit, wenn sich das Fenster ändert
+            let k = host == nil ? 1 : 1 - exp(-dt * 6)
+            var h = host ?? next
+            h.center += (next.center - h.center) * k; h.half += (next.half - h.half) * k; h.pen = next.pen
+            host = h
+        }
+        let stride = dt / 1.5
+        hosting += max(-stride, min(stride, (next == nil ? 0 : 1) - hosting))
+        guard hosting > 0, let h = host else { host = nil; crew = 0; crewTrail = []; return }
+        // Beim Persona-Wechsel jagt der Ring einmal um die Tafel, die Schrift bleibt ruhig
+        hostSpin = (hostSpin + dt * (feel.speed * (0.012 + 0.02 * lvl) + (still ? 0 : 0.5 * turnGlow))).truncatingRemainder(dividingBy: 1)
+        crew += ((next?.pen == nil ? 0 : 1) - crew) * (1 - exp(-dt * (next?.pen == nil ? 1.8 : 5)))
+        if let p = next?.pen {
+            crewTrail.append(p)
+            if crewTrail.count > 26 { crewTrail.removeFirst() }
+        } else if crew < 0.02 { crewTrail = [] }
+        if rim.isEmpty || simd_distance(rimFor, h.half) > 0.01 {
+            rimFor = h.half
+            // Zwischen Ellipse und Rechteck: weich, lässt innen aber Platz für Zeilen
+            let raw = (0...400).map { i -> SIMD2<Float> in
+                let a = Float(i) / 400 * 2 * .pi, c = cos(a), s = sin(a)
+                return SIMD2(copysign(pow(abs(c), 0.62), c) * h.half.x, copysign(pow(abs(s), 0.62), s) * h.half.y)
+            }
+            var length: [Float] = [0]
+            for (a, b) in zip(raw, raw.dropFirst()) { length.append(length[length.count - 1] + simd_distance(a, b)) }
+            var k = 0
+            rim = (0..<256).map { i in
+                let at = Float(i) / 256 * length[400]
+                while k < 399, length[k + 1] < at { k += 1 }
+                return raw[k] + (raw[k + 1] - raw[k]) * ((at - length[k]) / max(1e-5, length[k + 1] - length[k]))
+            }
+        }
+    }
+
+    /// Platz eines Punkts bei offener Tafel: im Ring, im schreibenden Trupp oder als matter Staub dahinter.
+    private func hostSpot(_ i: Int, _ p: Particle, _ t: Float, _ lvl: Float) -> (SIMD3<Float>, Float, Bool) {
+        guard let h = host, !rim.isEmpty else { return (p.rest, 0.3, false) }
+        let mix = Float((Double(i) * 0.618_033_988_75).truncatingRemainder(dividingBy: 1))
+        var v: SIMD2<Float>, light: Float, depth: Float
+        if i % 9 == 4 {
+            // Staub hinter der Schrift: hält das Innere lebendig, ohne beim Lesen zu stören
+            v = SIMD2(p.home.x, p.home.y) * h.half * (0.86 + 0.04 * sin(t * 0.3 + p.seed * 40)) + SIMD2(sin(t * 0.23 + p.seed * 50), cos(t * 0.19 + p.seed * 70)) * 0.05
+            light = 0.09; depth = -0.35
+        } else {
+            let u = mix + hostSpin * (0.5 + p.speed * 0.5) * (i % 7 == 0 ? -1.6 : 1), at = (u - u.rounded(.down)) * 256, k = Int(at) % 256
+            v = rim[k] + (rim[(k + 1) % 256] - rim[k]) * (at - at.rounded(.down))
+            // Der Ring atmet, wellt sich und schlägt mit der Stimme aus – nach außen, nie in die Schrift
+            let a = mix * 2 * .pi, wave = 0.5 + 0.5 * sin(a * 3 + t * 0.7) * cos(a * 2 - t * 0.43), talk = lvl * (0.5 + 0.5 * sin(a * 11 - t * 6 + p.seed))
+            let out = 0.02 + 0.19 * p.seed * p.seed + 0.09 * wave + 0.16 * talk + bodyScale.x * 0.5
+            v += simd_normalize(v / simd_max(h.half * h.half, SIMD2(repeating: 0.01))) * out
+            v.y += bodyY.x + laughOffset
+            light = (0.5 + 0.22 * sin(t * 1.3 + p.seed * 30) + 0.75 * talk + 0.25 * wave) * (1 + glowBoost + laughShine)
+            depth = 0.16 * sin(a * 2 + t * 0.5 + p.seed * 2)
+        }
+        v += h.center
+        var quick = turning
+        if i % 5 == 2, crew > 0.01, !crewTrail.isEmpty {
+            // Trupp: zieht als kleiner Wirbel hinter der Schreibstelle her
+            let lag = mix * mix, c = crewTrail[max(0, crewTrail.count - 1 - Int(lag * 24))], turn = p.seed * 2 * .pi + t * (2.2 + 2.4 * p.speed) * (i % 10 == 2 ? 1 : -1), r = 0.03 + 0.085 * p.seed
+            v += (c + SIMD2(cos(turn), sin(turn * 1.13)) * r - v) * Self.smooth(crew)
+            light += (0.95 - 0.55 * lag - light) * crew
+            depth *= 1 - crew; quick = quick || crew > 0.5
+        }
+        // Die Tiefe soll nur leuchten, nicht verschieben: Verzerrung der Kamera vorab herausrechnen
+        v *= (3 - depth) / 3
+        return (toWorld.x * v.x + toWorld.y * v.y + toWorld.z * depth, light * feel.bright, quick)
     }
 
     // MARK: - Fortfliegen
@@ -863,8 +983,47 @@ final class SwarmEngine {
         }
         particles[i].rest += (goal - particles[i].rest) * follow
         let (p, shown) = dance.pose(i, rest: particles[i].rest, light: light, toWorld.x, toWorld.y, toWorld.z, share: dances * (1 - awayAmount))
-        particles[i].pos = p
-        particles[i].brightness = shown
+        particles[i].pos = turning ? turned(p, i) : p
+        particles[i].brightness = shown * (1 + 0.55 * turnGlow)
+    }
+
+    // MARK: - Persona-Wechsel
+
+    private static let turnTime: Float = 2.6
+    private var turnSeen = Date.distantPast
+    private var turnAge: Float = .infinity
+    /// Ohne Drehung, wenn „Bewegung reduzieren“ an ist – dann leuchtet er beim Farbwechsel nur auf.
+    private var turning: Bool { turnAge < Self.turnTime && !still }
+    private var still = false
+    /// 0…1…0 über den Wirbel hinweg.
+    private var turnGlow: Float { turnAge < Self.turnTime ? pow(sin(.pi * turnAge / Self.turnTime), 2) : 0 }
+
+    private func stepTurn(dt: Float, _ at: Date) {
+        if at > turnSeen {
+            turnSeen = at
+            // Nur frische Wechsel: Eine eben geöffnete Ansicht holt keinen alten nach. Mitten im Wirbel läuft der laufende zu Ende.
+            if Date().timeIntervalSince(at) < 1, turnAge >= Self.turnTime {
+                turnAge = 0
+                #if os(macOS)
+                still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                #else
+                still = UIAccessibility.isReduceMotionEnabled
+                #endif
+            }
+        }
+        if turnAge < Self.turnTime { turnAge += dt }
+    }
+
+    /// Dreht ihn in sich um die senkrechte Achse: Die Mitte eilt voraus, außen zieht nach, und jeder dritte Punkt überholt die anderen. Jeder macht ganze Umdrehungen
+    /// und kommt genau dort an, wo er ohnehin wäre – kein Sprung am Anfang oder Ende.
+    private func turned(_ v: SIMD3<Float>, _ i: Int) -> SIMD3<Float> {
+        let free = 1 - max(figureAmount, hostAmount)
+        guard free > 0.001 else { return v }
+        let x = simd_dot(v, toWorld.x), y = simd_dot(v, toWorld.y), z = simd_dot(v, toWorld.z)
+        let far = min(1, simd_length(v) / 1.6), e = Self.stagger(turnAge / Self.turnTime, delay: 0.75 * far + 0.25 * particles[i].seed, spread: 0.45)
+        let a = e * (i % 3 == 0 ? 4 : 2) * .pi, tight = 1 - 0.34 * turnGlow, c = cos(a) * tight, s = sin(a) * tight
+        let w = toWorld.x * (x * c + z * s) + toWorld.y * (y * (1 + 0.16 * turnGlow)) + toWorld.z * (z * c - x * s)
+        return v + (w - v) * free
     }
 
     // MARK: - Körpersprache

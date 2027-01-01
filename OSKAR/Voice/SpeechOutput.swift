@@ -27,7 +27,12 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Nur für Selbsttests leiser stellbar.
     static var baseVolume: Float = 1
     /// Normale Lautstärke: passt sich leise an, wenn der Nutzer leise spricht (abschaltbar).
-    private var normalVolume: Float { Self.baseVolume * Float(TurnTiming.volumeFactor) }
+    private var normalVolume: Float {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["OSKAR_BOARD_TEST"] != nil { return 0 }   // Selbsttest der Tafel läuft stumm
+        #endif
+        return Self.baseVolume * Float(TurnTiming.volumeFactor)
+    }
     private var connected = false
     /// Einheitliches Wiedergabeformat – alle Stimmen werden darauf umgerechnet, damit nie neu verkabelt werden muss.
     static let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -45,6 +50,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var token = UUID()
     /// Gefühl am Ende des zuletzt aufgeteilten Stücks (gilt fürs nächste, wenn dort kein Tag steht).
     private var carryEmotion: Emotion?
+    /// Nimmt Tafel-Blöcke aus dem entstehenden Text heraus; im Text bleibt nur eine Marke.
+    private var board = BoardScript.Filter()
+    /// Tafel-Blöcke ohne eigenen Satz – sie gehören zum nächsten Stück.
+    private var boardsAhead: [[BoardLine]] = []
     /// Das zuletzt aufgeteilte Stück endete mitten in einem unsicheren Satz – der Rest gehört noch dazu.
     private var carryUnsure = false
     /// Sprache der laufenden Ausgabe (am ersten Stück erkannt).
@@ -92,6 +101,8 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         var first = false
         /// [unsicher]/[sicher]: Stimme zögert etwas, der Schwarm zeigt es, solange der Satz klingt.
         var certainty: Certainty.Cue? = nil
+        /// Was beim Sprechen an die Tafel kommt (UTF-16-Position im Stück).
+        var boards: [(offset: Int, lines: [BoardLine])] = []
     }
 
     /// Sprache der zuletzt gesprochenen Antwort – der Gesprächsmodus hört danach in dieser Sprache zu.
@@ -147,7 +158,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     /// Kein weiterer Text mehr, ohne zu warten – nur wenn `stream` noch die laufende Ausgabe ist.
     func endStream(_ stream: UUID) {
         guard token == stream, loop != nil else { return }
-        streamFinished = true
+        closeText()
         wakeText()
     }
 
@@ -161,6 +172,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         muted = false
         carryEmotion = nil
         carryUnsure = false
+        board = .init(); boardsAhead = []
         language = nil
         handedPlain = ""
         timeline = []
@@ -181,14 +193,21 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             // Der erste Gedanke ist da: kurzes „Aha“-Aufleuchten nach dem Nachdenken
             if SwarmSignal.shared.mode == .thinking { SwarmSignal.shared.gesture(.aha) }
         }
-        raw += delta
+        raw += board.feed(delta)
         wakeText()
+    }
+
+    /// Kein Text mehr: Was der Tafel-Filter noch zurückhält, freigeben.
+    private func closeText() {
+        guard !streamFinished else { return }
+        raw += board.feed("", last: true)
+        streamFinished = true
     }
 
     /// Kein weiterer Text mehr – wartet, bis alles gesprochen ist.
     func finishStream() async {
         guard loop != nil else { return }
-        streamFinished = true
+        closeText()
         wakeText()
         let t = token
         await withCheckedContinuation { c in
@@ -354,6 +373,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         await waitForPlayback(t)
         guard token == t else { return }
         loop = nil
+        // Blöcke, nach denen nichts mehr gesagt wurde – auch bei stummen Antworten
+        if muted, handedPlain.isEmpty { boardsAhead = board.blocks }
+        for b in boardsAhead { SwarmBoard.shared.write(b) }
+        boardsAhead = []
         finish()
         streamDone?.resume(); streamDone = nil
     }
@@ -467,7 +490,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             pause = explicitPauses <= style.maxPerAnswer
                 ? min(style.range.upperBound, max(style.range.lowerBound, ms)) : nil
         }
+        let drawn = parsed.boards.filter { board.blocks.indices.contains($0.block) }.map { (offset: max(0, $0.offset - lead), lines: board.blocks[$0.block]) }
         guard !plain.isEmpty else {
+            boardsAhead += drawn.map(\.lines)
             // Nur eine Pause (z. B. zwei hintereinander oder ganz am Anfang): reine Stille einreihen
             if let pause { return Part(plain: "", emotion: nil, marks: [], isClip: true, pauseAfter: pause) }
             return nextPart()
@@ -479,8 +504,10 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         handedPlain += (handedPlain.isEmpty ? "" : " ") + plain
         lastPlain = handedPlain
         let marks = parsed.marks.map { (offset: max(0, $0.offset - lead), emotion: $0.emotion) }.filter { $0.offset > 0 }
+        let early = boardsAhead.map { (offset: 0, lines: $0) }
+        boardsAhead = []
         return Part(plain: plain, emotion: emotion, marks: marks, pauseAfter: pause, language: partLanguage,
-                    laugh: Prefs.laughter ? Laughter.tag(in: piece) : nil, first: partsHanded == 1, certainty: certainty)
+                    laugh: Prefs.laughter ? Laughter.tag(in: piece) : nil, first: partsHanded == 1, certainty: certainty, boards: early + drawn)
     }
 
     /// Wo das nächste Stück endet (nil = noch kein fertiger Satz da).
@@ -649,6 +676,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         SwarmSignal.shared.mode = .speaking
         announceSound()
         timeline.append((part.plain, Double(part.plain.count) / 14, Date()))
+        drawBoards(part, seconds: Double(part.plain.count) / 14)
         await withCheckedContinuation { c in
             directContinuation = c
             synth.speak(u)
@@ -772,6 +800,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 SwarmSignal.shared.feel(emotion, hold: 600)
             }
         }
+        drawBoards(part, seconds: seconds)
         // Unsicherheit zeigt der Schwarm nur, solange der Satz klingt (läuft über `hold` von selbst ab)
         if let c = part.certainty {
             let delay = seconds * Double(min(c.offset, length)) / Double(length)
@@ -804,6 +833,20 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 if env[i] > 0.2 { sig.pulse(0.3 + 0.6 * env[i]) }
                 if let p = prosody, i < p.pitch.count { sig.pitch = p.pitch[i]; sig.stress = p.stress[i] }
                 try? await Task.sleep(for: .milliseconds(33))
+            }
+        }
+    }
+
+    /// Schreibt an die Tafel, sobald die Stimme die Stelle erreicht. Wer unterbricht, sieht nur, was schon dran war.
+    private func drawBoards(_ part: Part, seconds: Double) {
+        let length = max(1, (part.plain as NSString).length), t = token
+        for b in part.boards {
+            let delay = seconds * Double(min(b.offset, length)) / Double(length)
+            guard delay > 0.05 else { SwarmBoard.shared.write(b.lines); continue }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, self.token == t else { return }
+                SwarmBoard.shared.write(b.lines)
             }
         }
     }

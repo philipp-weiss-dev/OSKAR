@@ -34,6 +34,8 @@ enum CreationCommand: Equatable {
         let build = #"^(kannst du |könntest du |can you |could you |ich (hätte|möchte|brauche|will) |i (want|need) )?(\S+ ){0,3}?(bau|baue|bauen|bastel|bastle|basteln|erstell|erstelle|erstellen|entwirf|entwickel|entwickle|programmier|programmiere|programmieren|generier|generiere|build|create|make|mach|mache)( mir| uns| me| us)?( daraus| damit)? (ein|eine|einen|a|an|ne|nen|'ne|'nen) (\S+ ){0,5}?"#
         let want = #"^(ich (hätte gern|möchte|brauche|will)|i (want|need)) (ein|eine|einen|a|an) (\S+ ){0,4}?"#
         let could = #"^(kannst|könntest|würdest) du (mir |uns )?(ein|eine|einen) (\S+ ){0,4}?"#
+        // „… an der Tafel“, „… im Schwarm“: Das zeichnet er selbst, dafür braucht es kein Werk
+        if Prefs.swarmBoard, has(#"\btafel\b|\b(im|in den|mit dem) schwarm\b"#), !has(#"\bapp\b"#) { return nil }
         guard has(build + thing + #"\b"#) || has(could + thing + #"\b.*\b(bauen|basteln|erstellen|programmieren|entwickeln|entwerfen|machen)\b"#) || has(want + #"(mini-?app|web-?app)\b"#) else { return nil }
         // Starten statt bauen („mach ein Spiel an“), fremde Programme, oder Angaben aus Kalender & Co. nötig → Modell
         if has(#"\b(an|auf|aus|zu)$"#) && !has(#"\b(um|zum|damit|mit)\b"#) { return nil }

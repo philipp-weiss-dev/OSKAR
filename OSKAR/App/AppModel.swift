@@ -81,6 +81,7 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["OSKAR_CALL_TEST"] != nil { CallSelfTest.run() }
         if ProcessInfo.processInfo.environment["OSKAR_FILES_TEST"] != nil { FilesSelfTest.run(self) }
         if ProcessInfo.processInfo.environment["OSKAR_CREATION_TEST"] != nil { CreationSelfTest.run(self) }
+        if ProcessInfo.processInfo.environment["OSKAR_BOARD_TEST"] != nil { BoardSelfTest.run(self) }
         if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
         if ProcessInfo.processInfo.environment["OSKAR_PRON_TEST"] != nil {
             Task { @MainActor in
@@ -92,6 +93,15 @@ final class AppModel {
                     print("[OSKAR.Pron] \(t)\n           → \(Pronunciation.forClone(lang.hasPrefix("de") ? Anglicisms.apply(t) : t, language: lang))")
                 }
                 print("[OSKAR.Pron] fertig")
+            }
+        }
+        #endif
+        #if os(iOS)
+        // Tafel im Simulator ansehen: OSKAR_BOARD_SCENES = Zeilen, mit | getrennt
+        if let scene = ProcessInfo.processInfo.environment["OSKAR_BOARD_SCENES"] {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(5))
+                SwarmBoard.shared.write(BoardScript.parse(scene.replacingOccurrences(of: "|", with: "\n")))
             }
         }
         #endif
@@ -155,9 +165,13 @@ final class AppModel {
             }
         }
         // Persona-Wechsel: Wolke umfärben, Titel und Stimme nachziehen
+        var shownPersona = Personas.active.id
         Personas.onChange = { p in
+            // Andere Persona: Der Schwarm wirbelt beim Umfärben. Nur an derselben etwas geändert: bloß umfärben
+            let other = p.id != shownPersona
+            shownPersona = p.id
             Task { @MainActor [weak self] in
-                SwarmSignal.shared.color = p.color
+                if other { SwarmSignal.shared.turn(to: p.color) } else { SwarmSignal.shared.color = p.color }
                 self?.personaName = p.name
                 self?.personaColor = p.color
                 Fillers.prepare()
@@ -1348,6 +1362,8 @@ final class AppModel {
         if let reply = NightShift.shared.handle(text, previous: lines.dropLast().last { $0.role == .user }?.text) {
             return await copilotReply(reply, speak)
         }
+        // „Tafel weg“, „wisch die Tafel“, „schreib „…“ an die Tafel“
+        if let reply = boardTurn(text) { return reply }
         // „Bau mir eine App, um …“, „mach das zu“, „rückgängig“ – rund um OSKARs Werke
         if let reply = await creationTurn(text, speak: speak) { return reply }
         // „Kann ich mit Luna reden?“ / „Luna, …“ / „zurück zu OSKAR“ → andere Persona übernimmt (Modell, Stimme, Wolke)
@@ -1563,6 +1579,8 @@ final class AppModel {
             if let shown = await PointContext.shared.note(for: text) { task += "\n" + shown }
             #endif
             if let open = await CreationTool.context(for: text) { task += "\n" + open }
+            SwarmBoard.shared.beginTurn()
+            if let board = BoardGuide.context { task += "\n" + board }
             AlarmControl.setThisTurn = []
             AgentJournal.task(text)
             let assistant = agent
@@ -1595,7 +1613,7 @@ final class AppModel {
             }
             // Behauptet die Antwort, etwas erledigt zu haben („sind raus“, „gelöscht“, „angelegt“), obwohl in dieser
             // Anfrage kein einziges Werkzeug lief? Dann ist nichts passiert → einmal nachhaken, sonst ehrlich sagen.
-            if ToolBox.callsThisTurn.isEmpty, Self.claimsDone(answer), !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
+            if ToolBox.callsThisTurn.isEmpty, !BoardScript.contains(answer), Self.claimsDone(answer), !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") {
                 SpotifyService.log("Erledigt behauptet, aber kein Werkzeug benutzt – hake nach")
                 answer = try await agent.ask("""
                 [System: Du hast geantwortet, als wäre etwas erledigt („\(answer.prefix(120))“), aber in dieser Anfrage wurde kein \
@@ -1616,7 +1634,7 @@ final class AppModel {
             answer = AlarmControl.checkedAnswer(answer)
             backendLabel = agent.lastBackend?.rawValue ?? ""
             // Antwortet das Modell nur mit „[still]“ oder gar nichts: selbst ganz knapp bestätigen, was getan wurde.
-            if EmotionText(answer).plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if EmotionText(answer).plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !BoardScript.contains(answer)
                 || answer.trimmingCharacters(in: .whitespacesAndNewlines) == "Erledigt." {
                 let last = lines[min(firstLine, lines.count)...].compactMap(\.step).last { $0.state == .done }
                 // Schon vorgeladen → genau diesen Wortlaut nehmen, dann ist er sofort zu hören
@@ -1649,6 +1667,7 @@ final class AppModel {
                 SwarmSignal.shared.mode = .idle
                 if let e = EmotionText(answer).last { SwarmSignal.shared.feel(e, hold: 8) }
                 Certainty.showInChat(answer)
+                SwarmBoard.shared.play(answer)
             }
             return answer
         } catch {
@@ -1684,6 +1703,21 @@ final class AppModel {
         guard !a.isEmpty else { return true }
         let said = Set(words(streamed))
         return Double(a.filter(said.contains).count) / Double(a.count) >= 0.85
+    }
+
+    /// Direktbefehle für die Tafel im Schwarm – man sieht das Ergebnis, gesagt wird nichts.
+    private func boardTurn(_ text: String) -> String? {
+        let board = SwarmBoard.shared
+        guard Prefs.swarmBoard, let cmd = BoardCommand.match(text, open: board.isOpen) else { return nil }
+        switch cmd {
+        case .close: board.close()
+        case .wipe: board.write([BoardLine(kind: .wipe)])
+        case .reopen: guard board.reopen() else { return nil }
+        case .write(let what):
+            guard !CreationStage.shared.isOpen else { return nil }
+            board.write([BoardLine(kind: .text, body: what)])
+        }
+        return ""
     }
 
     /// Direktbefehle rund um OSKARs Werke. nil = keiner, weiter im normalen Ablauf.

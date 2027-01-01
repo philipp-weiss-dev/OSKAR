@@ -34,7 +34,8 @@ struct SwarmView: View {
                 // Persona-Farbe sanft überblenden (rastet am Ende exakt ein, damit OSKARs Blau unverändert bleibt)
                 let target = signal.previewColor ?? signal.workColor ?? signal.color
                 let cur = engine.shownColor ?? target
-                let next = cur.mix(target, min(1, dt * 2.5))
+                let held = signal.holdsColor
+                let next = held ? cur : cur.mix(target, min(1, dt * 2.5))
                 engine.shownColor = abs(next.r - target.r) + abs(next.g - target.g) + abs(next.b - target.b) < 0.003 ? target : next
 
                 // Pegel klingt von selbst ab (Wort-Impulse beim Sprechen) – während einer Vorschau pausiert die große Ansicht,
@@ -57,16 +58,25 @@ struct SwarmView: View {
                     cues.now = Date()
                     cues.figure = signal.currentFigure(at: cues.now)
                     cues.calm = signal.calmWork
+                    if !compact { cues.presses = signal.takePresses() }
+                    cues.turnedAt = signal.turnedAt
                     cues.certainty = signal.certainty(at: cues.now)
                     if !compact { cues.presence = signal.currentPresence(at: cues.now) } else {
-                        switch cues.figure { case .outline, .form: cues.figure = nil; default: break }
+                        switch cues.figure { case .work, .form: cues.figure = nil; default: break }
                     }
-                    if !compact { engine.stepSeat(dt: dt, to: signal.seatTarget) }
+                    if !compact {
+                        cues.host = SwarmBoard.shared.step(dt: dt, canvas: CGRect(origin: signal.canvas.origin, size: size), unit: max(1, Float(min(size.width, size.height)) * 0.30),
+                                                           tone: Palette(held ? cur : target).inner, speaking: signal.mode != .idle)
+                        // An der Tafel zeigt er dort, was zu zeigen ist
+                        if cues.host != nil { cues.figure = nil }
+                        engine.stepSeat(dt: dt, to: signal.seatTarget)
+                    }
                     let unit = max(1, Float(min(size.width, size.height)) * 0.30 * engine.seat.z)
                     engine.viewExtent = SIMD2(Float(size.width), Float(size.height)) / (2 * unit)
                 }
                 engine.step(dt: dt, mode: signal.mode, level: signal.level, emotion: signal.currentEmotion,
                             music: music?.mix, musicCut: music?.cut ?? false, beat: music?.beat, cues: cues)
+                if !preview, !compact { for s in engine.takeStarts() { signal.onWork?(s) } }
                 var lights: [SwarmSparks.Light] = []
                 if !preview, !compact {
                     for r in signal.takeSparks() { box.sparks.add(r) }
@@ -112,7 +122,8 @@ struct SwarmView: View {
         let think = engine.weight(.thinking)
         let speak = engine.weight(.speaking)
         // Steht eine Figur, werden Lichtkern und Glühen kleiner, damit die Linien klar bleiben
-        let figure = engine.figureAmount
+        let host = engine.hostAmount
+        let figure = max(engine.figureAmount, host)
         let fineGlow = compact ? 2.6 : min(15, max(5, scale * 0.075))
         // Glühen und Punkte sind für die große Ansicht bemessen
         let shrink: Float = compact ? 0.3 : 0.25 + 0.75 * seat.z
@@ -125,7 +136,7 @@ struct SwarmView: View {
                                  y: center.y - CGFloat((look.y * 0.14 + engine.bodyLift + engine.danceShift.y + engine.lifeShift.y) * scale))
         let coreR = CGFloat(scale) * CGFloat((0.9 + engine.level * 0.4) * engine.bodyScaleFactor * engine.dance.coreSize)
         let coreAlpha = (0.18 + Double(think) * 0.12 + Double(engine.level) * 0.2) * Double(feel.bright) * Double(1 + engine.glowBoost + engine.dance.shine)
-            * Double((1 - 0.65 * figure) * (0.7 + 0.3 * engine.certainty) * engine.presence)
+            * Double((1 - 0.65 * figure) * (1 - 0.8 * host) * (0.7 + 0.3 * engine.certainty) * engine.presence)
         let coreTint = Color(red: pal.core.r * Double(ft.x), green: pal.core.g * Double(ft.y), blue: pal.core.b * Double(ft.z))
         ctx.fill(Path(ellipseIn: CGRect(x: coreCenter.x - coreR, y: coreCenter.y - coreR, width: coreR * 2, height: coreR * 2)),
                  with: .radialGradient(Gradient(colors: [coreTint.opacity(coreAlpha), .clear]),
@@ -174,6 +185,7 @@ struct SwarmView: View {
             ctx.opacity = Double(min(1, b)) * veil
             ctx.fill(Path(ellipseIn: CGRect(x: sx - dot, y: syP - dot, width: dot * 2, height: dot * 2)), with: .color(other ? secondColor : coreColor))
         }
+        if !compact, !preview { SwarmBoard.shared.draw(&ctx, sprite: sprite, level: engine.level) }
         for s in sparks {
             let glow = CGFloat(9 * s.size), dot = CGFloat(1.3 * s.size), x = CGFloat(s.at.x), y = CGFloat(s.at.y)
             ctx.opacity = Double(s.bright)

@@ -96,6 +96,12 @@ enum CreationKit {
     @media (max-width:640px){.werkbank,.waage{grid-template-columns:minmax(0,1fr)}.werkbank>.nest,.waage>.nest,.werkbank>:has(.nest),.waage>:has(.nest){order:-1}.werkbank>.nest,.waage>.nest{margin-inline:auto}.waage>:first-child{text-align:left}.nest{--nest:240px}}
     .oskar-wait body>*{opacity:0!important}.oskar-born{animation:oskar-born .85s var(--ease) both;animation-delay:var(--born,0s)}
     @keyframes oskar-born{from{opacity:0;filter:blur(9px) brightness(2.4)}55%{filter:blur(0) brightness(1.5)}to{opacity:1;filter:none}}
+    [data-oskar-b=hid]{-webkit-mask:linear-gradient(transparent,transparent)!important;mask:linear-gradient(transparent,transparent)!important}
+    [data-oskar-b=x],[data-oskar-b=y]{-webkit-mask:linear-gradient(90deg,#000 45%,transparent 55%) 100% 0/220% 100% no-repeat!important;mask:linear-gradient(90deg,#000 45%,transparent 55%) 100% 0/220% 100% no-repeat!important;animation:oskar-x var(--ob-ms,.6s) linear var(--ob-at,0s) both!important}
+    [data-oskar-b=y]{-webkit-mask:linear-gradient(180deg,#000 45%,transparent 55%) 0 100%/100% 220% no-repeat!important;mask:linear-gradient(180deg,#000 45%,transparent 55%) 0 100%/100% 220% no-repeat!important;animation-name:oskar-y!important}
+    @keyframes oskar-x{from{-webkit-mask-position:100% 0;mask-position:100% 0;filter:brightness(1.7)}to{-webkit-mask-position:0 0;mask-position:0 0;filter:brightness(1)}}
+    @keyframes oskar-y{from{-webkit-mask-position:0 100%;mask-position:0 100%;filter:brightness(1.7)}to{-webkit-mask-position:0 0;mask-position:0 0;filter:brightness(1)}}
+    [data-oskar-b=bare]{background:none!important;border-color:transparent!important;box-shadow:none!important}[data-oskar-b=bare]::before,[data-oskar-b=bare]::after{opacity:0!important}[data-oskar-b=lit]{transition:background-color .5s,border-color .5s,box-shadow .5s}
     #oskar-toast{position:fixed;left:50%;bottom:20px;transform:translate(-50%,12px);opacity:0;visibility:hidden;transition:.3s;background:#101a2c;box-shadow:0 0 34px -6px var(--accent);border-radius:99px;padding:11px 20px;pointer-events:none;z-index:90;max-width:90%}
     #oskar-toast.on{opacity:1;visibility:visible;transform:translate(-50%,0)}
     .oskar-ask{position:fixed;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.72);z-index:95;padding:20px}.oskar-ask>div{background:#101a2c;box-shadow:0 0 60px -14px var(--accent);border-radius:26px;padding:24px;max-width:380px}
@@ -107,6 +113,8 @@ enum CreationKit {
     static let js = #"""
     (() => {
       const S = window.__start || {}, port = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.oskar;
+      // Die echte Uhr, auch wenn Tests die Zeit vorspulen oder die Seite verdeckt ist
+      const tick = performance.now.bind(performance), later = window.setTimeout.bind(window);
       const say = m => { try { port && port.postMessage(m) } catch (e) {} };
       const errors = [], tests = [], lang = S.lang || 'de-DE';
       // Der Baukasten selbst läuft immer auf der echten Uhr
@@ -239,9 +247,11 @@ enum CreationKit {
       };
       Object.defineProperty(window, 'oskar', { value: Object.freeze(oskar), writable: false });
       const find = s => { const e = typeof s === 'string' ? document.querySelector(s) : s; if (!e) throw new Error('Element fehlt: ' + s); return e };
+      // Der Schwarm ist dabei, wo die Prüfung gerade wirklich drückt
+      const here = e => { const r = e.getBoundingClientRect(), W = innerWidth || 1, H = innerHeight || 1; if (r.width > 0 && r.top < H && r.bottom > 0) say({ kind: 'work', x: r.left / W, y: r.top / H, w: r.width / W, h: r.height / H }) };
       const t = {
-        fill: async (s, v) => { const e = find(s); e.focus && e.focus(); if (e.type === 'checkbox' || e.type === 'radio') { if (e.checked !== !!v) e.click() } else { e.value = v; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })) } await wait(20) },
-        click: async s => { const e = find(s); if (e.disabled) throw new Error('Knopf ist gesperrt: ' + s); e.click(); if (clock) clock.frame(); await wait(60) },
+        fill: async (s, v) => { const e = find(s); here(e); e.focus && e.focus(); if (e.type === 'checkbox' || e.type === 'radio') { if (e.checked !== !!v) e.click() } else { e.value = v; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })) } await wait(20) },
+        click: async s => { const e = find(s); if (e.disabled) throw new Error('Knopf ist gesperrt: ' + s); here(e); e.click(); if (clock) clock.frame(); await wait(60) },
         text: s => find(s).textContent.trim().replace(/\s+/g, ' '), count: s => document.querySelectorAll(s).length, wait: async ms => { ms = Math.max(0, Number(ms) || 0); await wait(Math.min(ms, 150)); if (clock && ms > 150) await clock.go(ms - 150); await wait(20) },
         expect: (ok, m) => { if (!ok) throw new Error(m || 'Erwartung nicht erfüllt') }
       };
@@ -266,6 +276,34 @@ enum CreationKit {
           setTimeout(() => { e.classList.remove('oskar-born'); e.style.removeProperty('--born') }, 1700) }
         root.classList.remove('oskar-wait'); settle() };
       if (S.born) setTimeout(arrive, 3500);
+      // Beim Entstehen: die wirklichen Teile der Seite. Was neu ist, bleibt verdeckt, bis ein Trupp des Schwarms darüberstreicht (`uncover`).
+      // Verdeckt wird mit einer Maske, damit Prüfung und Tests das Teil trotzdem sehen; als Merkmal statt Klasse, damit kein Beobachter anspringt.
+      const B = { state: new Map(), split: new Set(), els: new Map() };
+      const ATOM = 'button,input,select,textarea,canvas,svg,table,img,h1,h2,h3,h4,h5,h6,p,label,li,summary,output,progress,meter,hr,.nest,.big';
+      const mark = (e, v) => { if (v) { if (e.dataset.oskarB !== v) e.dataset.oskarB = v } else if (e.dataset.oskarB) delete e.dataset.oskarB };
+      const dress = (e, k) => { const s = B.state.get(k); if (!s || s === 'done') return mark(e, ''); if (s === 'hid') return mark(e, 'hid');
+        const gone = tick() - s.at; if (gone >= s.ms) { B.state.set(k, 'done'); return mark(e, '') }
+        e.style.setProperty('--ob-ms', s.ms + 'ms'); e.style.setProperty('--ob-at', -gone + 'ms'); mark(e, s.down ? 'y' : 'x') };
+      addEventListener('animationend', e => { if (/^oskar-[xy]$/.test(e.animationName)) { mark(e.target, ''); e.target.style.removeProperty('--ob-ms'); e.target.style.removeProperty('--ob-at') } }, true);
+      const units = o => { const W = innerWidth || 1, H = innerHeight || 1, out = [], times = {}; B.els.clear();
+        for (const k of o.built || []) if (!B.state.has(k)) B.state.set(k, 'done'); for (const k of o.split || []) B.split.add(k);
+        const walk = (box, path, ups) => { const nth = {}; let any = false;
+          for (const e of box.children) { if (/^(SCRIPT|STYLE|TEMPLATE|LINK|BR|OPTION|DIALOG)$/.test(e.tagName) || e.id === 'oskar-toast' || e.matches('.oskar-track,.sr')) continue;
+            const tag = e.tagName.toLowerCase(), n = nth[tag] = (nth[tag] || 0) + 1; let k = path + '>' + (e.id ? '#' + e.id : tag + n);
+            if (getComputedStyle(e).display === 'contents') { any = walk(e, k, ups) || any; continue }
+            if (!seen(e)) continue;
+            const own = [...e.childNodes].some(c => c.nodeType === 3 && c.data.trim()), atom = e.matches(ATOM) || own || !e.children.length || (e.children.length > 10 && !B.split.has(k) && !e.querySelector('.nest'));
+            if (!atom) { B.split.add(k); const c = getComputedStyle(e), shell = o.bare && (c.backgroundImage !== 'none' || !/^(transparent|rgba\(.*, 0\))$/.test(c.backgroundColor) || parseFloat(c.borderTopWidth) > 0 || c.boxShadow !== 'none' || !/^(none|normal)$/.test(getComputedStyle(e, '::before').content));
+              const lit = walk(e, k, shell ? [...ups, e] : ups); if (shell) mark(e, lit ? '' : 'bare'); any = any || lit; continue }
+            if (o.text) { const t = tag + ':' + (e.innerText || e.value || '').trim().replace(/\s+/g, ' ').slice(0, 80); times[t] = (times[t] || 0) + 1; k = t + ':' + times[t] }
+            const r = e.getBoundingClientRect(), on = r.top < H - 6 && r.bottom > 4 && r.width > 3;
+            if (!B.state.has(k)) B.state.set(k, o.fresh && on && out.length < 70 ? 'hid' : 'done'); else if (!on && B.state.get(k) === 'hid') B.state.set(k, 'done');
+            dress(e, k); B.els.set(k, [e, ups]); const s = B.state.get(k); if (s !== 'hid') any = true;
+            if (on && out.length < 70) out.push({ k, x: r.left / W, y: Math.max(0, r.top) / H, w: r.width / W, h: (Math.min(H, r.bottom) - Math.max(0, r.top)) / H, b: s !== 'hid', n: e.matches('.nest') }) }
+          return any };
+        walk(document.body, '', []); return { units: out, split: [...B.split].slice(0, 400) } };
+      const uncover = (k, ms, down) => { if (B.state.get(k) !== 'hid') return; B.state.set(k, ms > 0 && !oskar.calm ? { at: tick(), ms, down } : 'done'); const f = B.els.get(k); if (!f) return;
+        if (f[0].isConnected) dress(f[0], k); later(() => { const g = B.els.get(k); if (g) dress(g[0], k) }, ms + 40); for (const u of f[1]) if (u.dataset.oskarB === 'bare') mark(u, 'lit') };
       const wide = () => document.documentElement.scrollWidth - document.documentElement.clientWidth;
       // Bedienung durch OSKAR: jedes Bedienelement hat eine Nummer, die es behält, solange es da ist
       const ids = new WeakMap(); let nextId = 1;
@@ -315,7 +353,7 @@ enum CreationKit {
         for (let i = 0; i < 25; i++) { await wait(100); if (look() !== was) { state = 'done'; break } }
         await wait(200); return { state, button: name, ...describe() } };
       Object.defineProperty(window, '__oskar', { value: Object.freeze({
-        describe, use, press, arrive, nest: () => !!nest(),
+        describe, use, press, arrive, units: o => JSON.stringify(units(o || {})), uncover, nest: () => !!nest(),
         rects: () => { const W = innerWidth || 1, H = innerHeight || 1, out = [];
           for (const e of document.querySelectorAll('.nest,.card,.stern,h1,h2,.big,button,input,select,textarea,canvas,svg,table')) { if (out.length > 17) break; if (e.matches('.oskar-track,.sr') || (e.closest('.nest') && !e.matches('.nest')) || (e.closest('svg') !== null && e.tagName !== 'svg')) continue;
             const r = e.getBoundingClientRect(); if (!seen(e) || r.top > H - 6 || r.bottom < 4 || r.width < 14) continue; out.push([r.left / W, Math.max(0, r.top) / H, r.width / W, (Math.min(H, r.bottom) - Math.max(0, r.top)) / H, e.matches('.nest,.stern,button.icon') ? 1 : 0]) } return out },

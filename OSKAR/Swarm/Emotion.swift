@@ -170,6 +170,8 @@ struct EmotionText {
     var marks: [(offset: Int, emotion: Emotion)] = []
     /// „[unsicher]“ / „[sicher]“ ab UTF-16-Position in `plain` (gilt für den Satz dort, siehe `Certainty`).
     var certainty: [(offset: Int, value: Certainty)] = []
+    /// Stellen, an denen etwas an die Tafel kommt (Nummer des Blocks, siehe `BoardScript.Filter`).
+    var boards: [(offset: Int, block: Int)] = []
     /// Abschnitte für die Chat-Anzeige: Emotion (falls an dieser Stelle markiert) + folgender Text.
     var segments: [(emotion: Emotion?, text: String)] = []
 
@@ -182,8 +184,8 @@ struct EmotionText {
     /// alles andere wird nur entfernt; angezeigt oder vorgelesen wird nichts davon.
     private static let regex = try! NSRegularExpression(pattern: #"\[\s*((?i:(?:pause|stille|break)\s*:?\s*\d{1,5}\s*(?:ms)?)|[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß \-]{1,30}?)\s*\](?!\()"#)
 
-    init(_ raw: String) {
-        let ns = raw as NSString
+    init(_ text: String) {
+        let raw = BoardScript.strip(text), ns = raw as NSString
         var cursor = 0
         var pending: Emotion?
         func appendText(_ s: String) {
@@ -201,6 +203,11 @@ struct EmotionText {
             appendText(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
             if let c = Certainty.from(tag: ns.substring(with: m.range(at: 1))) {
                 certainty.append(((plain as NSString).length, c))
+                cursor = m.range.location + m.range.length
+                continue
+            }
+            if let n = BoardScript.index(ofTag: ns.substring(with: m.range(at: 1))) {
+                boards.append(((plain as NSString).length, n))
                 cursor = m.range.location + m.range.length
                 continue
             }

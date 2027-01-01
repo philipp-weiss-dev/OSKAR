@@ -17,14 +17,13 @@ enum SwarmFigure: Equatable, Sendable {
     /// Wegverlauf vom Start zum Ziel. Ohne brauchbare Punkte: ein stilisierter Weg.
     case route([SIMD2<Float>])
     case envelope, calendar, trash, check, question
-    /// Umrisse der Teile eines Werks, aus denen gleich etwas zum Anfassen wird.
-    case outline([Part])
+    /// Der Schwarm arbeitet an den wirklichen Teilen eines Werks (`SwarmWorkshop`).
+    case work([Part])
     /// Form, die der Schwarm im offenen Werk trägt.
     case form(SwarmForm)
 
-    /// `box`: Mitte, Breite, Höhe. `round`: Kreis bzw. ganz runde Enden.
-    /// `laid`: Die Kante steht sofort, statt erst von den Trupps gezogen zu werden (`SwarmWorkshop`).
-    struct Part: Equatable, Sendable { var box: SIMD4<Float>; var round = false; var laid = false }
+    /// `box`: Mitte, Breite, Höhe. `built`: Das Teil ist schon zu sehen. `home`: kein Teil, sondern der Platz des Schwarms.
+    struct Part: Equatable, Sendable { var id: Int; var box: SIMD4<Float>; var built = false; var home = false }
 
     /// Verstrichener Anteil des Timers (0 = gerade gestellt, 1 = abgelaufen); nil bei allen anderen Figuren.
     func elapsed(at now: Date) -> Float? {
@@ -173,8 +172,8 @@ extension SwarmFigure {
             }
             return s
         case .weather(let w): return Self.weather(w)
-        case .outline(let boxes):
-            return boxes.map { Stroke(path: Self.box($0.box, corner: $0.round ? 9 : 0.06), density: $0.round ? 1.3 : 0.8, bright: $0.round ? 0.95 : 0.65) }
+        // Die Plätze rechnet die Werkstatt
+        case .work: return [Stroke(path: Self.circle(.zero, 0.9))]
         case .route(let raw):
             let p = Self.routePath(raw)
             // Start: kleiner Punkt. Ziel: Ring um den Endpunkt.
@@ -367,7 +366,7 @@ extension SwarmFigure {
         case .weather, .route: return 7
         case .check, .trash, .envelope: return 3.5
         case .clock, .calendar, .question: return 5
-        case .outline, .form: return 600
+        case .work, .form: return 600
         }
     }
 }

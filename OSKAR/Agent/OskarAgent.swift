@@ -24,7 +24,7 @@ final class OskarAgent {
     static let voiceStyle = """
     Gesprochene Runde: Du redest gerade mit dem Nutzer, deine Worte werden sofort vorgelesen. Schreib fürs Ohr: kurze Redezüge \
     (meist ein bis drei Sätze), gesprochene Satzmelodie („Also, morgen wird's sonnig …“), keine Aufzählungen, Zahlen gerundet. \
-    Fang direkt mit dem Wichtigsten an, ohne Vorrede. Bei Längerem lieber das Wichtigste sagen und anbieten, mehr zu erzählen. \
+    Fang direkt mit dem Wichtigsten an, ohne Vorrede. Bei Längerem lieber das Wichtigste sagen und anbieten, mehr zu erzählen (Erklärungen an der Tafel dürfen in Ruhe Schritt für Schritt gehen). \
     Brauchst du ein Werkzeug, darfst du vorher in wenigen Worten sagen, was du tust („Ich schau mal in deinen Kalender.“).
     """
 
@@ -138,6 +138,8 @@ final class OskarAgent {
         Werke: Mit creation baust du selbst kleine Oberflächen, wenn der Nutzer eine App, ein Bild oder eine Übersicht zum Anfassen möchte \
         oder Sehen klar mehr hilft als Hören (vergleichen, verteilen, planen, ausprobieren). Für kurze Auskünfte nie. \
         Soll etwas in ein Werk eingetragen werden, erledigst du das selbst und in einem Zug: fehlenden Wert suchen, mit creation enter eintragen, dann kurz sagen, was drinsteht.
+
+        \(BoardGuide.prompt)
 
         Arbeitsweise: Nutze deine Werkzeuge selbstständig, statt nachzufragen, wenn die Absicht klar ist. \
         Destruktive oder unumkehrbare Schritte (löschen, senden, kaufen, überschreiben, Kurzbefehle, verändernde Skripte) \
@@ -383,6 +385,8 @@ final class OskarAgent {
     /// Behauptet die Antwort eine erledigte Aktion („getrennt“, „geschlossen“ …), obwohl in dieser Anfrage nichts
     /// ausgeführt wurde? Dann hat das Modell das Ergebnis aus dem Verlauf erfunden.
     static func claimsUnperformedAction(_ answer: String) -> Bool {
+        // Beim Erklären an der Tafel ist „gelöst“ oder „geschlossen“ kein Vollzug
+        if BoardScript.contains(answer) { return false }
         let t0 = answer.lowercased()
         if Prefs.computerControl, ToolBox.taskResult == nil, t0.contains("task_result") || t0.contains("\"success\"") { return true }
         guard Prefs.computerControl, !actedOnMac, ToolBox.taskResult == nil else { return false }
@@ -409,7 +413,8 @@ final class OskarAgent {
 
     /// Schlussantwort ehrlich machen: Nach einer gescheiterten Erfolgskontrolle kein „erledigt“, keine Werkzeug-Rohtexte.
     /// Antwort als ausformulierte Sätze: Label-Listen („Task-Ergebnis: …“, „App: …“, „Evidence: …“) werden zu Fließtext.
-    static func prose(_ answer: String) -> String {
+    static func prose(_ answer: String) -> String { BoardScript.keepingBlocks(answer, proseText) }
+    private static func proseText(_ answer: String) -> String {
         var a = answer.replacingOccurrences(of: #"```[\s\S]*?```"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"`?\{[^}]*"(success|evidence)"[^}]*\}`?"#, with: "", options: .regularExpression)
         let label = #"^\s*[-*•]?\s*\**(task[- _]?ergebnis|task[- _]?result|aufgabe|ergebnis|status|erfolg|success|app|anwendung|evidence|beleg|nachweis|resultat)\**(?:\s+(?:erledigt|erreicht|abgeschlossen|nicht erreicht))?\s*[:：=]\s*(.*)$"#
@@ -448,7 +453,7 @@ final class OskarAgent {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let first = a.first else { return hadLabels ? "Erledigt." : answer.trimmingCharacters(in: .whitespacesAndNewlines) }
         a = first.uppercased() + a.dropFirst()
-        if let last = a.last, !".!?…“\")".contains(last) { a += "." }
+        if let last = a.last, !".!?…“\")]".contains(last) { a += "." }
         return a
     }
 
@@ -480,6 +485,7 @@ final class OskarAgent {
 
     /// Klingt die Antwort nach „mache ich gleich“ statt nach Ergebnis oder Frage?
     static func isAnnouncement(_ text: String) -> Bool {
+        if BoardScript.contains(text) { return false }
         let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, t.count < 400, !t.hasSuffix("?") else { return false }
         // Längere Antwort nach gelesenem Webinhalt ist eine Zusammenfassung, keine Ankündigung (auch wenn „jetzt noch“ darin vorkommt).

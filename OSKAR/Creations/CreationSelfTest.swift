@@ -95,6 +95,24 @@ enum CreationSelfTest {
 
     private static func snap(_ url: URL) {
         guard let v = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 300 }) else { return }
+        // Bei gesperrtem Bildschirm gibt es keine Fensterbilder: Seite und Schwarm einzeln zeichnen und übereinanderlegen
+        if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true, let c = v.contentView {
+            guard let rep = c.bitmapImageRepForCachingDisplay(in: c.bounds) else { return }
+            c.cacheDisplay(in: c.bounds, to: rep)
+            let stage = CreationStage.shared, frame = stage.contentFrame, clear = stage.clarity
+            let save = { (page: NSImage?) in
+                let out = NSImage(size: c.bounds.size)
+                out.lockFocus()
+                NSColor.black.setFill(); c.bounds.fill()
+                page?.draw(in: NSRect(x: frame.minX, y: c.bounds.height - frame.maxY, width: frame.width, height: frame.height), from: .zero, operation: .sourceOver, fraction: clear)
+                rep.draw(in: c.bounds, from: .zero, operation: .screen, fraction: 1, respectFlipped: true, hints: nil)
+                out.unlockFocus()
+                guard let t = out.tiffRepresentation, let b = NSBitmapImageRep(data: t) else { return }
+                try? b.representation(using: .jpeg, properties: [.compressionFactor: 0.8])?.write(to: url)
+            }
+            if let w = stage.web { w.takeSnapshot(with: nil) { i, _ in save(i) } } else { save(nil) }
+            return
+        }
         // Eigenes Fenster über screencapture – Web-Inhalt und Metal fehlen in cacheDisplay
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")

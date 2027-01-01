@@ -143,7 +143,7 @@ final class Assistant {
             }
         }
         // Werke bauen und ändern kann das kleine lokale Modell nicht
-        if backends.first == .local, CreationCommand.needsStrongModel(ToolBox.currentRequest, open: CreationStage.shared.phase == .shown) {
+        if backends.first == .local, CreationCommand.needsStrongModel(ToolBox.currentRequest, open: CreationStage.shared.phase == .shown) || BoardCommand.needsStrongModel(ToolBox.currentRequest) {
             let stronger = backends.filter { $0 != .local }
             if !stronger.isEmpty { backends = stronger + [.local] }
         }

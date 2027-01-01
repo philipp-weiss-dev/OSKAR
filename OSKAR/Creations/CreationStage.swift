@@ -5,7 +5,7 @@ import NaturalLanguage
 import WebKit
 
 /// Die Bühne: Hier wird aus dem Schwarm ein Werk und aus dem Werk wieder der Schwarm.
-/// Ablauf: Umriss aus Punkten → beim Schreiben wächst der Inhalt sichtbar → Selbstprüfung und Reparatur → zeigen.
+/// Ablauf: Beim Schreiben wächst die wirkliche Seite, und der Schwarm stellt ihre Teile hin → Selbstprüfung und Reparatur → zeigen.
 @MainActor
 @Observable
 final class CreationStage: NSObject {
@@ -50,14 +50,14 @@ final class CreationStage: NSObject {
 
     // MARK: Lage auf dem Bildschirm (meldet die Ansicht)
 
-    @ObservationIgnored var contentFrame = CGRect.zero { didSet { if contentFrame != oldValue { drawing ? outline() : seat() } } }
+    @ObservationIgnored var contentFrame = CGRect.zero { didSet { if contentFrame != oldValue { working ? show() : seat() } } }
     /// Warteplatz in der Kopfzeile.
     @ObservationIgnored var perchFrame = CGRect.zero { didSet { if perchFrame != oldValue { seat() } } }
     /// Wo im Werk der Schwarm sitzt (0…1 innerhalb der Ansicht) und was er dort darstellt – meldet die Seite.
     @ObservationIgnored private var nest: (area: CGRect, form: SwarmForm)?
     @ObservationIgnored var orbFrame = CGRect.zero { didSet { if orbFrame != oldValue { seat() } } }
 
-    /// Während des Entstehens sind die Punkte der Umriss, danach sitzt der Schwarm im Werk (oder daneben, wenn es keinen Platz für ihn hat).
+    /// Während des Entstehens arbeitet er an den Teilen, danach sitzt der Schwarm im Werk (oder daneben, wenn es keinen Platz für ihn hat).
     private func seat() {
         let s = SwarmSignal.shared
         var away = false
@@ -96,46 +96,104 @@ final class CreationStage: NSObject {
     /// Ein Teil des Werks, 0…1 innerhalb der Fläche.
     struct Part { var box: CGRect; var round = false }
     @ObservationIgnored private var boxes: [Part] = []
-    /// Der Schwarm ist gerade Umriss. Solange das Modell noch überlegt, bleibt er er selbst.
-    @ObservationIgnored private var drawing = false
-    /// Der Umriss steht sofort, statt noch gezogen zu werden (kurz vor dem Zeigen).
-    @ObservationIgnored private var laid = false
-    private func outline(_ parts: [Part]? = nil, laid done: Bool = false) {
-        if let parts { boxes = parts; drawing = true; laid = done }
-        SwarmSignal.shared.calmWork = Self.calm
-        let f = contentFrame, canvas = SwarmSignal.shared.canvas
-        guard isBuilding, !boxes.isEmpty, f.width > 20, canvas.width > 20 else { return }
-        let unit = Float(min(canvas.width, canvas.height)) * 0.30 * 1.05
-        func place(_ r: CGRect) -> SIMD4<Float> {
-            SIMD4(Float(r.midX - canvas.midX) / unit, -Float(r.midY - canvas.midY) / unit, Float(r.width) / unit, Float(r.height) / unit)
-        }
-        SwarmSignal.shared.show(.outline(boxes.map { .init(box: place(onScreen($0.box)), round: $0.round, laid: laid) }), hold: 600)
+
+    // MARK: Arbeit an der wirklichen Seite
+
+    /// Ein Teil der entstehenden Seite, so wie es dort gerade steht.
+    private struct Unit { var key: String; var id: Int; var box: CGRect; var built: Bool; var nest: Bool; var since = Date() }
+    @ObservationIgnored private var units: [Unit] = []
+    /// Was der Schwarm schon hingestellt hat – gilt auch, wenn die Seite neu geladen wird.
+    @ObservationIgnored private var built: Set<String> = []
+    @ObservationIgnored private var split: [String] = []
+    @ObservationIgnored private var ids: [String: Int] = [:]
+    /// Bis dahin streicht noch ein Trupp.
+    @ObservationIgnored private var busyUntil = Date.distantPast
+    /// Der Schwarm arbeitet gerade. Solange das Modell nur überlegt, bleibt er er selbst: Gezeigt wird nichts, was es nicht gibt.
+    @ObservationIgnored private var working = false
+
+    private func rest() {
+        working = false; units = []; built = []; split = []; ids = [:]; busyUntil = .distantPast
+        SwarmSignal.shared.onWork = nil
+        SwarmSignal.shared.endWork()
     }
 
-    /// Solange das Modell noch überlegt, überlegt der Schwarm sichtbar mit: Er skizziert einen Aufbau, verwirft ihn, versucht den nächsten.
-    /// Sobald der wirkliche feststeht (`layout`), bleibt er bei dem.
-    @ObservationIgnored private var sketching: Task<Void, Never>?
-    private func sketch(_ layout: String? = nil) {
-        sketching?.cancel()
+    /// Liest die Teile der Seite und gibt sie dem Schwarm. `fresh`: Neues bleibt verdeckt, bis ein Trupp es hinstellt; sonst ist es gleich da.
+    /// `html`: vorher diesen Stand einsetzen – im selben Zug, damit nichts aufblitzt.
+    private func survey(_ w: WKWebView, fresh: Bool, html: String? = nil) async {
         let mine = job
-        sketching = Task { [weak self] in
-            var turn = Int.random(in: 0..<CreationSketch.all.count)
-            while !Task.isCancelled, let self, self.job == mine, self.phase == .writing, self.web == nil {
-                let f = self.contentFrame
-                if f.width > 20 {
-                    self.outline(CreationSketch.parts(layout ?? CreationSketch.all[turn % CreationSketch.all.count], aspect: f.width / max(1, f.height)))
-                    if layout != nil || Self.calm { return }
-                    turn += 1
-                }
-                try? await Task.sleep(for: .seconds(f.width > 20 ? 6.5 : 0.2))
+        var o: [String: Any] = ["fresh": fresh, "bare": html != nil || phase == .writing, "text": current != nil, "built": Array(built), "split": split]
+        if html == nil, w === web { o["built"] = [String]() }
+        let set = html == nil ? "" : "document.body.innerHTML = html;"
+        let r = try? await CreationBridge.within(3) { try await w.callAsyncJavaScript("\(set) return window.__oskar.units(o)", arguments: ["o": o, "html": html ?? ""], contentWorld: .page) as? String }
+        guard mine == job, isBuilding, let j = (r ?? nil).flatMap({ try? JSON.parse(Data($0.utf8)) }) else { return }
+        split = (j["split"]?.array ?? []).compactMap(\.string)
+        let before = Dictionary(units.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        units = (j["units"]?.array ?? []).prefix(70).compactMap { u -> Unit? in
+            let v = ["x", "y", "w", "h"].compactMap { u[$0]?.double }
+            guard let k = u["k"]?.string, v.count == 4, v.allSatisfy({ $0.isFinite && abs($0) < 20 }), v[2] > 0, v[3] > 0 else { return nil }
+            let id = ids[k] ?? ids.count + 1
+            ids[k] = id
+            let x = max(0, min(1, v[0])), y = max(0, min(1, v[1]))
+            return Unit(key: k, id: id, box: CGRect(x: x, y: y, width: min(1 - x, v[2]), height: min(1 - y, v[3])), built: u["b"]?.bool == true || built.contains(k), nest: u["n"]?.bool == true, since: before[k]?.since ?? Date())
+        }
+        for (n, u) in units.enumerated() where u.built {
+            built.insert(u.key)
+            // Während des Wechsels auf diese Seite hingestellt: Sie weiß noch nichts davon
+            if (j["units"]?.array ?? []).first(where: { $0["k"]?.string == u.key })?["b"]?.bool != true, n < 70 {
+                _ = try? await w.callAsyncJavaScript("window.__oskar.uncover(k, 300, false)", arguments: ["k": u.key], contentWorld: .page)
             }
         }
+        guard mine == job, isBuilding else { return }
+        working = true
+        show()
+        // Ohne Trupps (Bewegung reduzieren, Figuren aus) oder wenn lange keiner kommt, erscheint das Teil von selbst
+        let alone = Self.calm || !Prefs.swarmFigures
+        for u in units where !u.built && (alone || -u.since.timeIntervalSinceNow > 7) { reveal(u.id, seconds: alone ? 0 : 0.4, down: false) }
+    }
+
+    /// Gibt dem Schwarm den jetzigen Stand in seinen Einheiten.
+    private func show() {
+        let s = SwarmSignal.shared
+        s.calmWork = Self.calm
+        guard working, isBuilding, !units.isEmpty, contentFrame.width > 20, s.canvas.width > 20 else { return }
+        if s.onWork == nil { s.onWork = { [weak self] w in self?.reveal(w.id, seconds: w.seconds, down: w.down) } }
+        var parts = units.map { SwarmFigure.Part(id: $0.id, box: place(onScreen($0.box)), built: $0.built) }
+        parts.append(.init(id: 0, box: place(home), home: true))
+        s.show(.work(parts), hold: 600)
+    }
+    /// Bildschirm → Schwarm-Einheiten: Mitte, Breite, Höhe.
+    private func place(_ r: CGRect) -> SIMD4<Float> {
+        let canvas = SwarmSignal.shared.canvas, unit = Float(min(canvas.width, canvas.height)) * 0.30 * 1.05
+        return SIMD4(Float(r.midX - canvas.midX) / unit, -Float(r.midY - canvas.midY) / unit, Float(r.width) / unit, Float(r.height) / unit)
+    }
+    /// Wo die Kugel beim Bauen sitzt: an ihrem Platz im Werk; gibt es den noch nicht, dort, wo gleich das Nächste entsteht.
+    private var home: CGRect {
+        if let n = units.first(where: \.nest) { return onScreen(n.box) }
+        let f = contentFrame, low = f.minY + f.height * (units.map(\.box.maxY).max() ?? 0.4)
+        let free = f.maxY - low, d = max(90, min(260, free * 0.7, f.width * 0.5))
+        return CGRect(x: f.midX - d / 2, y: max(f.minY, min(f.maxY - d, low + (free - d) * 0.4)), width: d, height: d)
+    }
+
+    /// Ein Trupp streicht über ein Teil: Die Seite deckt es im selben Takt auf.
+    private func reveal(_ id: Int, seconds: Double, down: Bool) {
+        guard let k = units.firstIndex(where: { $0.id == id }), !units[k].built, let web else { return }
+        units[k].built = true
+        built.insert(units[k].key)
+        busyUntil = max(busyUntil, Date().addingTimeInterval(seconds))
+        let key = units[k].key
+        Task { _ = try? await web.callAsyncJavaScript("window.__oskar.uncover(k, ms, down)", arguments: ["k": key, "ms": seconds * 1000, "down": down], contentWorld: .page) }
+    }
+
+    /// Lässt die Trupps fertig werden, bevor das Werk übergeben wird.
+    private func settled() async {
+        let end = Date().addingTimeInterval(3.5)
+        while isBuilding, Date() < end, units.contains(where: { !$0.built }) || Date() < busyUntil { try? await Task.sleep(for: .milliseconds(80)) }
     }
 
     private func enter(_ p: Phase, _ text: String) {
         phase = p
         note = text
-        if p == .shown || p == .closed { drawing = false; SwarmSignal.shared.endOutline() }
+        if p == .shown || p == .closed { rest() }
         seat()
     }
 
@@ -149,8 +207,10 @@ final class CreationStage: NSObject {
         let mine = job, before = current, shownBefore = phase == .shown
         problem = nil
         if let change { current = change; size = change.size } else { current = nil; size = .normal; web = nil; boxes = []; clarity = 0; nested = true; nest = nil; tone = nil }
-        withAnimation(.easeInOut(duration: 0.6)) { enter(.writing, change == nil ? "Ich entwerfe es …" : "Ich ändere es …"); clarity = change == nil ? 0 : 0.22 }
-        if change != nil, let web { outline(await parts(of: web)) } else { drawing = false; SwarmSignal.shared.endOutline(); sketch() }
+        withAnimation(.easeInOut(duration: 0.6)) { enter(.writing, change == nil ? "Ich entwerfe es …" : "Ich ändere es …"); clarity = change == nil ? 0 : 0.85 }
+        rest()
+        // Beim Ändern bleibt das Werk stehen, und die Trupps gehen seine wirklichen Teile durch
+        if change != nil, let web { await survey(web, fresh: false) }
         do {
             let t = Task { try await make(wish, facts: facts, change: change, job: mine) }
             work = t
@@ -265,7 +325,6 @@ final class CreationStage: NSObject {
                     let head = CreationMaker.header(latest).0
                     if let t = head.tone { stage.tone = t }
                     if let s = head.size, s != stage.size { withAnimation(.easeInOut(duration: 0.6)) { stage.size = s } }
-                    if let l = head.layout, l != "frei", stage.web == nil { stage.sketch(l) }
                 }
                 let html = CreationMaker.preview(latest)
                 guard html != shown, html.count > 12 else { return }
@@ -275,27 +334,25 @@ final class CreationStage: NSObject {
         }
     }
 
+    /// Setzt den neuen Stand der Seite ein. Neue Teile sind erst verdeckt; der Schwarm stellt sie hin.
     private func grow(_ html: String) async {
         let mine = job
-        if web == nil || current != nil {
-            guard current == nil, let w = try? await load(code: html, data: nil, test: true) else { return }
+        guard current == nil else { return }
+        if let web { await survey(web, fresh: true, html: html) } else {
+            guard let w = try? await load(code: html, data: nil, test: true) else { return }
+            guard mine == job, phase == .writing else { return }
+            await survey(w, fresh: true)
             guard mine == job, phase == .writing else { return }
             web = w
-        } else if let web {
-            // Ohne Skripte: innerHTML führt keine aus, und gezeigt wird nur, was schon dasteht
-            _ = try? await web.callAsyncJavaScript("document.body.innerHTML = html", arguments: ["html": html], contentWorld: .page)
         }
-        guard mine == job, phase == .writing, let web else { return }
-        sketching?.cancel()
+        guard mine == job, phase == .writing, web != nil, !units.isEmpty else { return }
         note = "Ich baue es gerade …"
-        withAnimation(.easeInOut(duration: 0.8)) { clarity = 0.4 }
-        let now = await parts(of: web)
-        if mine == job, phase == .writing, !now.isEmpty { outline(now) }
+        if clarity < 1 { withAnimation(.easeInOut(duration: 0.3)) { clarity = 1 } }
     }
 
     // MARK: Öffnen, Zurücknehmen, Schließen
 
-    /// Gespeichertes Werk zeigen. Der Schwarm bildet kurz seinen Umriss, dann ist es da.
+    /// Gespeichertes Werk zeigen: Der Schwarm nimmt darin Platz, und die Teile treten hervor.
     func open(_ c: Creation) async -> Outcome {
         job += 1
         let mine = job
@@ -392,18 +449,17 @@ final class CreationStage: NSObject {
         if var c = current { c.size = s; current = c; try? store.save(c) }
     }
 
-    /// Das Werk löst sich auf: Die Punkte sammeln noch einmal seinen Umriss ein und werden wieder zur Kugel.
+    /// Das Werk löst sich auf: Sein Licht sammelt sich wieder in der Kugel.
     func close() {
         job += 1
         work?.cancel(); work = nil
-        sketching?.cancel()
         let wasShown = phase == .shown
         if wasShown { sparks(boxes, inward: true) }
         nest = nil; tone = nil; perched = false
         SwarmSignal.shared.seat = nil; SwarmSignal.shared.workForm = nil
         withAnimation(.easeInOut(duration: 0.55)) { phase = .closed; clarity = 0; note = "" }
-        web = nil; current = nil; problem = nil; boxes = []; drawing = false; nested = false
-        SwarmSignal.shared.endOutline()
+        web = nil; current = nil; problem = nil; boxes = []; nested = false
+        rest()
         if wasShown { SwarmSignal.shared.gesture(.nod) }
     }
 
@@ -420,15 +476,14 @@ final class CreationStage: NSObject {
         tone = c.tone
         let home = Self.hasNest(c.code)
         if home != nested { withAnimation(.easeInOut(duration: 0.5)) { nested = home } }
-        let fresh = try await load(code: c.code, data: store.data(c.id), test: false, born: true)
+        // Frisch gebaut steht alles schon da: Dann wird nur leise gegen die bedienbare Seite getauscht
+        let standing = working && web != nil
+        if standing { await settled() }
+        guard mine == job else { throw CancellationError() }
+        let fresh = try await load(code: c.code, data: store.data(c.id), test: false, born: !standing)
         guard mine == job else { throw CancellationError() }
         let now = await parts(of: fresh)
-        if isBuilding, !now.isEmpty {
-            // Ein letztes Mal nachzeichnen, dann übergeben die Punkte an den echten Inhalt
-            outline(now, laid: true)
-            try await Task.sleep(for: .milliseconds(700))
-            guard mine == job else { throw CancellationError() }
-        }
+        guard mine == job else { throw CancellationError() }
         current = c
         web = fresh
         // Was das Werk schon beim Laden gespeichert hat, ginge sonst verloren
@@ -437,7 +492,7 @@ final class CreationStage: NSObject {
         if !now.isEmpty { boxes = now }
         withAnimation(.easeInOut(duration: 0.5)) { size = c.size; clarity = 1; enter(.shown, "") }
         // Der Schwarm trägt das Licht zu den Teilen, und sie treten nacheinander hervor. Dabei meldet die Seite auch, wo er sitzt.
-        sparks(boxes, inward: false)
+        if !standing { sparks(boxes, inward: false) }
         _ = try? await fresh.callAsyncJavaScript("window.__oskar.arrive()", contentWorld: .page)
         SwarmSignal.shared.look(at: SIMD2(0.9, 0), hold: 2.5)
     }
@@ -496,18 +551,17 @@ final class CreationStage: NSObject {
         do { w = try await load(code: code, data: data, test: true) } catch is CreationBridge.Stuck {
             return .init(problems: ["Beim Start hängt sich die Seite auf (Endlosschleife?)."])
         }
+        // Was schon steht, steht auch auf der neuen Seite; nur was hinzukam oder anders ist, stellt der Schwarm noch hin
+        await survey(w, fresh: true)
         web = w
-        withAnimation(.easeInOut(duration: 0.6)) { clarity = 0.5 }
-        let now = await parts(of: w)
-        if !now.isEmpty { outline(now) }
+        withAnimation(.easeInOut(duration: 0.4)) { clarity = 1 }
         // Beim Ausprobieren verschiebt sich manches: Die Trupps arbeiten dort weiter, wo die Teile gerade sind
         let mine = job
         let follow = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(700))
                 guard let self, !Task.isCancelled, self.job == mine, self.phase == .testing, self.web === w else { return }
-                let now = await self.parts(of: w)
-                if !Task.isCancelled, self.job == mine, self.phase == .testing, !now.isEmpty { self.outline(now) }
+                await self.survey(w, fresh: false)
             }
         }
         defer { follow.cancel() }
@@ -553,6 +607,12 @@ final class CreationStage: NSObject {
     /// Nachricht aus der Seite. Sie gilt als fremd: gespeichert wird nur für das gezeigte Werk, und nur, wenn sie von ihm kommt.
     fileprivate func heard(_ body: Any, from w: WKWebView?) {
         if let w, w !== web, let m = body as? [String: Any], m["kind"] as? String == "save", let t = m["data"] as? String { early = (ObjectIdentifier(w), t); return }
+        // Beim Ausprobieren drückt die Prüfung wirklich: Ein Trupp ist dabei
+        if let w, w === web, phase == .testing, working, let m = body as? [String: Any], m["kind"] as? String == "work", let r = Self.area(m) {
+            let p = place(onScreen(r))
+            SwarmSignal.shared.press(SIMD2(p.x, p.y))
+            return
+        }
         guard let w, w === web, phase == .shown || phase == .writing, let c = current, let m = body as? [String: Any], let kind = m["kind"] as? String else { return }
         switch kind {
         case "save": if let t = m["data"] as? String { store.setData(c.id, t) }
