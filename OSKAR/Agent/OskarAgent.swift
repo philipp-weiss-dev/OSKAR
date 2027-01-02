@@ -389,6 +389,9 @@ final class OskarAgent {
             Dann task_result success:true mit diesem Text als Beleg und danach kurz antworten. Sonst ehrlich sagen, was fehlt.]
             """
         }
+        if ToolBox.windowActs == 0, let failed = ToolBox.lastStepFailed {
+            return "[System: Der letzte Schritt ist gescheitert (\(failed)), das Ziel ist also nicht erreicht. Probier einen anderen Weg oder sag ehrlich in einem Satz, was fehlt.]"
+        }
         #if os(macOS)
         let app = ToolBox.lastActedApp
         let now = (try? MacUI.inspect(app: app)) ?? ""
@@ -499,7 +502,7 @@ final class OskarAgent {
             let t = a.lowercased()
             let claims = ["abgeschlossen", "erledigt", "getrennt", "verbunden", "geschlossen", "fertig", "completed", "done"]
                 .contains { t.contains($0) } && !t.contains("nicht")
-            if claims || a.isEmpty { return "Hat nicht geklappt: \(r.evidence)" }
+            if claims || a.isEmpty { return r.evidence.isEmpty ? "Ich bin nicht sicher, ob es geklappt hat. Schau bitte kurz nach." : "Hat nicht geklappt: \(r.evidence)" }
         }
         return a.isEmpty ? "Erledigt." : a
     }
@@ -511,7 +514,9 @@ final class OskarAgent {
     /// Dasselbe gilt für Skripte, die nur ausgelesen haben – außer die Antwort behauptet knapp einen Vollzug.
     static func needsVerification(_ answer: String) -> Bool {
         guard ToolBox.taskResult?.success != true else { return false }
-        if ToolBox.macChanges > 0 || actedOnWeb { return true }
+        if ToolBox.windowActs > 0 || actedOnWeb { return true }
+        // Skript oder Terminal: Lief es fehlerfrei, ist das der Beleg. Nach einem Fehler darf er aber keinen Erfolg melden.
+        if ToolBox.macChanges > 0 { return ToolBox.lastStepFailed != nil && AppModel.claimsDone(answer) }
         return actedOnMac && (ToolBox.goalIsRemoval || answer.count < 200 && AppModel.claimsDone(answer))
     }
 

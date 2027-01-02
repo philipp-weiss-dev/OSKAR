@@ -25,11 +25,18 @@ enum Memory {
             let s = statement(from: body)
             return s.count >= 3 ? .remember(s) : nil
         }
+        // „Lösche den Ordner Test“ meint eine Datei, „lösch den Termin“ den Kalender: nur, wenn es klar ums Gemerkte geht, sonst entscheidet das Modell
+        if lower.hasPrefix("lösch"), !aboutMemory(lower) { return nil }
         if let body = capture(forget, lower, t) {
             let s = body.replacingOccurrences(of: #"^(?:dass|das mit|die notiz|wieder)\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
             return s.count >= 3 ? .forget(s) : nil
         }
         return nil
+    }
+
+    /// Geht es um etwas, das OSKAR sich gemerkt hat – und nicht um Dateien, Mails oder Notizen in der Notizen-App?
+    static func aboutMemory(_ request: String) -> Bool {
+        request.lowercased().range(of: #"\b(vergiss|vergessen|vergesse|gemerkt\w*|gedächtnis\w*|merk\w*|forget|über mich|lösch\w* dass)\b"#, options: .regularExpression) != nil
     }
 
     static func isOneOff(_ s: String) -> Bool {
@@ -86,18 +93,24 @@ enum Memory {
         return forgetFact(query) ?? taste
     }
 
+    /// Notiz, die `forget` entfernen würde. Im Zweifel keine: Eine falsch gelöschte ist schlimmer als eine Nachfrage.
+    static func bestMatch(_ query: String, in all: [Fact] = Prefs.facts) -> Fact? {
+        guard let best = all.max(by: { similarity($0.text, query) < similarity($1.text, query) }), similarity(best.text, query) >= 0.5 else { return nil }
+        return best
+    }
+
     private static func forgetFact(_ query: String) -> Fact? {
         var all = Prefs.facts
-        guard let best = all.indices.max(by: { similarity(all[$0].text, query) < similarity(all[$1].text, query) }),
-              similarity(all[best].text, query) >= 0.4 else { return nil }
-        let f = all.remove(at: best)
+        guard let f = bestMatch(query, in: all) else { return nil }
+        all.removeAll { $0.id == f.id }
         Prefs.facts = all
         return f
     }
 
     /// Anteil gemeinsamer Wörter (ohne Füllwörter), 0…1.
     static func similarity(_ a: String, _ b: String) -> Double {
-        let stop: Set<String> = ["ich", "du", "bin", "ist", "der", "die", "das", "ein", "eine", "und", "dass", "mein", "meine", "habe", "hab", "am", "im", "zu", "mit"]
+        let stop: Set<String> = ["ich", "du", "bin", "ist", "der", "die", "das", "ein", "eine", "und", "dass", "mein", "meine", "habe", "hab", "am", "im", "zu", "mit",
+                                 "den", "dem", "des", "auf", "aufm", "aus", "in", "an", "von", "vom", "für", "bei", "mich", "mir", "bitte", "da", "es", "er", "sie"]
         func words(_ s: String) -> Set<String> {
             Set(s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 1 && !stop.contains($0) })
         }

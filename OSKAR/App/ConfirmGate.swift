@@ -74,6 +74,10 @@ final class ConfirmGate {
         SpotifyService.log("Rückfrage: \(question)")
         lastTimedOut = false
         lastChangeRequest = nil
+        #if DEBUG
+        // Testläufe („-oskarTestDeny YES“) fragen niemanden und verändern nichts
+        if UserDefaults.standard.bool(forKey: "oskarTestDeny") { print("TESTFRAGE \(question)"); return false }
+        #endif
         // Schon eine Frage offen → sicherheitshalber nein
         guard current == nil, continuation == nil, !Task.isCancelled else { return false }
         let id = preview.id

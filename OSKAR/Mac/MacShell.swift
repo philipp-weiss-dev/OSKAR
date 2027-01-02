@@ -84,6 +84,7 @@ enum MacShell {
     static let description = "Führt einen Terminal-Befehl (zsh) aus und liefert Ausgabe und Fehler. Für alles, wofür es kein eigenes Werkzeug gibt: Dateien verschieben, umbenennen, packen, "
         + "Bilder umwandeln (sips), Ton umwandeln (afconvert), PDF und Text verarbeiten, Git, Python, Homebrew-Programme. Schreib den Befehl genau wie im Terminal; Variablen, Pipes und mehrere Zeilen gehen. "
         + "Nicht über AppleScript „do shell script“. Fotos holen: photos. Videos schneiden: video – dafür kein ffmpeg suchen. Nur Programme des Systems und aus Homebrew, nie welche aus fremden Projektordnern. "
+        + "Dateien und Ordner löschen: trash (legt in den Papierkorb), nie rm, außer der Nutzer will es endgültig. "
         + "Nichts installieren, ohne dass der Nutzer es will. Verändernde Befehle bestätigt der Nutzer automatisch."
 
     static func run(_ command: String, folder: String?, timeout: Double?) async throws -> String {
@@ -104,6 +105,19 @@ enum MacShell {
             throw err("Exit \(r.status): \(text.isEmpty ? "ohne Meldung" : text)" + hint(problem))
         }
         return text.isEmpty ? "OK (keine Ausgabe)" : text
+    }
+
+    /// Der Finder übersetzt Ordnernamen nur: „~/Schreibtisch“ heißt auf der Platte „~/Desktop“. Ohne das legt mkdir einen zweiten Ordner an.
+    /// Gibt es wirklich einen eigenen Ordner mit dem deutschen Namen (und Inhalt), bleibt der Befehl, wie er ist.
+    static func realFolders(_ command: String, home: String = NSHomeDirectory()) -> String {
+        var out = command
+        for (german, real) in [("Schreibtisch", "Desktop"), ("Dokumente", "Documents"), ("Bilder", "Pictures"), ("Musik", "Music"), ("Filme", "Movies")] {
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: home + "/" + german)) ?? []
+            guard !files.contains(where: { !$0.hasPrefix(".") }) else { continue }
+            let start = #"(~|\$HOME|\$\{HOME\}|"# + NSRegularExpression.escapedPattern(for: home) + ")/"
+            out = out.replacingOccurrences(of: start + german + #"(?=[/\s"';&|)]|$)"#, with: "$1/" + real, options: .regularExpression)
+        }
+        return out
     }
 
     private static func hint(_ problem: String) -> String {

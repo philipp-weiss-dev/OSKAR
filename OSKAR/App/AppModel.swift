@@ -728,6 +728,37 @@ final class AppModel {
                 checks.append(("Entwürfe statt Erledigt", held?.replaces("Erledigt.") == true))
                 ToolBox.macChanges = 2
                 checks.append(("nach weiterer Änderung nicht", held?.replaces("Verbunden.") == false))
+                // „Lösche den Ordner …“ darf nie das Gedächtnis treffen
+                let vpn = [Fact(text: "Wenn ich möchte dass du mich mit der vpn verbindest meine ich: suche im Download Ordner den Ordner admin da findest du die Zugangsdaten", topic: .alltag),
+                           Fact(text: "Ich bin Vegetarier", topic: .vorlieben)]
+                let folder = "lösche den ordner test aufm schreibtisch"
+                checks.append(("Ordner löschen ist kein Vergessen", [folder, "Lösch die Mail von Amazon", "lösche die notiz einkauf", "Lösch den Termin morgen"].allSatisfy { Memory.match($0) == nil }))
+                checks.append(("Ordner trifft keine Notiz", Memory.bestMatch("den ordner test aufm schreibtisch", in: vpn) == nil))
+                checks.append(("Vergiss geht weiter", Memory.match("Vergiss, dass ich Vegetarier bin") == .forget("ich Vegetarier bin") && Memory.bestMatch("ich Vegetarier bin", in: vpn)?.id == vpn[1].id))
+                checks.append(("Lösch aus dem Gedächtnis geht", Memory.match("Lösche aus deinem Gedächtnis, dass ich Vegetarier bin") != nil))
+                ToolBox.currentRequest = folder
+                checks.append(("Notiz, Wecker, Erinnerung fragen dann", Safety.question(for: "forget_fact", input: ["text": "x"]) != nil
+                    && Safety.question(for: "manage_alarms", input: ["action": "delete"]) != nil && Safety.question(for: "edit_reminder", input: ["action": "delete"]) != nil))
+                ToolBox.currentRequest = "Lösch den Wecker um 7"
+                checks.append(("Wecker wie bisher ohne Frage", Safety.question(for: "manage_alarms", input: ["action": "delete", "time": "07:00"]) == nil))
+                #if os(macOS)
+                // „Leg per Terminal einen Ordner an“: Der fehlerfreie Befehl ist der Beleg, kein Fenster
+                ToolBox.currentRequest = "Leg per Terminal einen Ordner Test auf dem Schreibtisch an."; ToolBox.callsThisTurn = ["mac_shell"]
+                let mkdir: JSON = ["command": "mkdir -p ~/Desktop/Test && ls -ld ~/Desktop/Test"]
+                ToolBox.macChanges = 1
+                checks.append(("Ordner anlegen braucht kein Fenster", !ToolBox.showsInWindow("mac_shell", mkdir) && !OskarAgent.needsVerification("Ordner ist angelegt.")))
+                ToolBox.lastStepFailed = "mac_shell: Exit 1"
+                checks.append(("nach Fehler wird Erfolg geprüft", OskarAgent.needsVerification("Ordner ist angelegt.")))
+                ToolBox.lastStepFailed = nil
+                checks.append(("App öffnen und Klicken schon", ToolBox.showsInWindow("mac_shell", ["command": "open -a Mail"]) && ToolBox.showsInWindow("mac_ui", ["action": "press"])))
+                checks.append(("VPN per Skript schon", ToolBox.showsInWindow("mac_applescript", ["script": "tell application \"Tunnelblick\" to connect \"KIT\""])))
+                checks.append(("Entwurf per Skript nicht", !ToolBox.showsInWindow("mac_applescript", ["script": "tell application \"Mail\" to save r"])))
+                let none = "/nicht/da"
+                checks.append(("Schreibtisch heißt Desktop", MacShell.realFolders("mkdir ~/Schreibtisch/Test \"$HOME/Bilder\"", home: none) == "mkdir ~/Desktop/Test \"$HOME/Pictures\""))
+                checks.append(("andere Namen bleiben", MacShell.realFolders("mkdir ~/Schreibtisch2 ~/x/Bilder", home: none) == "mkdir ~/Schreibtisch2 ~/x/Bilder"))
+                ToolBox.taskResult = (false, "")
+                checks.append(("keine internen Texte", OskarAgent.honestFinal("Erledigt.").hasPrefix("Ich bin nicht sicher")))
+                #endif
                 for (name, ok) in checks { print("MAILTEST \(ok ? "ok  " : "FALSCH") | \(name)") }
                 ToolBox.taskResult = nil
                 if question == "nur" { exit(0) }

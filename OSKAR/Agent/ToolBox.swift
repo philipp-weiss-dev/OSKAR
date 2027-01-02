@@ -422,7 +422,7 @@ enum ToolBox {
         }
         // Letzter handelnder Schritt gescheitert? Dann darf task_result nicht „erreicht“ melden.
         let observing = name == "task_result" || name == "mac_screenshot" || (name == "mac_ui" && input["action"]?.string == "inspect")
-        if !observing, name.hasPrefix("mac_") || name == "open_app" || name == "send_message" || name == "whatsapp_react" || name == "iphone" {
+        if !observing, name.hasPrefix("mac_") || name == "open_app" || name == "send_message" || name == "whatsapp_react" || name == "iphone" || name == "run_shortcut" {
             lastStepFailed = out.isError ? "\(name): \(out.content.string?.prefix(140) ?? "")" : nil
         }
         // Dreht sich das Modell im Kreis (gleicher Aufruf zum dritten Mal)? Dann deutlich darauf hinweisen.
@@ -520,7 +520,7 @@ enum ToolBox {
                  FileMaker.newTurn()
                  #endif
                  previousRequest = oldValue; observedApps = []; lastActedApp = nil; taskResult = nil; declinedThisTurn = false; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
-                 webContent = nil; createdFile = false; macChanges = 0; CreationTool.entered = false; CreationTool.acted = false; windowReadFailures = 0; screenshotAfterClick = false }
+                 webContent = nil; createdFile = false; macChanges = 0; windowActs = 0; CreationTool.entered = false; CreationTool.acted = false; windowReadFailures = 0; screenshotAfterClick = false }
     }
     static var previousRequest = ""
     /// In dieser Anfrage per browser search/open/read gelesene Seite (Titel) – Informationsfragen werden daraus beantwortet.
@@ -539,6 +539,22 @@ enum ToolBox {
 
     /// Schritte dieser Anfrage, die am Mac etwas verändert haben könnten. Reines Auslesen per Skript zählt nicht.
     static var macChanges = 0
+    /// Davon Schritte, deren Erfolg man nur am Fenster sieht (Klicks, Tasten, Apps öffnen oder verbinden).
+    /// Ein Terminal-Befehl oder Skript, das etwas anlegt oder ändert, meldet selbst, ob es geklappt hat.
+    static var windowActs = 0
+
+    /// Muss man ins Fenster sehen, um zu wissen, ob dieser Aufruf gewirkt hat?
+    static func showsInWindow(_ name: String, _ input: JSON) -> Bool {
+        guard OskarAgent.actingTools.contains(name), !onlyReads(name, input) else { return false }
+        func has(_ text: String?, _ pattern: String) -> Bool { (text ?? "").range(of: "(?i)" + pattern, options: .regularExpression) != nil }
+        switch name {
+        case "mac_applescript":
+            return has(input["script"]?.string, #"\b(activate|open|launch|reopen|quit|play|playpause|pause|connect|disconnect|select|click|perform|keystroke|key code|system events)\b"#)
+        case "mac_shell": return has(input["command"]?.string, #"(^|[;&|(]\s*)(open|osascript|scutil|networksetup)\b"#)
+        case "run_shortcut": return false
+        default: return true
+        }
+    }
 
     /// Liest der Aufruf per Skript oder Terminal nur etwas aus (z. B. Mails)? Dann gibt es am Fenster nichts zu kontrollieren.
     /// Im Zweifel false – dann wird wie bisher geprüft.
@@ -757,6 +773,12 @@ enum ToolBox {
 
     /// Häufige Fehlbenennungen kleinerer Modelle auf die echten Aktionen abbilden (spart Fehlversuche).
     private static func normalized(_ name: String, _ input: JSON) -> JSON {
+        #if os(macOS)
+        if name == "mac_shell", case .object(var o) = input, let c = o["command"]?.string {
+            o["command"] = .string(MacShell.realFolders(c))
+            return .object(o)
+        }
+        #endif
         guard name == "mac_ui", case .object(var o) = input, let a = o["action"]?.string?.lowercased() else { return input }
         let map = ["type": "set_text", "fill": "set_text", "enter_text": "set_text", "input": "set_text", "write": "set_text",
                    "click": "press", "tap": "press", "select": "press", "open": "press",
@@ -994,6 +1016,7 @@ enum ToolBox {
         }
         callsThisTurn.append(callKind(name, input))
         if OskarAgent.actingTools.contains(name), !onlyReads(name, input) { macChanges += 1 }
+        if showsInWindow(name, input) { windowActs += 1 }
         // Aufgabe ist schon erledigt und bestätigt → keine weiteren handelnden Schritte (kein doppeltes Senden, kein Neu-Ausführen).
         let observing = name == "task_result" || name == "mac_screenshot" || (name == "mac_ui" && input["action"]?.string == "inspect")
         if let done = taskResult, done.success, !observing,
@@ -1355,8 +1378,8 @@ enum ToolBox {
             case "task_result":
                 // Nichts am Mac getan (nur gesucht, gelesen oder im eigenen Browser gehandelt): Der Beleg ist das Werkzeugergebnis,
                 // nicht ein Mac-Fenster – „aus dem Gelesenen beantwortet“ zählt als Erfolg.
-                // Ebenso, wenn Skripte nur etwas ausgelesen haben (z. B. Mails).
-                if !OskarAgent.actedOnMac || (macChanges == 0 && !goalIsRemoval && lastStepFailed == nil) {
+                // Ebenso bei Skripten und Terminal-Befehlen, die fehlerfrei liefen: Ihr Ergebnis ist der Beleg.
+                if !OskarAgent.actedOnMac || (windowActs == 0 && lastStepFailed == nil && (macChanges > 0 || !goalIsRemoval)) {
                     let ok = input["success"]?.bool ?? false
                     taskResult = (ok, input["evidence"]?.string ?? "")
                     return .text(ok ? "Bestätigt. Antworte jetzt direkt mit dem Ergebnis bzw. den gelesenen Inhalten – in ganzen, natürlichen Sätzen, ohne Labels und ohne task_result-Text."
@@ -1369,7 +1392,7 @@ enum ToolBox {
                 taskResult = (ok, input["evidence"]?.string ?? "")
                 if let a = input["app"]?.string, !a.isEmpty { lastActedApp = a }
                 if ok, let failed = lastStepFailed {
-                    taskResult = (false, "letzter Schritt gescheitert")
+                    taskResult = (false, "Der letzte Schritt ist gescheitert.")
                     return .error("Nicht bestätigt: Der letzte Schritt ist gescheitert (\(failed)). Das Ziel ist also NICHT erreicht. "
                         + "Behaupte keinen Erfolg – sag dem Nutzer ehrlich in einem Satz, was fehlt.")
                 }
@@ -1377,7 +1400,7 @@ enum ToolBox {
                     let now = (try? MacUI.inspect(app: lastActedApp)) ?? ""
                     if failedChecks < 3, let contra = contradictsSuccess(app: lastActedApp, now: now) {
                         failedChecks += 1
-                        taskResult = (false, "widerlegt: \(contra)")
+                        taskResult = (false, "") // `contra` ist fürs Modell, nicht für den Nutzer
                         return .text("Beleg widerspricht: \(contra) "
                             + "Prüfe, ob der letzte Schritt wirklich gewirkt hat (bloßer Fokus zählt nicht), und versuche einen anderen Weg – danach erneut task_result.")
                     }
@@ -1412,7 +1435,8 @@ enum ToolBox {
             case "mac_applescript":
                 return .text(try await MacScript.appleScript(input["script"]?.string ?? "", timeout: min(max(input["timeout"]?.double ?? 60, 5), 900)))
             case "mac_shell":
-                return .text(try await MacShell.run(input["command"]?.string ?? "", folder: input["folder"]?.string, timeout: input["timeout"]?.double))
+                let out = try await MacShell.run(input["command"]?.string ?? "", folder: input["folder"]?.string, timeout: input["timeout"]?.double)
+                return .text(onlyReads(name, input) ? out : out + "\n[Ausgeführt, ohne Fehler. Ist die Aufgabe damit fertig, genügt ein kurzer Satz – keine Pfade, Belege oder Wiederholungen.]")
             case "photos":
                 let found = try await MediaTools.photos(input)
                 if found.hasPrefix("Exportiert") { createdFile = true }

@@ -118,11 +118,22 @@ enum Safety {
             return nil
         }
         // Nach außen (Nachrichten, Mails, Posts) geht nie etwas ohne Freigabe – auch wenn ausdrücklich verlangt.
-        if let intent = coveredIntent(name, input), intent != .send, requested(intent) {
+        if let intent = coveredIntent(name, input), intent != .send, requested(intent), meansTarget(name) {
             SpotifyService.log("Ohne Rückfrage, weil ausdrücklich beauftragt: \(q.replacingOccurrences(of: "\n", with: " "))")
             return nil
         }
         return q
+    }
+
+    /// „Lösche den Ordner Test“ erlaubt nicht, eine Notiz, Erinnerung oder einen Wecker zu löschen: Auch das Ziel muss vorkommen.
+    private static func meansTarget(_ name: String) -> Bool {
+        let r = ToolBox.currentRequest.lowercased()
+        switch name {
+        case "forget_fact": return Memory.aboutMemory(r)
+        case "edit_reminder": return r.range(of: #"erinner|remind|aufgabe|to-?do|liste"#, options: .regularExpression) != nil
+        case "manage_alarms": return r.range(of: #"wecker|weck|alarm|klingel"#, options: .regularExpression) != nil
+        default: return true
+        }
     }
 
     /// Welche Art Aktion ein Werkzeugaufruf ist (nil = nur per Rückfrage).
@@ -156,7 +167,9 @@ enum Safety {
                 return "Erinnerung „\(input["match"]?.string ?? "")“ löschen."
             }
         case "forget_fact":
-            return "Gemerkte Notiz über dich vergessen: „\(input["text"]?.string ?? "")“."
+            // Die Notiz zeigen, die wirklich verschwindet, nicht das Suchwort
+            let query = input["text"]?.string ?? ""
+            return "Gemerkte Notiz über dich vergessen: „\(Memory.bestMatch(query)?.text ?? query)“."
         case "whatsapp_react":
             return "Empfänger: Chat „\(input["chat"]?.string ?? "")“ (WhatsApp)\nReaktion \(input["emoji"]?.string ?? "") auf die Nachricht „\(clip(input["match"]?.string ?? "", 120))“"
         case "send_message":
