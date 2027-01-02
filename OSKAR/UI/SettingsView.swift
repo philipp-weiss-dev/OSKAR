@@ -357,6 +357,10 @@ struct SettingsView: View {
                         .disabled(swarmStyle == .off)
                     Button("Schwarm vorführen") { SwarmOverlay.shared.demonstrate() }
                         .disabled(swarmStyle == .off)
+                    NavigationLink { AllowRulesView() } label: {
+                        Label("Immer erlaubt", systemImage: "checkmark.shield")
+                    }
+                    .help("Befehle, die OSKAR ohne Rückfrage ausführen darf")
                     Button("Berechtigungen anfragen") { MacControl.requestPermissions() }
                     Label(MacControl.hasAccessibility ? "Bedienungshilfen erlaubt" : "Bedienungshilfen fehlen – ist OSKAR in den Systemeinstellungen schon an, dort mit „–“ entfernen und neu hinzufügen",
                           systemImage: MacControl.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")

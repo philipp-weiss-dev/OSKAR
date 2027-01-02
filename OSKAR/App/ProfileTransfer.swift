@@ -45,7 +45,7 @@ enum ProfileTransfer {
     private static let skipKeys: Set<String> = [
         "songMoods3", "songMoods4", "songMoods5", "songMoods6", "safeWakeLog", "lastSafeWake", "pendingSafeWakeSong", "pendingSafeWakeSongKind",
         "pendingSafeWake", "safeWakeFallbackID", "personaVersion", "lastLocation", "safeWakeAlarmID",
-        "sharedImpulseAt", "nightShiftMissedReported", "tasteNotes",
+        "sharedImpulseAt", "nightShiftMissedReported", "tasteNotes", AllowRules.key,
     ]
     private static let skipPrefixes = ["Apple", "NS", "com.apple", "AK", "WebKit", "PK", "INNext", "CK", "MSV", "_", "oskarTest"]
 

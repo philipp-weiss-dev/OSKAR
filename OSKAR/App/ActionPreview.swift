@@ -34,6 +34,9 @@ struct ActionPreview: Identifiable, Equatable {
     /// Steht in `body` ein Skript, das sich erklären lässt? (Den Inhalt eines Kurzbefehls kann OSKAR nicht lesen.)
     var explainable = false
 
+    /// Was sich hier dauerhaft erlauben lässt (leer = nur dieses eine Mal).
+    var always: [AllowRules.Rule] = []
+
     /// Hinweis bei langen Texten, damit niemand das Ende übersieht.
     var lengthHint: String? {
         let lines = body.split(separator: "\n", omittingEmptySubsequences: false).count
@@ -48,6 +51,13 @@ struct ActionPreview: Identifiable, Equatable {
     /// das Modell verlangt den „gerade offenen Chat“ – sagt es die Vorschau dazu, und freigegeben wird nur per Klick.
     @MainActor
     static func make(question: String, tool: String? = nil, input: JSON = .null, recipientResolved: Bool = false) -> ActionPreview {
+        var p = build(question: question, tool: tool, input: input, recipientResolved: recipientResolved)
+        if let tool, p.kind == .script { p.always = AllowRules.candidates(tool, input) }
+        return p
+    }
+
+    @MainActor
+    private static func build(question: String, tool: String?, input: JSON, recipientResolved: Bool) -> ActionPreview {
         func text(_ key: String) -> String { visible(input[key]?.string ?? "") }
         // Erste Zeile der Frage: App und Taste stammen aus den Bedienungshilfen, nicht vom Modell
         let headline = visible(question.components(separatedBy: "\n").first ?? question)

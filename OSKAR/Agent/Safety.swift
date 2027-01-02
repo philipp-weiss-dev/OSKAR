@@ -106,6 +106,11 @@ enum Safety {
     /// Frage an den Nutzer oder nil, wenn der Aufruf unbedenklich ist – oder genau so beauftragt wurde.
     static func question(for name: String, input: JSON) -> String? {
         guard let q = rawQuestion(for: name, input: input) else { return nil }
+        // Vom Nutzer dauerhaft freigegeben (Rückfrage → „Immer erlauben“, Einstellungen → Immer erlaubt)
+        if let rule = AllowRules.match(name, input) {
+            SpotifyService.log("Ohne Rückfrage, weil immer erlaubt: \(rule.kind.rawValue) „\(rule.value.prefix(120))“")
+            return nil
+        }
         // Kurzbefehl, den der Nutzer beim Namen genannt hat → genau dieser ist beauftragt
         if name == "run_shortcut", let n = input["name"]?.string?.lowercased(), n.count >= 3,
            ToolBox.currentRequest.lowercased().contains(n) {

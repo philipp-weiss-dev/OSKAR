@@ -119,6 +119,20 @@ struct ActionPreviewView: View {
                 Button(preview.denyLabel) { gate.clickDeny(preview.id) }
                 if preview.offersChange { Button("Anders …") { changing = true } }
                 Spacer(minLength: 0)
+                if !preview.always.isEmpty {
+                    // Menü statt Knopf: Wie weit die Erlaubnis reicht, steht vor dem Klick da
+                    Menu("Immer …") {
+                        Section("Immer erlauben") {
+                            ForEach(preview.always) { rule in
+                                Button(rule.offer) { gate.clickAlways(preview.id, rule) }
+                            }
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Immer erlauben")
+                    .disabled(!armed)
+                    .help("Künftig ohne Rückfrage ausführen. Ändern unter Einstellungen → Computersteuerung → Immer erlaubt.")
+                }
                 Button(preview.allowLabel) { gate.clickAllow(preview.id) }
                     .tint(tint)
                     .disabled(!armed)

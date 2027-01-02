@@ -263,6 +263,12 @@ enum OwnTools {
     }
 
     /// Ausführen, das mehr darf als lesen und Neues anlegen, gibt der Nutzer jedes Mal frei.
+    /// Gespeichertes Werkzeug, das dieser Aufruf nur startet – nil, wenn er Code mitbringt oder ändert.
+    static func savedForRun(_ input: JSON) -> (name: String, code: String)? {
+        guard input["code"] == nil, (input["action"]?.string ?? "run") == "run", let e = find(input["name"]?.string ?? ""), e.full else { return nil }
+        return (e.name, e.language + "\n" + e.code)
+    }
+
     static func question(_ input: JSON) -> String? {
         let action = input["action"]?.string ?? (input["code"] == nil ? "run" : "make")
         let name = input["name"]?.string ?? "", e: Entry

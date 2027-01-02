@@ -146,6 +146,14 @@ final class ConfirmGate {
         finish(.allowed, id: id)
     }
 
+    /// „Immer erlauben“: nur, was diese Vorschau selbst angeboten hat.
+    func clickAlways(_ id: UUID, _ rule: AllowRules.Rule) {
+        guard let preview = current, preview.id == id, preview.always.contains(rule),
+              Date().timeIntervalSince(shownAt) >= Self.armDelay else { return }
+        AllowRules.add(rule)
+        finish(.allowed, id: id)
+    }
+
     func clickDeny(_ id: UUID) { finish(.denied, id: id) }
 
     /// „Anders …“: lehnt ab und merkt sich den Wunsch für `denial(_:)`.

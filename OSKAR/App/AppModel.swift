@@ -683,6 +683,12 @@ final class AppModel {
                 exit(0)
             }
         }
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "oskarTestAllow") { AllowRules.selfTest(); exit(0) }
+        #if os(macOS)
+        if let folder = UserDefaults.standard.string(forKey: "oskarTestAllowShots") { Task { await AllowRulesView.shots(to: folder); exit(0) } }
+        #endif
+        #endif
         if let question = UserDefaults.standard.string(forKey: "oskarTestNews") {
             // „-oskarTestNews 'was sind die news?'“: Informationsfrage einmal echt durch den Agenten schicken (ohne Vorlesen)
             // und jeden Schritt ausgeben – erwartet: wenige Browser-Schritte, kein Fenster lesen, Antwort mit Schlagzeilen.
