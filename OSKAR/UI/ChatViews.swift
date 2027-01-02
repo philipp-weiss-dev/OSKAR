@@ -94,7 +94,8 @@ struct ToolStepInfo {
                          "briefing_on": "Briefing an", "briefing_off": "Briefing aus", "stop_followups": "Nachwecker stoppen"]
             (icon, title, detail) = ("alarm", "Wecker", join(names[action] ?? action, s("time")))
         case "browser":
-            (icon, title, detail) = ("globe", "Browser", join(action, q(s("query")), Self.host(s("url")),
+            let verbs = ["images": "Bilder auflisten", "save": "speichern", "style": "Gestaltung auslesen", "html": "Quelltext lesen", "links": "Links auflisten", "data": "Daten auslesen", "screenshot": "aufnehmen"]
+            (icon, title, detail) = ("globe", "Browser", join(verbs[action] ?? action, q(s("query")), Self.host(s("url")),
                                                               s("target").isEmpty ? "" : "[\(s("target"))]", q(s("text"))))
         case "find_places": (icon, title, detail) = ("mappin.and.ellipse", "Orte", join("suchen", q(s("query"))))
         case "show_places": (icon, title, detail) = ("map", "Karte", join("zeigen", s("numbers")))

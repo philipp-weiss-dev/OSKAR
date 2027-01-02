@@ -25,6 +25,8 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     var showSheet = false
 
     private var loadContinuations: [CheckedContinuation<Void, Never>] = []
+    /// Bilder, Stile, Quelltext und Daten der offenen Seite.
+    @ObservationIgnored private lazy var extract = PageExtract(webView)
 
     override init() {
         let cfg = WKWebViewConfiguration()
@@ -59,7 +61,9 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     // MARK: Werkzeug-Einstieg
 
     /// Führt eine Browser-Aktion aus und liefert eine kurze Beschreibung des Ergebnisses (für das Modell).
-    func run(action: String, url: String?, query: String?, target: String?, text: String?, submit: Bool, part: Int? = nil) async -> String {
+    func run(action: String, url: String?, query: String?, target: String?, text: String?, submit: Bool, part: Int? = nil,
+             name: String? = nil, folder: String? = nil) async -> String {
+        PageExtract.preview = nil
         switch action.lowercased() {
         case "search":
             guard let q = query ?? text, !q.isEmpty else { return "Fehler: Suchbegriff fehlt." }
@@ -70,6 +74,9 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         case "open":
             guard var s = url ?? query, !s.isEmpty else { return "Fehler: URL fehlt." }
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.lowercased().hasPrefix("view-source:") {
+                return await run(action: "html", url: String(s.dropFirst(12)), query: nil, target: nil, text: nil, submit: false, part: part)
+            }
             if !s.contains("://") { s = "https://" + s }
             guard let u = URL(string: s) else { return "Fehler: Ungültige URL." }
             await load(u)
@@ -77,6 +84,8 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         case "read":
             guard used else { return "Fehler: Es ist noch keine Seite offen. Erst 'open' oder 'search'." }
             return await describe(maxText: 6000, maxElements: 60, part: part ?? 1)
+        case "images", "save", "style", "html", "links", "data", "screenshot":
+            return await pull(action.lowercased(), url: url ?? "", query: query ?? "", target: target ?? "", part: max(1, part ?? 1), name: name ?? "", folder: folder ?? "")
         case "click":
             return await click(target ?? text ?? "")
         case "type":
@@ -95,6 +104,32 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         default:
             return "Fehler: Unbekannte Aktion „\(action)“."
         }
+    }
+
+    /// Auslesen, was über den Text hinausgeht. Mit `url` wird die Seite vorher geöffnet – außer bei save, dort ist es die Datei.
+    private func pull(_ action: String, url: String, query: String, target: String, part: Int, name: String, folder: String) async -> String {
+        if !url.isEmpty, action != "save" {
+            guard let u = URL(string: url.contains("://") ? url : "https://" + url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return "Fehler: Ungültige URL." }
+            if u != webView.url { await load(u) }
+            if let e = lastLoadError { lastLoadError = nil; return "Fehler: Seite konnte nicht geladen werden (\(e))." }
+        }
+        guard used || (action == "save" && url.contains("://")) else { return "Fehler: Es ist noch keine Seite offen. Gib url an oder nimm erst 'open'." }
+        do {
+            switch action {
+            case "images": return try await extract.images(filter: query, part: part)
+            case "style": return try await extract.design(target)
+            case "html": return try await extract.html(target, query: query, part: part)
+            case "links": return try await extract.links(filter: query, part: part)
+            case "data": return try await extract.data(part: part)
+            case "screenshot": return try await extract.screenshot(target, name: name, folder: folder)
+            default:
+                #if os(macOS)
+                return try await extract.save(target, address: url, name: name, folder: folder)
+                #else
+                return "Fehler: Dateien aus dem Netz speichern geht nur auf dem Mac."
+                #endif
+            }
+        } catch { return "Fehler: \(error.localizedDescription)" }
     }
 
     // MARK: Laden
@@ -134,7 +169,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        MainActor.assumeIsolated { isLoading = true; used = true; incoming = nil; document = nil; mime = nil }
+        MainActor.assumeIsolated { isLoading = true; used = true; incoming = nil; extract.forget(); document = nil; mime = nil }
     }
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in self.finishLoads() }
@@ -175,7 +210,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 let fetch: DocumentFetch
                 if let incoming { fetch = incoming } else if let source {
                     fetch = DocumentFetch()
-                    fetch.start(await webView.startDownload(using: URLRequest(url: source, timeoutInterval: 30)))
+                    fetch.start(webView, URLRequest(url: source, timeoutInterval: 30))
                 } else { return "Fehler: Kein Dokument offen." }
                 document = try await fetch.read()
             }
@@ -249,7 +284,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
           const seen = new Set();
           const headings = root ? [...root.querySelectorAll('h1, h2, h3')].filter(vis)
             .map(h => h.innerText.replace(/\\s+/g, ' ').trim()).filter(h => h.length >= 12 && !seen.has(h) && seen.add(h)).slice(0, 30) : [];
-          return JSON.stringify({ title: document.title, url: location.href, text, list, headings, file, total: all.length });
+          return JSON.stringify({ title: document.title, url: location.href, text, list, headings, file, total: all.length, images: document.images.length });
         })()
         """
         guard let raw = try? await webView.evaluateJavaScript(js) as? String,
@@ -277,6 +312,7 @@ final class OskarBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             out += seen.isEmpty ? "HINWEIS: Diese Seite enthält keinen lesbaren Text. Such den Inhalt nicht in anderen Browsern oder Apps, sondern sag dem Nutzer, dass hier nichts zu lesen ist.\n"
                 : "Auf der Seite zu sehen (Texterkennung):\n\(seen.prefix(maxText))\n"
         }
+        if part == 1, let n = j["images"] as? Int, n > 0 { out += "[\(n) Bilder auf der Seite: images listet sie, save speichert sie (target 'logo' für das Logo); Farben und Schriften mit style]\n" }
         if !list.isEmpty { out += "Elemente (mit click/type über die Nummer ansprechen):\n" + list.joined(separator: "\n") }
         return out
     }

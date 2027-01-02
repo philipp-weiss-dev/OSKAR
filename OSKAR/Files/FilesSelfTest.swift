@@ -84,6 +84,17 @@ enum FilesSelfTest {
                 let again = await OskarBrowser.shared.run(action: "read", url: nil, query: nil, target: nil, text: nil, submit: false)
                 print("[WEB] \(u) → \(show(first, 420))\n      erneut: \(again.count) Zeichen, \(show(again, 160))")
             }
+            // „Aktion;Adresse;target;query“, mit | getrennt
+            for c in list("OSKAR_FILES_BROWSE") {
+                let p = c.split(separator: ";", omittingEmptySubsequences: false).map(String.init) + ["", "", ""], t = Date()
+                let r = await OskarBrowser.shared.run(action: p[0], url: p[1].isEmpty ? nil : p[1], query: p[3].isEmpty ? nil : p[3], target: p[2].isEmpty ? nil : p[2], text: nil, submit: false)
+                print("[SEITE] \(c) (\(String(format: "%.1f s", -t.timeIntervalSinceNow)), \(r.count) Zeichen)\n\(r.prefix(3500))\n")
+            }
+            if let p = env["OSKAR_FILES_PAGE"], let html = try? String(contentsOfFile: p, encoding: .utf8) {
+                for n in ["seite.pdf", "seite.png"] {
+                    do { print("[SATZ] \(try await FileMaker.run(["name": .string(n), "content": .string(html)]))") } catch { print("[SATZ] FEHLER \(error.localizedDescription)") }
+                }
+            }
             if let q = env["OSKAR_FILES_ASK"] {
                 let old = ToolBox.onEvent
                 ToolBox.onEvent = { e in

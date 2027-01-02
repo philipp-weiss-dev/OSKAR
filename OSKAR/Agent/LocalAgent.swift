@@ -732,17 +732,17 @@ struct WebSearchTool: Tool {
 @available(iOS 26.0, macOS 26.0, *)
 struct BrowserTool: Tool {
     let name = "browser"
-    let description = "Eigener Webbrowser: im Internet suchen, Seiten öffnen, lesen, Elemente anklicken, Felder ausfüllen."
+    let description = "Eigener Webbrowser: im Internet suchen, Seiten öffnen, lesen, Elemente anklicken, Felder ausfüllen, Bilder und Logos speichern, Farben und Schriften auslesen."
     @Generable struct Arguments {
-        @Guide(description: "Aktion", .anyOf(["search", "open", "read", "click", "type", "back", "show"])) var action: String
-        @Guide(description: "Bei search: Suchbegriff; bei open: Adresse; sonst leer") var value: String
-        @Guide(description: "Bei click/type: Element-Nummer aus der Seitenbeschreibung, sonst leer") var target: String
+        @Guide(description: "Aktion", .anyOf(["search", "open", "read", "click", "type", "back", "show", "images", "save", "style"])) var action: String
+        @Guide(description: "Bei search: Suchbegriff; bei open, images, style: Adresse; sonst leer") var value: String
+        @Guide(description: "Bei click/type: Element-Nummer aus der Seitenbeschreibung; bei save: Bildnummer aus images oder logo; sonst leer") var target: String
         @Guide(description: "Bei type: einzutragender Text, sonst leer") var text: String
         @Guide(description: "Bei type: danach abschicken") var submit: Bool
     }
     func call(arguments a: Arguments) async throws -> String {
         var input: [String: JSON] = ["action": .string(a.action), "submit": .bool(a.submit)]
-        if !a.value.isEmpty, ["open", "search"].contains(a.action) { input[a.action == "open" ? "url" : "query"] = .string(a.value) }
+        if !a.value.isEmpty, ["open", "search", "images", "style"].contains(a.action) { input[a.action == "search" ? "query" : "url"] = .string(a.value) }
         if !a.target.isEmpty { input["target"] = .string(a.target) }
         if !a.text.isEmpty { input["text"] = .string(a.text) }
         return await runTool(name, .object(input))

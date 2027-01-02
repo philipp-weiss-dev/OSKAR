@@ -616,6 +616,9 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
             let atBreak = next == text.endIndex ? finished : text[next].isWhitespace
             if c == "\n" {
                 lastEnd = next
+            } else if c == ".", atBreak, case let goesOn = Ordinals.continues(text, dot: i, finished: finished), goesOn != false {
+                // „im 5. Stock“, „5. Milch“: Ordnungszahl statt Satzende. Fehlt das nächste Wort noch, darauf warten.
+                if goesOn == nil { break }
             } else if ".!?…".contains(c), atBreak {
                 // Mindestlänge: „Okay.“ allein klingt abgehackt – an den nächsten Satz hängen, wenn der schon da ist
                 if count >= minSentence || next == text.endIndex { earlier = lastEnd; lastEnd = next }

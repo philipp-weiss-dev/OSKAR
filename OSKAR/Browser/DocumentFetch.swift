@@ -13,17 +13,31 @@ final class DocumentFetch: NSObject, WKDownloadDelegate {
     private var download: WKDownload?
 
     func start(_ d: WKDownload) { download = d; d.delegate = self }
+    /// Mit Rückruf statt `await`: Kommt der Empfänger erst einen Takt später dazu, bricht WebKit den Download manchmal ab („cancelled“).
+    func start(_ web: WKWebView, _ request: URLRequest) { web.startDownload(using: request) { self.start($0) } }
 
     /// Wartet auf die Datei, liest sie und räumt auf.
     func read(timeout: Double = 90) async throws -> (name: String, content: FileReader.Content) {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await arrive(timeout)
+        return (url.lastPathComponent, try await FileReader.read(url, mime: mime))
+    }
+
+    /// Wartet auf die Datei und liefert sie unverändert (zum Speichern).
+    func take(timeout: Double = 60) async throws -> (Data, String) {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await arrive(timeout)
+        return (try Data(contentsOf: url), url.lastPathComponent)
+    }
+
+    private func arrive(_ timeout: Double) async throws -> URL {
         let clock = Task { try await Task.sleep(for: .seconds(timeout)); self.stop("Die Datei wurde nicht rechtzeitig geladen.") }
-        defer { clock.cancel(); try? FileManager.default.removeItem(at: dir) }
-        let url = try await withTaskCancellationHandler {
+        defer { clock.cancel() }
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
                 if let outcome { c.resume(with: outcome) } else { waiting = c }
             }
         } onCancel: { Task { @MainActor in self.stop("Abgebrochen.") } }
-        return (url.lastPathComponent, try await FileReader.read(url, mime: mime))
     }
 
     private func stop(_ why: String) { download?.cancel { _ in }; finish(.failure(Failure(errorDescription: why))) }

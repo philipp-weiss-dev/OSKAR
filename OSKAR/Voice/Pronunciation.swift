@@ -96,7 +96,7 @@ enum Pronunciation {
             return text.replacingOccurrences(of: #"[*_#`~|]"#, with: "", options: .regularExpression)
         }
         var t = text
-        t = expandDates(t)
+        t = Ordinals.expand(expandDates(t))
         t = applyRules(t)
         t = applyLexicon(t, ipa: { ipaToGerman($0) })
         t = spellAcronyms(t)
@@ -220,7 +220,7 @@ enum Pronunciation {
     static func prepareAttributed(_ text: String, german: Bool = true) -> NSAttributedString {
         guard german else { return NSAttributedString(string: prepare(text, german: false)) }
         var ipaParts: [(word: String, ipa: String)] = []
-        var t = expandDates(text)
+        var t = Ordinals.expand(expandDates(text))
         t = applyRules(t)
         t = applyLexicon(t, ipa: { ipa in
             ipaParts.append((word: "x", ipa: ipa))
@@ -342,64 +342,22 @@ enum Pronunciation {
 
     private static let months = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
                                  "September", "Oktober", "November", "Dezember"]
-    private static let cardinals = ["", "ein", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn",
-                                    "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn",
-                                    "neunzehn", "zwanzig"]
 
-    /// 3 → „dritte“, 21 → „einundzwanzigste“ (Grundform ohne Endung „-n“).
-    static func ordinal(_ n: Int) -> String {
-        switch n {
-        case 1: return "erste"
-        case 3: return "dritte"
-        case 7: return "siebte"
-        case 8: return "achte"
-        case 2...19: return cardinals[n] + "te"
-        case 20: return "zwanzigste"
-        case 30: return "dreißigste"
-        case 21...29: return cardinals[n - 20] + "undzwanzigste"
-        case 31: return "einunddreißigste"
-        default: return "\(n)."
-        }
-    }
-
-    /// „am 3.12.“ → „am dritten Dezember“, „03.12.2026“ → „dritte Dezember 2026“, „3. Dezember“ → „dritte Dezember“.
+    /// „3.12.2026“ → „3. Dezember 2026“; die Ordnungszahl samt Endung setzt danach `Ordinals`.
     private static func expandDates(_ s: String) -> String {
-        var t = s
-        let monthNames = months.joined(separator: "|")
-        let patterns = [
-            #"(?:\b((?i:am|vom|zum|bis zum|seit dem|ab dem|dem|den|ab))\s+)?\b(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?(?!\d)"#,
-            #"(?:\b((?i:am|vom|zum|bis zum|seit dem|ab dem|dem|den|ab))\s+)?\b(\d{1,2})\.\s*(\#(monthNames))\b"#,
-        ]
-        for (i, p) in patterns.enumerated() {
-            guard let re = try? NSRegularExpression(pattern: p) else { continue }
-            let ns = t as NSString
-            var out = ""
-            var last = 0
-            for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
-                func group(_ g: Int) -> String? {
-                    let r = m.range(at: g)
-                    return r.location == NSNotFound ? nil : ns.substring(with: r)
-                }
-                guard let day = group(2).flatMap(Int.init), (1...31).contains(day) else { continue }
-                let month: String
-                var year = ""
-                if i == 0 {
-                    guard let mo = group(3).flatMap(Int.init), (1...12).contains(mo) else { continue }
-                    month = months[mo - 1]
-                    if let y = group(4) { year = " " + (y.count == 2 ? "20" + y : y) }
-                } else {
-                    month = group(3) ?? ""
-                }
-                let prep = group(1)
-                // Nach „am/vom/zum/dem …“ Dativ („dritten“), nach „den“/„ab“ Akkusativ – beides endet auf „-n“
-                let word = ordinal(day) + (prep != nil ? "n" : "")
-                out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
-                out += (prep.map { $0 + " " } ?? "") + word + " " + month + year
-                last = m.range.location + m.range.length
+        guard let re = try? NSRegularExpression(pattern: #"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?(?!\d)"#) else { return s }
+        let ns = s as NSString
+        var out = "", last = 0
+        for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            guard let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day),
+                  let month = Int(ns.substring(with: m.range(at: 2))), (1...12).contains(month) else { continue }
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last)) + "\(day). " + months[month - 1]
+            if m.range(at: 3).location != NSNotFound {
+                let y = ns.substring(with: m.range(at: 3))
+                out += " " + (y.count == 2 ? "20" + y : y)
             }
-            out += ns.substring(from: last)
-            t = out
+            last = m.range.location + m.range.length
         }
-        return t
+        return out + ns.substring(from: last)
     }
 }

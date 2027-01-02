@@ -12,7 +12,7 @@ enum FileMaker {
     static let description = "Erstellt eine Datei und öffnet sie: PDF, Word (docx), Excel (xlsx), PowerPoint (pptx), Bild (png), rtf, html, md, txt, csv, json, ics, vcf, Quellcode – "
         + "alles, was sich schreiben lässt. IMMER hiermit statt über Apps, AppleScript, Drucken oder Shell. Die Endung in name bestimmt das Format. "
         + "Den vollständigen, fertigen Inhalt schreibst du in content: bei pdf, docx, pptx und png als Markdown mit Überschriften, Listen, Tabellen und Formeln in LaTeX ($…$ im Satz, $$…$$ abgesetzt). "
-        + "Bei pdf und png geht statt Markdown auch gestaltetes HTML mit CSS (Flyer, Bewerbung, Zeugnis; ohne Skripte und Netz), Zeichnungen und Diagramme als ```svg-Block. "
+        + "Bei pdf und png geht statt Markdown auch gestaltetes HTML mit CSS (Flyer, Bewerbung, Zeugnis; ohne Skripte und Netz; randlos mit @page{margin:0}). Bilder, Logos und Schriftdateien vom Mac bindest du mit ihrem Pfad ein: <img src=\"~/Downloads/logo.png\">, url(~/Downloads/schrift.woff2) oder in Markdown ![](Pfad); aus dem Netz erst mit browser save holen. Echte Logos nie nachzeichnen. Zeichnungen und Diagramme als ```svg-Block. "
         + "pptx: jede #- oder ##-Überschrift ist eine Folie. xlsx: Markdown-Tabellen oder CSV, je Tabelle ein Blatt, Überschrift davor = Blattname, Zahlen ohne Tausenderpunkte, Formeln wie =SUM(B2:B5) auf Englisch. "
         + "Sehr langes in mehreren Aufrufen mit gleichem name und more:true, beim letzten ohne more. Vorhandene Dateien werden nie überschrieben."
 
@@ -44,6 +44,7 @@ enum FileMaker {
         #if DEBUG
         if let test = FilesSelfTest.folder { folder = test; mayOpen = false }
         #endif
+        if isHTML(content) { content = try embedded(content, strict: ["pdf", "png", "jpg", "jpeg"].contains(ext)) }
         let data = try await render(content, ext: ext, title: (name as NSString).deletingPathExtension)
         try Task.checkCancellation()
         let url = try save(data, name: name, in: folder)
@@ -85,6 +86,29 @@ enum FileMaker {
             catch let e as CocoaError where e.code == .fileWriteFileExists { continue }
         }
         throw Problem("Es gibt schon zu viele Dateien mit diesem Namen.")
+    }
+
+    // MARK: Bilder und Schriften im HTML
+
+    /// Bettet Dateien vom Mac (Bilder, Schriften) direkt ins HTML ein. Geladen wird nie aus dem Netz; was browser save schon geholt hat,
+    /// wird auch unter seiner Webadresse gefunden. `strict`: Fehlt etwas, entsteht keine Datei mit Lücken, sondern eine klare Meldung.
+    static func embedded(_ html: String, strict: Bool) throws -> String {
+        var out = html, missing: [String] = []
+        for pattern in [#"(?is)<(?:img|image|source|input)\b[^>]*?\s(?:src|href|xlink:href)\s*=\s*(["'])(.*?)\1"#, #"(?is)\burl\(\s*(["']|&quot;|)(.*?)\1\s*\)"#] {
+            let re = try NSRegularExpression(pattern: pattern)
+            for m in re.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
+                guard let r = Range(m.range(at: 2), in: out) else { continue }
+                let raw = out[r].trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "&amp;", with: "&")
+                guard !raw.isEmpty, !raw.hasPrefix("data:"), !raw.hasPrefix("#") else { continue }
+                if let d = Markup.embed(raw) { out.replaceSubrange(r, with: d) } else { missing.append(raw) }
+            }
+        }
+        if strict, !missing.isEmpty {
+            throw Problem("Nicht erstellt, diese Bilder oder Schriften fehlen: \(Set(missing).sorted().prefix(8).joined(separator: ", ")). "
+                + "Aus dem Netz holst du sie mit browser save (url = Adresse), dann setzt du den gemeldeten Pfad ein. Liegt die Datei auf dem Mac, such den richtigen Pfad mit mac_files find.")
+        }
+        // srcset hätte Vorrang vor dem eingebetteten Bild und zeigt ins Netz
+        return out.replacingOccurrences(of: #"(?is)(<(?:img|source)\b[^>]*?)\ssrcset\s*=\s*(["']).*?\2"#, with: "$1", options: .regularExpression)
     }
 
     // MARK: Inhalt
@@ -147,6 +171,8 @@ enum FileMaker {
     static func page(_ content: String, title: String, picture: Bool = false) -> String {
         // Nichts nachladen, nichts ausführen: Der Inhalt kann aus gelesenen Webseiten stammen
         let guardTag = "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'\">"
+            // Ohne das lässt der Druck Hintergrundflächen weg und macht weiße Schrift grau
+            + "<style>*,*::before,*::after{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}</style>"
         if isHTML(content) { return "<!doctype html>\(guardTag)<title>\(title.xml)</title>" + content.replacingOccurrences(of: #"(?i)<!doctype html>"#, with: "", options: .regularExpression) }
         return """
         <!doctype html><html lang="de"><head>\(guardTag)<title>\(title.xml)</title><style>
@@ -200,13 +226,42 @@ private final class PagePrinter: NSObject, WKNavigationDelegate {
         decisionHandler(a.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
     }
 
+    private static let fitText = #"""
+    (() => { const W = document.documentElement.clientWidth, r = document.createRange();
+      for (const e of document.body.querySelectorAll('*')) {
+        if (e.closest('svg') || ![...e.childNodes].some(n => n.nodeType === 3 && n.data.trim())) continue;
+        r.selectNodeContents(e); let b = r.getBoundingClientRect();
+        if (!b.width || b.left >= W || b.right <= W + 1) continue; // nur, was wirklich übersteht
+        const edge = W - Math.max(0, Math.min(b.left, 80)); // rechts so viel Luft wie links
+        for (let i = 0; i < 30 && b.right > edge + 1; i++) { e.style.setProperty('font-size', parseFloat(getComputedStyle(e).fontSize) * 0.95 + 'px', 'important'); b = r.getBoundingClientRect(); } }
+      // Der Druck setzt von sich aus nur 744 px breit und damit 7 % zu groß. Ein Blatt von festen 794 px (210 mm) stimmt und schneidet selbst am Rand ab.
+      const h = document.documentElement, from = getComputedStyle(document.body), own = getComputedStyle(h);
+      if (own.backgroundImage === 'none' && /^(transparent|rgba\(0, 0, 0, 0\))$/.test(own.backgroundColor))
+        for (const k of ['Color', 'Image', 'Size', 'Position', 'Repeat']) h.style['background' + k] = from['background' + k];
+      for (const [k, v] of Object.entries({ width: '794px', 'min-height': '1122px', 'box-sizing': 'border-box', margin: '0', overflow: 'visible', contain: 'paint' })) h.style.setProperty(k, v, 'important');
+      const b = document.body.style; // Schmuck, der über den Rand ragt, abschneiden statt das Blatt zu verkleinern
+      const below = [...document.body.querySelectorAll('*')].some(e => {
+        if (!/^(img|svg|table)$/i.test(e.tagName) && ![...e.childNodes].some(n => n.nodeType === 3 && n.data.trim())) return false;
+        r.selectNode(e); return r.getBoundingClientRect().bottom > 1123; });
+      const tail = !below && h.scrollHeight > 1123; // unten nur Schmuck: keine zweite Seite dafür
+      if (h.scrollWidth > W || tail) { if (from.position === 'static') b.position = 'relative'; b.boxSizing = 'border-box'; const tall = 1122 - Math.max(0, document.body.getBoundingClientRect().top) + 'px'; b.minHeight = tall; b.setProperty('overflow-x', 'clip', 'important');
+        if (tail) { b.setProperty('height', tall, 'important'); b.setProperty('overflow-y', 'clip', 'important'); } }
+      return true; })()
+    """#
+
     func pdf(_ html: String) async throws -> Data {
+        // Plakate und Flyer mit @page { margin: 0 } gehen bis an den Rand, 1 CSS-Millimeter ist dann 1 Millimeter auf dem Papier
+        let bleed = html.range(of: #"@page\s*\{[^}]*margin\s*:\s*0(mm|cm|px|pt|in)?\s*[;}]"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if bleed { web.frame = CGRect(x: 0, y: 0, width: 794, height: 1123); window.setContentSize(web.frame.size) }
         try await load(html)
+        // Ragt ein zu langes Wort über den Rand, verkleinert der Druck sonst das ganze Blatt und lässt weiße Streifen stehen
+        if bleed { _ = try? await web.evaluateJavaScript(Self.fitText) }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("oskar-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: url) }
         let info = NSPrintInfo(dictionary: [.jobDisposition: NSPrintInfo.JobDisposition.save, .jobSavingURL: url])
         info.paperSize = NSSize(width: 595.28, height: 841.89)
         info.topMargin = 54; info.bottomMargin = 58; info.leftMargin = 56; info.rightMargin = 56
+        if bleed { info.topMargin = 0; info.bottomMargin = 0; info.leftMargin = 0; info.rightMargin = 0 }
         info.horizontalPagination = .fit; info.verticalPagination = .automatic
         info.isHorizontallyCentered = false; info.isVerticallyCentered = false
         let op = web.printOperation(with: info)

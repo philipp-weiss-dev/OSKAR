@@ -61,14 +61,18 @@ enum ToolBox {
                   "new_time": str("Nur bei change: neue Uhrzeit HH:mm"),
                   "briefing": str("Optional bei set/change: 'ja', wenn nach dem Wecker Morning Briefing mit Musik laufen soll (z. B. bei 'weck mich'), sonst 'nein'. Im Zweifel 'nein'."),
                   "device": str("Nur 'iphone', wenn der Nutzer am Mac ausdrücklich das iPhone/Handy als Weckgerät nennt. Sonst weglassen. Sagt das Ergebnis, der Wecker sei noch nicht auf dem iPhone, gib das unbedingt weiter.")], required: ["action"]),
-            tool("browser", "OSKARs eigener Webbrowser für Informationen aus dem Internet und Aufgaben auf Webseiten. Ablauf: 'search' (Websuche) oder 'open' (URL) → Ergebnis lesen → mit 'click'/'type' über die Element-Nummern [n] weiter. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; Passwörter gibst du nie ein ('show' öffnet den Browser für den Nutzer). 'read' liest, was gerade offen ist – auch PDFs, Scans, Word-, Excel- und PowerPoint-Dateien mit der Anmeldung des Nutzers. Meint er etwas Offenes in deinem Browser, nimm immer read, nie andere Browser, Apps oder Downloads.",
-                 ["action": str("Eins von: search, open, read, click, type, back, show"),
-                  "url": str("Bei open: Adresse"),
-                  "query": str("Bei search: Suchbegriff"),
-                  "target": str("Bei click/type: Element-Nummer aus der letzten Seitenbeschreibung (z. B. '7') oder sichtbarer Text"),
+            tool("browser", "OSKARs eigener Webbrowser für Informationen aus dem Internet und Aufgaben auf Webseiten. Ablauf: 'search' (Websuche) oder 'open' (URL) → Ergebnis lesen → mit 'click'/'type' über die Element-Nummern [n] weiter. Kaufen, Bezahlen und Absenden bestätigt der Nutzer selbst in der App; Passwörter gibst du nie ein ('show' öffnet den Browser für den Nutzer). 'read' liest, was gerade offen ist – auch PDFs, Scans, Word-, Excel- und PowerPoint-Dateien mit der Anmeldung des Nutzers. Meint er etwas Offenes in deinem Browser, nimm immer read, nie andere Browser, Apps oder Downloads. "
+                 + "Du kannst auch alles andere aus einer Seite holen, nie mit curl, Skripten oder view-source: 'images' listet alle Bilder, Logos, Hintergründe und SVGs; 'save' speichert sie als Datei auf dem Mac (target 'logo' findet das Logo selbst) und nennt Pfad, Größe und Farben; "
+                 + "'style' nennt Farben, Schriften samt Schriftdateien und Stile; 'html' den Quelltext; 'links' alle Adressen; 'data' Tabellen und Metadaten; 'screenshot' nimmt Seite oder Element auf. Diese gehen direkt mit url, ohne vorher open.",
+                 ["action": str("Eins von: search, open, read, click, type, back, show, images, save, style, html, links, data, screenshot"),
+                  "url": str("Adresse der Seite. Bei save nur: Adresse einer einzelnen Datei (Bild, Schrift, PDF …)"),
+                  "query": str("Bei search: Suchbegriff. Bei images, links, html: nur Treffer mit diesem Text"),
+                  "target": str("Bei click/type: Element-Nummer aus der letzten Seitenbeschreibung (z. B. '7') oder sichtbarer Text. Bei save: Bildnummern aus images ('1' oder '1,4'), 'logo', 'all' oder 'page' (ganze Seite als PDF). Bei style, html, screenshot optional: Element-Nummer, CSS-Selektor oder Text; bei screenshot auch 'page' für die ganze Seite"),
+                  "name": str("Optional bei save und screenshot: Dateiname"),
+                  "folder": str("Optional bei save und screenshot: Zielordner, z. B. downloads/Basar (Standard downloads)"),
                   "text": str("Bei type: einzutragender Text"),
                   "submit": bool("Bei type: danach abschicken (Enter)"),
-                  "part": int("Bei read: welcher Teil eines langen Textes, wenn das Ergebnis darauf hinweist (Standard 1)")], required: ["action"]),
+                  "part": int("Bei read, images, html, links, data: welcher Teil, wenn das Ergebnis darauf hinweist (Standard 1)")], required: ["action"]),
             tool("find_places", "Sucht Orte in der Nähe des Nutzers (Restaurants, Pizzeria, Apotheke, Tankstelle …), sortiert nach Entfernung, mit Adresse und Website.",
                  ["query": str("Was gesucht wird, z. B. 'Pizzeria' oder 'vegetarisches Restaurant'"),
                   "radius_km": num("Optional: Suchradius in km (Standard 5)")], required: ["query"]),
@@ -131,11 +135,13 @@ enum ToolBox {
                            "kind": ["type": "string", "enum": ["transition", "look"]], "about": str("Was man sieht, höchstens 60 Zeichen"),
                            "code": str("Bei make: der Code mit der Funktion transition oder look")], required: ["action", "name"]))
         tools.append(tool("own_tool", OwnTools.description + (OwnTools.catalog.isEmpty ? "" : "\nSchon gebaut (mit run benutzen):\n" + OwnTools.catalog),
-                          ["action": ["type": "string", "enum": ["make", "run", "read", "list", "delete"]], "name": str("Name des Werkzeugs, z. B. Collage"),
-                           "about": str("Bei make: was es kann und welche Felder input hat"), "language": ["type": "string", "enum": ["swift", "python"]],
+                          ["action": ["type": "string", "enum": ["make", "run", "read", "list", "delete"]], "name": str("Name der Fähigkeit, z. B. Collage oder 3D-Modell, nicht des Ergebnisses"),
+                           "about": str("Bei make: was es allgemein kann und welche Felder input hat"), "language": ["type": "string", "enum": ["swift", "python"]],
                            "code": str("Bei make: das vollständige Programm"),
                            "input": ["type": "object", "description": "Eingaben für diesen Lauf, z. B. {\"bilder\":[\"downloads/a.jpg\"]}", "additionalProperties": true],
                            "folder": str("Zielordner für Ergebnisse, Standard downloads"), "full_access": bool("Nur wenn nötig: Internet oder bestehende Dateien ändern. Der Nutzer bestätigt jeden Lauf"),
+                           "variant": ["type": "object", "description": "Bei make eines neuen Werkzeugs: Eingaben für einen deutlich anderen Wunsch derselben Art, als Beweis, dass es allgemein ist", "additionalProperties": true],
+                           "once": bool("Nur bei make: einmalig ausführen, nicht aufheben"), "separate": bool("Nur bei make: trotz ähnlichem Werkzeug ein eigenes anlegen"),
                            "timeout": num("Sekunden, Standard 180")], required: ["action", "name"]))
         tools.append(tool("photos", MediaTools.photosDescription,
                           pick.merging(["action": ["type": "string", "enum": ["list", "export", "albums"]],
@@ -433,6 +439,8 @@ enum ToolBox {
     /// In derselben Modellrunde folgt noch ein Schritt an der Oberfläche: Fensterliste erst nach dem letzten liefern.
     /// So gelten die Nummern, die das Modell gesehen hat, für die ganze Runde.
     private static var moreStepsFollow = false
+    /// Das Modell dieser Runde kann Bilder ansehen.
+    private static var seesImages = false
     /// Element des nächsten Schritts dieser Runde – nur für die Anzeige des Schwarms.
     private static var nextRef: Int?
     /// Nummernstand, den das Modell bei seiner Entscheidung kannte (nil = Einzelschritt).
@@ -461,6 +469,8 @@ enum ToolBox {
         if calls.count > 1 { roundListVersion = MacUI.listVersion }
         #endif
         if !images { screenshotAfterClick = false }
+        seesImages = images
+        defer { seesImages = false }
         var outputs: [ToolOutput] = []
         var stopped = false, acted = false, stateShown = false
         for (i, call) in calls.enumerated() {
@@ -1130,7 +1140,13 @@ enum ToolBox {
             case "browser":
                 let r = await OskarBrowser.shared.run(action: input["action"]?.string ?? "", url: input["url"]?.string,
                                                       query: input["query"]?.string, target: input["target"]?.string ?? input["target"]?.int.map(String.init),
-                                                      text: input["text"]?.string, submit: input["submit"]?.bool ?? false, part: input["part"]?.int)
+                                                      text: input["text"]?.string, submit: input["submit"]?.bool ?? false, part: input["part"]?.int,
+                                                      name: input["name"]?.string, folder: input["folder"]?.string)
+                // Sehende Modelle bekommen das Bild selbst, alle anderen Größe, Farben und erkannten Text
+                if !r.hasPrefix("Fehler"), seesImages, let p = PageExtract.preview {
+                    return ToolOutput(content: [["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(p.jpeg.base64EncodedString())]],
+                                                ["type": "text", "text": .string(Secrets.mask(r))]])
+                }
                 return r.hasPrefix("Fehler") ? .error(r) : .text(r)
             case "manage_alarms":
                 #if os(macOS)

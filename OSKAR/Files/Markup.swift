@@ -225,9 +225,23 @@ enum Markup {
     /// Bilder werden eingebettet; geladen wird nur vom eigenen Mac, nie aus dem Netz.
     private static func imageData(_ path: String) -> String? {
         if path.hasPrefix("data:image/") { return path.xml }
-        let url = path.hasPrefix("file:") ? URL(string: path) : URL(fileURLWithPath: ((path.removingPercentEncoding ?? path) as NSString).expandingTildeInPath)
-        let types = ["png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif", "heic": "heic", "webp": "webp", "svg": "svg+xml"]
+        return embed(path).flatMap { $0.hasPrefix("data:image/") ? $0 : nil }
+    }
+
+    /// Bild- oder Schriftdatei vom Mac als data:-Adresse; nil, wenn es sie nicht gibt.
+    static func embed(_ path: String) -> String? {
+        let types = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "heic": "image/heic", "webp": "image/webp", "avif": "image/avif", "svg": "image/svg+xml",
+                     "woff2": "font/woff2", "woff": "font/woff", "ttf": "font/ttf", "otf": "font/otf"]
+        let plain = path.removingPercentEncoding ?? path
+        var url: URL?
+        #if os(macOS)
+        if path.hasPrefix("http") { url = PageExtract.saved(path) }
+        else if path.hasPrefix("file:") { url = URL(string: path) ?? URL(fileURLWithPath: String(plain.dropFirst(7))) }
+        else { url = (try? MacFiles.existing(path)) ?? (try? MacFiles.existing(plain)) ?? PageExtract.saved((plain as NSString).lastPathComponent.lowercased()) }
+        #else
+        if !path.hasPrefix("http") { url = path.hasPrefix("file:") ? URL(string: path) : URL(fileURLWithPath: (plain as NSString).expandingTildeInPath) }
+        #endif
         guard let url, let type = types[url.pathExtension.lowercased()], let d = try? Data(contentsOf: url), d.count < 40_000_000 else { return nil }
-        return "data:image/\(type);base64,\(d.base64EncodedString())"
+        return "data:\(type);base64,\(d.base64EncodedString())"
     }
 }

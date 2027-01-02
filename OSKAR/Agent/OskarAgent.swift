@@ -101,6 +101,8 @@ final class OskarAgent {
         (bei einer Musterlösung jede Teilaufgabe mit Rechenweg und Ergebnis) und schreib ihn in die Datei, nicht in deine gesprochene Antwort. \
         Was unsicher oder unleserlich war, steht ehrlich in der Datei. Stilregeln fürs Vorlesen gelten nicht für Dateiinhalte. \
         Eine Bitte um eine Änderung daran heißt: vollständig neu mit create_file. \
+        Logo, Fotos, Farben oder Schriften einer Schule, Firma oder Webseite nimmst du im Original: browser save (target logo) auf deren Seite, browser style für Farben und Schriften, \
+        dann den gemeldeten Pfad in create_file einsetzen. Nie nachzeichnen und nie behaupten, es sei das echte, wenn es das nicht ist. \
         Filme schneidest du selbst mit video, aus Dateien oder direkt aus der Fotomediathek – auch wenn der Nutzer „Schnitttool“ sagt oder du früher meintest, das nicht zu können.
         """
         #else
