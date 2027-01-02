@@ -43,12 +43,14 @@ final class KitToolboxAgent {
     private func compactHistory() {
         if Date().timeIntervalSince(lastActivity) > 20 * 60 { history.removeAll(); return }
         var kept: [JSON] = []
-        for m in history {
+        // Die letzte Antwort länger behalten: „schick den fünften Entwurf ab“ braucht sie ganz
+        let newest = history.lastIndex { $0["role"]?.string == "assistant" }
+        for (i, m) in history.enumerated() {
             let role = m["role"]?.string
             if role == "tool" { continue }
             if role == "assistant", let calls = m["tool_calls"]?.array, !calls.isEmpty { continue }
             guard let text = m["content"]?.string, !text.isEmpty, text != OskarAgent.wrapUpNote else { continue }
-            kept.append(["role": .string(role ?? "user"), "content": .string(text.hasPrefix(HandoffState.contextMark) ? text : String(text.prefix(1200)))])
+            kept.append(["role": .string(role ?? "user"), "content": .string(text.hasPrefix(HandoffState.contextMark) ? text : String(text.prefix(i == newest ? 8000 : 1200)))])
         }
         kept = Array(kept.suffix(8))
         while kept.first?["role"]?.string == "assistant" { kept.removeFirst() }
@@ -81,6 +83,7 @@ final class KitToolboxAgent {
             var planChecked = false
             var extendChecked = false
             var verifications = 0
+            var held: OskarAgent.HeldAnswer?
             for round in 0...OskarAgent.stepBudget {
                 try Task.checkCancellation()
                 let wrapUp = round == OskarAgent.stepBudget
@@ -114,13 +117,17 @@ final class KitToolboxAgent {
                         history.append(["role": "user", "content": .string(CreationTool.forgotNote)])
                         continue
                     }
-                    if !wrapUp, verifications < 3, OskarAgent.needsVerification {
+                    if !wrapUp, verifications < 3, OskarAgent.needsVerification(answer) {
                         verifications += 1
+                        held = OskarAgent.HeldAnswer(answer, at: history.count - 1) ?? held
+                        AgentJournal.note("Antwort vor der Erfolgskontrolle: " + answer.prefix(600))
                         history.append(["role": "user", "content": .string(OskarAgent.verifyNote(request: text))])
                         continue
                     }
                     speech?.accept()
-                    return OskarAgent.honestFinal(answer)
+                    let final = OskarAgent.honestFinal(answer)
+                    if let held, held.replaces(final) { history.removeSubrange((held.at + 1)...); return held.text }
+                    return final
                 }
                 // Vor der ersten Aktion am Mac: Plan auf Sinn prüfen lassen (geplante Aufrufe werden noch nicht ausgeführt).
                 let names = calls.compactMap { c -> String? in
@@ -157,6 +164,7 @@ final class KitToolboxAgent {
                                     "content": .string(out.isError ? "Fehler: \(text)" : text)])
                 }
                 if let done = ToolBox.simpleSuccess(parsed, outputs) {
+                    if let held, held.replaces(done) { history.removeSubrange((held.at + 1)...); return held.text }
                     history.append(["role": "assistant", "content": .string(done)])
                     return done
                 }

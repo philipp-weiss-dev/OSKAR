@@ -225,6 +225,7 @@ final class OskarAgent {
         var nudges = 0
         var extendChecked = false
         var verifications = 0
+        var held: HeldAnswer?
         for round in 0...budget {
             // Abgebrochen (Doppelklick)? Runde sauber verwerfen, damit der Verlauf gültig bleibt.
             if Task.isCancelled { history.removeSubrange(checkpoint...); throw CancellationError() }
@@ -282,6 +283,7 @@ final class OskarAgent {
                 Self.pruneScreenshots(&history)
                 // Schlichter, bestätigter Erfolg: sofort bestätigen statt das Modell noch „Erledigt.“ schreiben zu lassen
                 if let done = ToolBox.simpleSuccess(calls.map { ($0["name"]?.string ?? "", $0["input"] ?? [:]) }, outputs) {
+                    if let held, held.replaces(done) { history.removeSubrange((held.at + 1)...); return held.text }
                     history.append(["role": "assistant", "content": [["type": "text", "text": .string(done)]]])
                     return done
                 }
@@ -310,12 +312,15 @@ final class OskarAgent {
                     history.append(["role": "user", "content": [["type": "text", "text": .string(CreationTool.forgotNote)]]])
                     continue
                 }
-                if !wrapUp, verifications < 3, Self.needsVerification {
+                if !wrapUp, verifications < 3, Self.needsVerification(answer) {
                     verifications += 1
+                    held = HeldAnswer(answer, at: history.count - 1) ?? held
                     history.append(["role": "user", "content": [["type": "text", "text": .string(Self.verifyNote(request: text))]]])
                     continue
                 }
-                return Self.honestFinal(answer)
+                let final = Self.honestFinal(answer)
+                if let held, held.replaces(final) { history.removeSubrange((held.at + 1)...); return held.text }
+                return final
             }
         }
         return "Ich bin noch nicht ganz fertig geworden. Sag „mach weiter“, dann setze ich genau dort fort."
@@ -401,7 +406,8 @@ final class OskarAgent {
         Ist das Ziel hier eindeutig erreicht? Aufbauen/Öffnen: das Gewünschte ist sichtbar da (offene Sitzung, „Connected“); ein nur markierter Eintrag zählt nicht. \
         Trennen/Schließen/Löschen: das Betroffene ist VERSCHWUNDEN – mehr braucht es nicht.
         Rufe task_result auf (success + sichtbarer Beleg). Nicht erreicht → selbst heilen: anderen Weg probieren (press mit double, return, Menü, Kürzel), dann erneut prüfen.
-        Erreicht → simple:true, wenn ein knappes „Erledigt.“ als Antwort genügt; sonst danach kurz im Perfekt antworten („Verbunden.“), nie ankündigen.]
+        Erreicht → simple:true, wenn ein knappes „Erledigt.“ als Antwort genügt; sonst danach kurz im Perfekt antworten („Verbunden.“), nie ankündigen.
+        Was du eben geschrieben hast, hat der Nutzer noch NICHT gesehen: Enthielt es Inhalte (Auskünfte, Entwürfe, Zusammenfassungen), gehören sie vollständig in die Schlussantwort.]
         """
     }
 
@@ -459,7 +465,9 @@ final class OskarAgent {
         }
         a = (hadLabels ? kept.joined(separator: " ") : kept.joined(separator: "\n"))
         // Sätze, die eigentlich Anweisungen ans Modell sind („Rufe send_message … auf“, „Frag den Nutzer …“), nie an den Nutzer
-        let modelNote = #"(?i)(\b(send_message|mac_ui|mac_key|task_result|current_chat|whatsapp_react|tool|werkzeug)\b|\brufe\b.*\bauf\b|frag(e)? den nutzer|dem nutzer|der nutzer|\(name einer person|„bei wa“|prüfe, wer in der anfrage)"#
+        // In langen Antworten (Entwürfe, Zusammenfassungen) sind „Tool“ oder „rufe … auf“ normaler Inhalt
+        let modelNote = a.count > 600 ? #"(?i)\b(send_message|mac_ui|mac_key|task_result|current_chat|whatsapp_react)\b"#
+            : #"(?i)(\b(send_message|mac_ui|mac_key|task_result|current_chat|whatsapp_react|tool|werkzeug)\b|\brufe\b.*\bauf\b|frag(e)? den nutzer|dem nutzer|der nutzer|\(name einer person|„bei wa“|prüfe, wer in der anfrage)"#
         let sentences = a.components(separatedBy: CharacterSet(charactersIn: ".!?")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         if sentences.contains(where: { $0.range(of: modelNote, options: .regularExpression) != nil }) {
             var keep: [String] = []
@@ -500,7 +508,33 @@ final class OskarAgent {
 
     /// Erfolgskontrolle nötig? Am Mac gehandelt und noch kein bestätigter Erfolg.
     /// Reine Informationsfragen (nur gesucht und gelesen) brauchen keine – die Antwort aus dem Gelesenen ist das Ergebnis.
-    static var needsVerification: Bool { (actedOnMac || actedOnWeb) && ToolBox.taskResult?.success != true }
+    /// Dasselbe gilt für Skripte, die nur ausgelesen haben – außer die Antwort behauptet knapp einen Vollzug.
+    static func needsVerification(_ answer: String) -> Bool {
+        guard ToolBox.taskResult?.success != true else { return false }
+        if ToolBox.macChanges > 0 || actedOnWeb { return true }
+        return actedOnMac && (ToolBox.goalIsRemoval || answer.count < 200 && AppModel.claimsDone(answer))
+    }
+
+    /// Ausführliche Antwort, die vor der Erfolgskontrolle schon fertig war. Danach schreibt das Modell oft nur noch „Erledigt.“
+    /// und glaubt, der Nutzer habe sie gelesen – dann gilt diese hier.
+    @MainActor struct HeldAnswer {
+        let text: String
+        /// Stelle der Nachricht im Verlauf
+        let at: Int
+        private let changes: Int
+
+        init?(_ answer: String, at: Int) {
+            text = OskarAgent.honestFinal(answer)
+            guard text.count >= 200 else { return nil }
+            self.at = at
+            changes = ToolBox.macChanges
+        }
+
+        /// Nur nach bestätigtem Erfolg, und wenn seitdem nichts mehr verändert wurde – sonst beschriebe sie einen alten Stand.
+        func replaces(_ final: String) -> Bool {
+            ToolBox.taskResult?.success == true && ToolBox.macChanges == changes && !BoardScript.contains(final) && final.count * 3 < text.count
+        }
+    }
 
     /// Abgesagt, ohne etwas versucht zu haben („das kann mein Werkzeug nicht“)? Dann soll er sich die Fähigkeit erst bauen.
     static func gaveUpEarly(_ text: String) -> Bool {

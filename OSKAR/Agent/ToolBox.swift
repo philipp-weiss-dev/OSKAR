@@ -520,7 +520,7 @@ enum ToolBox {
                  FileMaker.newTurn()
                  #endif
                  previousRequest = oldValue; observedApps = []; lastActedApp = nil; taskResult = nil; declinedThisTurn = false; baseline = [:]; successCriterion = nil; failedChecks = 0; seenText = ""; lastStepFailed = nil
-                 webContent = nil; createdFile = false; CreationTool.entered = false; CreationTool.acted = false; windowReadFailures = 0; screenshotAfterClick = false }
+                 webContent = nil; createdFile = false; macChanges = 0; CreationTool.entered = false; CreationTool.acted = false; windowReadFailures = 0; screenshotAfterClick = false }
     }
     static var previousRequest = ""
     /// In dieser Anfrage per browser search/open/read gelesene Seite (Titel) – Informationsfragen werden daraus beantwortet.
@@ -535,6 +535,28 @@ enum ToolBox {
         guard name == "browser" else { return name }
         let a = input["action"]?.string?.lowercased() ?? ""
         return a == "click" || a == "type" ? "browser_act" : "browser"
+    }
+
+    /// Schritte dieser Anfrage, die am Mac etwas verändert haben könnten. Reines Auslesen per Skript zählt nicht.
+    static var macChanges = 0
+
+    /// Liest der Aufruf per Skript oder Terminal nur etwas aus (z. B. Mails)? Dann gibt es am Fenster nichts zu kontrollieren.
+    /// Im Zweifel false – dann wird wie bisher geprüft.
+    static func onlyReads(_ name: String, _ input: JSON) -> Bool {
+        #if os(macOS)
+        switch name {
+        case "mac_applescript":
+            let script = input["script"]?.string ?? ""
+            // Ohne Rückfrage erlaubt, aber trotzdem eine Handlung, deren Erfolg man sieht
+            let acts = #"(?i)\b(activate|open|launch|run|reopen|play|playpause|pause|stop|start|next track|previous track|connect|disconnect|mount|select|reveal|show|print|reload|synchronize|check for new mail)\b"#
+            return !Safety.appleScriptChangesThings(script) && script.range(of: acts, options: .regularExpression) == nil
+        case "mac_shell": return MacShell.onlyLooks(input["command"]?.string ?? "")
+        case "run_shortcut": return input["action"]?.string == "list"
+        default: return false
+        }
+        #else
+        return false
+        #endif
     }
 
     /// Liest der Aufruf ein Fenster bzw. den Bildschirm (statt etwas zu verändern)?
@@ -673,9 +695,14 @@ enum ToolBox {
 
     /// Ziel ist etwas zu beenden/entfernen (trennen, schließen, löschen …)?
     static var goalIsRemoval: Bool {
-        let t = currentRequest.lowercased()
-        return ["trenn", "löse", "lös ", "beend", "schließ", "schliess", "stopp", "disconnect", "abmeld", "auslogg", "entfern", "lösch"]
-            .contains { t.contains($0) }
+        isRemoval(currentRequest)
+    }
+    static func isRemoval(_ request: String) -> Bool {
+        let t = request.lowercased()
+        if ["trenn", "beend", "stopp", "disconnect", "abmeld", "auslogg", "lösch"].contains(where: { t.contains($0) }) { return true }
+        // „schließlich“, „anschließend“, „Entfernung“ und „löse die Aufgabe“ beenden nichts
+        return t.range(of: #"schlie(ß|ss)(?!lich|end)|entfern(?!ung)|\blöse?\b[^.!?]*(verbind|sitzung|session|kopplung|vpn|ssh|tunnel|server)"#,
+                       options: .regularExpression) != nil
     }
     /// App, an der in dieser Anfrage zuletzt gehandelt wurde – deren Fenster wird nach Aktionen und zur Erfolgskontrolle gelesen.
     static var lastActedApp: String?
@@ -691,7 +718,7 @@ enum ToolBox {
     static func simpleSuccess(_ calls: [(name: String, input: JSON)], _ outputs: [ToolOutput]) -> String? {
         if let music = musicSuccess(calls, outputs) { return music }
         guard let quickReply, calls.count == 1, calls[0].name == "task_result", outputs.count == 1, !outputs[0].isError,
-              calls[0].input["simple"]?.bool == true, taskResult?.success == true, OskarAgent.actedOnMac,
+              calls[0].input["simple"]?.bool == true, taskResult?.success == true, macChanges > 0,
               lastStepFailed == nil, !declinedThisTurn, webContent == nil, !Task.isCancelled, !wantsAnswer(currentRequest) else { return nil }
         return quickReply()
     }
@@ -708,7 +735,7 @@ enum ToolBox {
     /// Will der Nutzer etwas erfahren, nicht nur etwas getan haben?
     static func wantsAnswer(_ request: String) -> Bool {
         request.contains("?") || request.lowercased().range(of:
-            #"\b(was|wie|wieviele?|welche\w*|wer|wo|wann|warum|ob|sag|sage|nenn\w*|lies|lese|vorles\w*|erzähl\w*|erklär\w*|prüf\w*|überprüf\w*|check\w*|schau\w*|guck\w*|such\w*|find\w*|zähl\w*|fass\w*|zusammenfass\w*|berichte\w*)\b"#,
+            #"\b(was|wie|wieviele?|welche\w*|wer|wo|wann|warum|ob|sag|sage|nenn\w*|lies|lese|vorles\w*|erzähl\w*|erklär\w*|prüf\w*|überprüf\w*|check\w*|schau\w*|guck\w*|such\w*|durchsuch\w*|beantwort\w*|formulier\w*|entw[iu]rf\w*|find\w*|zähl\w*|fass\w*|zusammenfass\w*|berichte\w*)\b"#,
             options: .regularExpression) != nil
     }
     static var observedApps: Set<String> = []
@@ -966,6 +993,7 @@ enum ToolBox {
                 + "Fenster oder AppleScript. Antworte mit dem, was du hast" + (webContent != nil ? " – den gelesenen Webinhalt hast du schon, beantworte die Frage daraus." : "; sag ehrlich, woran es hängt."))
         }
         callsThisTurn.append(callKind(name, input))
+        if OskarAgent.actingTools.contains(name), !onlyReads(name, input) { macChanges += 1 }
         // Aufgabe ist schon erledigt und bestätigt → keine weiteren handelnden Schritte (kein doppeltes Senden, kein Neu-Ausführen).
         let observing = name == "task_result" || name == "mac_screenshot" || (name == "mac_ui" && input["action"]?.string == "inspect")
         if let done = taskResult, done.success, !observing,
@@ -1327,7 +1355,8 @@ enum ToolBox {
             case "task_result":
                 // Nichts am Mac getan (nur gesucht, gelesen oder im eigenen Browser gehandelt): Der Beleg ist das Werkzeugergebnis,
                 // nicht ein Mac-Fenster – „aus dem Gelesenen beantwortet“ zählt als Erfolg.
-                if !OskarAgent.actedOnMac {
+                // Ebenso, wenn Skripte nur etwas ausgelesen haben (z. B. Mails).
+                if !OskarAgent.actedOnMac || (macChanges == 0 && !goalIsRemoval && lastStepFailed == nil) {
                     let ok = input["success"]?.bool ?? false
                     taskResult = (ok, input["evidence"]?.string ?? "")
                     return .text(ok ? "Bestätigt. Antworte jetzt direkt mit dem Ergebnis bzw. den gelesenen Inhalten – in ganzen, natürlichen Sätzen, ohne Labels und ohne task_result-Text."

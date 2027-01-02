@@ -698,7 +698,33 @@ final class AppModel {
                                       ("task_result", ["success": true, "evidence": "x"]), ("browser", ["action": "read"])] {
                     print("NEWSTEST umweg=\(ToolBox.detourAfterReading(name, input) != nil ? "blockiert" : "erlaubt  ") | \(name)")
                 }
-                print("NEWSTEST verify=\(OskarAgent.needsVerification) plan=\(OskarAgent.wantsPlanCheck(["browser"])) planAct=\(OskarAgent.wantsPlanCheck(["browser_act"]))")
+                print("NEWSTEST verify=\(OskarAgent.needsVerification("")) plan=\(OskarAgent.wantsPlanCheck(["browser"])) planAct=\(OskarAgent.wantsPlanCheck(["browser_act"]))")
+                // Mails nur ausgelesen: keine Fensterkontrolle, und die Entwürfe überleben ein knappes „Erledigt.“
+                let mails = "durchsuche meine mails nach den letzten Mails von imw und beantworte die letzten sechs und löse auf nachfrage hin"
+                let readScript: JSON = ["script": "tell application \"Mail\"\nset m to first message of inbox whose sender contains \"imw\"\nreturn content of m\nend tell"]
+                let drafts = String(repeating: "Entwurf: Hallo Peter, das Tool schaue ich mir an. ", count: 20)
+                ToolBox.currentRequest = mails; ToolBox.callsThisTurn = ["mac_applescript"]
+                var checks: [(String, Bool)] = [
+                    ("Auslesen ist keine Änderung", ToolBox.onlyReads("mac_applescript", readScript)),
+                    ("activate ist eine", !ToolBox.onlyReads("mac_applescript", ["script": "tell application \"Mail\" to activate"])),
+                    ("löse auf Nachfrage trennt nichts", !ToolBox.goalIsRemoval),
+                    ("löse die Verbindung trennt", ToolBox.isRemoval("löse die Verbindung zu invoiceflow")),
+                    ("anschließend/Entfernung trennt nichts", !ToolBox.isRemoval("nenn mir anschließend die Entfernung")),
+                    ("schließe trennt", ToolBox.isRemoval("schließe das Fenster")),
+                    ("Entwürfe ohne Kontrolle", !OskarAgent.needsVerification(drafts)),
+                    ("knappe Behauptung wird geprüft", OskarAgent.needsVerification("Ist gelöscht.")),
+                    ("will eine Antwort", ToolBox.wantsAnswer(mails)),
+                    ("Tool-Sätze bleiben", OskarAgent.prose(drafts).contains("Tool")),
+                ]
+                ToolBox.macChanges = 1
+                let held = OskarAgent.HeldAnswer(drafts, at: 0)
+                ToolBox.taskResult = (true, "x")
+                checks.append(("Entwürfe statt Erledigt", held?.replaces("Erledigt.") == true))
+                ToolBox.macChanges = 2
+                checks.append(("nach weiterer Änderung nicht", held?.replaces("Verbunden.") == false))
+                for (name, ok) in checks { print("MAILTEST \(ok ? "ok  " : "FALSCH") | \(name)") }
+                ToolBox.taskResult = nil
+                if question == "nur" { exit(0) }
                 let previous = ToolBox.onEvent
                 var steps = 0
                 ToolBox.onEvent = { e in
