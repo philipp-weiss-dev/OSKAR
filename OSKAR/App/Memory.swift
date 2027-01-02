@@ -80,8 +80,13 @@ enum Memory {
         return f
     }
 
-    /// Entfernt die am besten passende Notiz. Liefert sie zurück, falls etwas gefunden wurde.
-    static func forget(_ query: String) -> Fact? {
+    /// Entfernt die am besten passende Notiz und dasselbe im Geschmacksprofil. Liefert sie zurück, falls etwas gefunden wurde.
+    @MainActor static func forget(_ query: String) -> Fact? {
+        let taste = TasteProfile.forget(query).map { Fact(text: $0.text, topic: .vorlieben) }
+        return forgetFact(query) ?? taste
+    }
+
+    private static func forgetFact(_ query: String) -> Fact? {
         var all = Prefs.facts
         guard let best = all.indices.max(by: { similarity(all[$0].text, query) < similarity(all[$1].text, query) }),
               similarity(all[best].text, query) >= 0.4 else { return nil }
@@ -102,7 +107,7 @@ enum Memory {
     }
 
     /// Ausführen und kurze, gesprochene Bestätigung liefern.
-    static func run(_ c: Command) -> String {
+    @MainActor static func run(_ c: Command) -> String {
         let sie = Personas.active.personality.formal
         switch c {
         case .remember(let text):

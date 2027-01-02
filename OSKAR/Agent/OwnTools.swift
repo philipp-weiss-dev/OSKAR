@@ -1,0 +1,202 @@
+#if os(macOS)
+import AppKit
+
+/// Werkzeuge, die OSKAR sich selbst schreibt: Fehlt eine Fähigkeit, baut er ein kleines Programm (Swift oder Python), prüft es,
+/// benutzt es und behält es für das nächste Mal.
+/// Normalerweise läuft es abgeschottet: kein Netz, keine anderen Programme, Schreiben nur in den eigenen Ausgabeordner – bestehende Dateien
+/// kann es nicht verändern, deshalb ohne Rückfrage. Braucht es mehr (`full_access`), sieht der Nutzer den Code und gibt jeden Lauf frei.
+@MainActor
+enum OwnTools {
+    struct Entry: Codable { var name: String; var about: String; var language: String; var full: Bool; var code: String }
+    struct Problem: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
+
+    static let description = "Baut dir selbst ein neues Werkzeug, wenn dir eine Fähigkeit fehlt, und behält es dauerhaft. Bevor du sagst „das kann ich nicht“: Lässt es sich auf einem Mac programmieren, dann bau es hiermit "
+        + "(Bilder bearbeiten und Collagen, Ton analysieren und schneiden, Takt erkennen, PDFs umbauen, Daten auswerten, Formate umwandeln, rechnen, erzeugen …). "
+        + "make legt es an, prüft den Code und führt es gleich aus, wenn input dabei ist (also immer mitgeben); run benutzt ein vorhandenes. "
+        + "language swift (Standard: alle Apple-Frameworks wie AVFoundation, CoreImage, AppKit, PDFKit, Vision, Accelerate) oder python (nur Standardbibliothek, kein pip). "
+        + "Ablauf im Programm: Eingaben als JSON aus der Umgebungsvariable OSKAR_INPUT lesen; Ergebnisdateien mit einfachem Dateinamen ins aktuelle Verzeichnis schreiben – OSKAR legt sie danach in den Zielordner; "
+        + "Ergebnis mit print ausgeben; bei Fehlern klare Meldung und exit(1). Kein Fenster, keine Rückfragen. Swift ist ein Skript auf oberster Ebene, await geht dort. "
+        + "Du siehst das Ergebnis nicht, also rechne sorgfältig: Bei Collagen und Layouts alle Bilder vollständig und unverzerrt zeigen (einpassen statt beschneiden), Abstände und Drehung einrechnen, nichts überlappen oder aus der Fläche ragen lassen; "
+        + "Fotos mit CGImageSourceCreateThumbnailAtIndex und kCGImageSourceCreateThumbnailWithTransform laden, damit sie richtig herum stehen; in hoher Auflösung ausgeben. "
+        + "Dateipfade gehören in input, nicht fest in den Code, damit es wieder passt. Fotos aus der Mediathek vorher mit photos export holen. "
+        + "Es läuft abgeschottet: lesen ja, Internet und bestehende Dateien ändern nein. Nur wenn die Aufgabe das wirklich braucht, full_access true – dann bestätigt der Nutzer. "
+        + "Kommt ein Fehler, verbessere den Code und ruf make mit demselben name noch einmal auf."
+
+    static var folder: URL {
+        #if DEBUG
+        if let t = FilesSelfTest.folder { return t.appendingPathComponent("Werkzeuge") }
+        #endif
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("OSKAR/Werkzeuge")
+    }
+
+    static var all: [Entry] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "json" }.sorted { $0.path < $1.path }
+            .compactMap { (try? Data(contentsOf: $0)).flatMap { try? JSONDecoder().decode(Entry.self, from: $0) } }
+    }
+    static var catalog: String { all.map { "\($0.name) – \($0.about.prefix(160))" }.joined(separator: "\n") }
+
+    private static func key(_ s: String) -> String { String(VideoEffect.key(s).prefix(60)) }
+    private static func find(_ name: String) -> Entry? { let k = key(name); return k.isEmpty ? nil : all.first { key($0.name) == k } }
+
+    // MARK: Ablauf
+
+    static func run(_ input: JSON) async throws -> String {
+        let name = (input["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch input["action"]?.string ?? (input["code"] == nil ? "run" : "make") {
+        case "list": return catalog.isEmpty ? "Noch keine eigenen Werkzeuge." : catalog
+        case "read":
+            guard let e = find(name) else { throw missing(name) }
+            return "\(e.about)\n\(e.language)\(e.full ? ", voller Zugriff" : "")\n\n\(e.code)"
+        case "delete":
+            guard find(name) != nil else { throw missing(name) }
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(key(name) + ".json"))
+            return "Werkzeug „\(name)“ gelöscht."
+        case "make":
+            let code = input["code"]?.string ?? ""
+            guard !key(name).isEmpty, !code.isEmpty else { throw Problem("name und code gehören dazu.") }
+            guard code.utf8.count <= 60_000 else { throw Problem("Der Code ist zu lang (höchstens 60.000 Zeichen).") }
+            let language = (input["language"]?.string ?? "swift").lowercased()
+            guard ["swift", "python"].contains(language) else { throw Problem("language ist swift oder python.") }
+            let e = Entry(name: name, about: input["about"]?.string ?? name, language: language, full: input["full_access"]?.bool == true, code: code)
+            let result = try await execute(e, input: input["input"], folder: input["folder"]?.string, open: input["open"]?.bool != false, timeout: input["timeout"]?.double)
+            // Erst behalten, wenn es läuft – ein kaputtes Werkzeug soll ein funktionierendes nicht ersetzen
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(e).write(to: folder.appendingPathComponent(key(name) + ".json"), options: .atomic)
+            return "Werkzeug „\(name)“ gebaut und dauerhaft gespeichert.\n" + (result ?? "Noch nicht ausgeführt: ruf run mit input auf.")
+        default:
+            guard let e = find(name) else { throw missing(name) }
+            return try await execute(e, input: input["input"] ?? [:], folder: input["folder"]?.string, open: input["open"]?.bool != false, timeout: input["timeout"]?.double) ?? ""
+        }
+    }
+
+    private static func missing(_ name: String) -> Problem {
+        Problem("Ein eigenes Werkzeug „\(name)“ gibt es noch nicht. Bau es mit make (name, about, code, input)." + (catalog.isEmpty ? "" : " Vorhanden:\n\(catalog)"))
+    }
+
+    /// Ausführen, das mehr darf als lesen und Neues anlegen, gibt der Nutzer jedes Mal frei.
+    static func question(_ input: JSON) -> String? {
+        let action = input["action"]?.string ?? (input["code"] == nil ? "run" : "make")
+        let name = input["name"]?.string ?? "", e: Entry
+        switch action {
+        case "make":
+            // Ohne input wird nur übersetzt, nicht ausgeführt
+            guard input["full_access"]?.bool == true, input["input"] != nil, input["input"] != .null else { return nil }
+            e = Entry(name: name, about: input["about"]?.string ?? name, language: "", full: true, code: input["code"]?.string ?? "")
+        case "list", "read", "delete": return nil
+        default: guard let saved = find(name), saved.full else { return nil }; e = saved
+        }
+        let args = input["input"].map { $0.prettyString } ?? ""
+        return "Selbst gebautes Werkzeug „\(e.name)“ mit vollem Zugriff ausführen (\(e.about)).\nEingaben: \(args.prefix(300))\n\n\(e.code)"
+    }
+
+    /// nil = nur geprüft, weil keine Eingaben dabei waren.
+    private static func execute(_ e: Entry, input: JSON?, folder wish: String?, open: Bool, timeout: Double?) async throws -> String? {
+        let fm = FileManager.default
+        // Echter Pfad: Die Abschottung kennt keine Verknüpfungen (/var → /private/var)
+        let base = URL(fileURLWithPath: realPath(fm.temporaryDirectory.path), isDirectory: true).appendingPathComponent("oskar-werkzeug-\(UUID().uuidString)")
+        let out = base.appendingPathComponent("out"), tmp = base.appendingPathComponent("tmp")
+        for d in [out, tmp] { try fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        defer { try? fm.removeItem(at: base) }
+        let source = base.appendingPathComponent(e.language == "python" ? "tool.py" : "main.swift"), profile = base.appendingPathComponent("regeln.sb"), binary = base.appendingPathComponent("tool")
+        try e.code.write(to: source, atomically: true, encoding: .utf8)
+        try rules.write(to: profile, atomically: true, encoding: .utf8)
+
+        // Keine Umgebungsvariablen von OSKAR weitergeben – dort könnten Schlüssel stehen
+        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(), "TMPDIR": tmp.path + "/", "LANG": "de_DE.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"]
+        if let d = ProcessInfo.processInfo.environment["DEVELOPER_DIR"] { env["DEVELOPER_DIR"] = d }
+        func launch(_ command: [String], boxed: Bool, in folder: URL, _ limit: Double) async throws -> Subprocess.Result {
+            let boxing = ["-D", "WORK=\(base.path)", "-D", "TEMP=\(realPath(fm.temporaryDirectory.path))", "-D", "HOME=\(realPath(NSHomeDirectory()))", "-f", profile.path]
+            return boxed ? try await Subprocess.run("/usr/bin/sandbox-exec", boxing + command, folder: folder, environment: env, timeout: limit)
+                : try await Subprocess.run(command[0], Array(command.dropFirst()), folder: folder, environment: env, timeout: limit)
+        }
+
+        ToolBox.progress?("Baue mir ein Werkzeug …")
+        guard fm.fileExists(atPath: "/Applications/Xcode.app") || fm.fileExists(atPath: "/Library/Developer/CommandLineTools") else {
+            throw Problem("Dafür fehlen Apples Entwicklerwerkzeuge auf diesem Mac. Der Nutzer kann sie im Terminal mit „xcode-select --install“ laden.")
+        }
+        let check = e.language == "python"
+            ? try await launch(["/usr/bin/python3", "-c", "import sys; compile(open(sys.argv[1],encoding='utf-8').read(),'tool.py','exec')", source.path], boxed: true, in: base, 60)
+            : try await launch(["/usr/bin/swiftc", "-O", "-swift-version", "5", "-disable-sandbox", "-suppress-warnings", "-module-cache-path", tmp.appendingPathComponent("module").path, "-o", binary.path, source.path], boxed: true, in: base, 240)
+        guard check.status == 0 else {
+            throw Problem("Der Code lässt sich nicht übersetzen, verbessere ihn:\n" + String((check.err + check.out).replacingOccurrences(of: base.path + "/", with: "").prefix(2500)))
+        }
+        guard let input, input != .null else { return nil }
+
+        env["OSKAR_INPUT"] = String(decoding: try resolved(input).data(), as: UTF8.self)
+        ToolBox.progress?("„\(e.name)“ arbeitet …")
+        let limit = min(max(timeout ?? 180, 5), 1800)
+        let r = try await launch(e.language == "python" ? ["/usr/bin/python3", source.path] : [binary.path], boxed: !e.full, in: out, limit)
+        let text = MacShell.clip(r.out), problem = MacShell.clip(r.err.split(separator: "\n").filter { !$0.contains("NetworkStorageDB") && !$0.contains("Cache.db") }.joined(separator: "\n"))
+        guard !r.timedOut else { throw Problem("Nach \(Int(limit)) s abgebrochen. Endlosschleife? Sonst timeout erhöhen (höchstens 1800).\n\(text)") }
+        guard r.status == 0 else {
+            throw Problem("Das Werkzeug brach ab (Exit \(r.status)). Verbessere den Code und ruf make erneut auf:\n\(problem)\n\(text)"
+                + ((problem + text).contains("not permitted") ? "\nEs läuft abgeschottet: Ergebnisse nur ins aktuelle Verzeichnis schreiben, kein Internet." : ""))
+        }
+
+        var made: [URL] = []
+        let files = try fm.contentsOfDirectory(at: out, includingPropertiesForKeys: [.isSymbolicLinkKey], options: .skipsHiddenFiles)
+        if !files.isEmpty {
+            #if DEBUG
+            let target = try FilesSelfTest.folder ?? MacFiles.target(wish, standard: "downloads")
+            #else
+            let target = try MacFiles.target(wish, standard: "downloads")
+            #endif
+            for f in files.sorted(by: { $0.path < $1.path }).prefix(500) where (try? f.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true {
+                let to = try MacFiles.free(f.lastPathComponent, in: target)
+                try fm.moveItem(at: f, to: to); made.append(to)
+            }
+        }
+        // Nur Dokumente öffnen, nie etwas Ausführbares
+        let harmless: Set<String> = ["png", "jpg", "jpeg", "heic", "gif", "tiff", "pdf", "mp4", "mov", "m4a", "mp3", "wav", "aiff", "txt", "csv", "md", "rtf"]
+        var opened = false
+        if open, made.count == 1, harmless.contains(made[0].pathExtension.lowercased()), mayOpen { NSWorkspace.shared.open(made[0]); opened = true }
+        return [text.isEmpty ? "Gelaufen, ohne Textausgabe." : text,
+                made.isEmpty ? "" : "Erstellt: " + made.prefix(30).map { $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }.joined(separator: ", ") + (opened ? " (für den Nutzer geöffnet)" : "") + ". Liegt wirklich dort: nicht suchen, kopieren oder nachprüfen, sag dem Nutzer kurz, was es ist und wo.",
+                problem.isEmpty ? "" : "Meldungen: " + String(problem.prefix(800))].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    #if DEBUG
+    private static var mayOpen: Bool { FilesSelfTest.folder == nil }
+    #else
+    private static let mayOpen = true
+    #endif
+
+    private static func realPath(_ p: String) -> String {
+        guard let c = realpath(p, nil) else { return p }
+        defer { free(c) }
+        return String(cString: c)
+    }
+
+    /// „downloads/lied.mp3“ in den Eingaben wird zum vollständigen Pfad.
+    private static func resolved(_ j: JSON) -> JSON {
+        switch j {
+        case .string(let s):
+            guard s.count < 400, s.contains("/") || s.contains("."), !s.contains("://"), !s.contains("\n"), let url = try? MacFiles.existing(s) else { return j }
+            return .string(url.path)
+        case .array(let a): return .array(a.map(resolved))
+        case .object(let o): return .object(o.mapValues(resolved))
+        default: return j
+        }
+    }
+
+    /// Spätere Regeln gelten vor früheren.
+    private static let rules = """
+    (version 1)
+    (allow default)
+    (deny network*)
+    (deny file-write*)
+    (allow file-write* (subpath (param "WORK")) (subpath (string-append (param "TEMP") "/TemporaryItems")) (regex (string-append "^" (regex-quote (param "TEMP")) "/NSIRD_")) (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+    (deny file-read-data (subpath (string-append (param "HOME") "/Library")) (regex (string-append "^" (regex-quote (param "HOME")) "/\\\\.")) (regex #"/\\.(env|ssh|aws|gnupg|netrc)([./]|$)"))
+    (allow file-read-data (subpath (string-append (param "HOME") "/Library/Mobile Documents/com~apple~CloudDocs")) (subpath (string-append (param "HOME") "/Library/Fonts")) (subpath (param "WORK")))
+    (deny appleevent-send)
+    (deny lsopen)
+    (deny job-creation)
+    (deny signal)
+    (allow signal (target self) (target children))
+    (deny device-microphone device-camera)
+    (deny mach-lookup (global-name "com.apple.nsurlsessiond") (global-name "com.apple.pasteboard.1") (global-name "com.apple.tccd.system") (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.screencapture.interactive") (global-name "com.apple.replayd"))
+    (deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl") (literal "/usr/bin/security") (literal "/usr/bin/shortcuts") (literal "/usr/sbin/screencapture") (literal "/usr/bin/at") (literal "/usr/bin/crontab"))
+    """
+}
+#endif

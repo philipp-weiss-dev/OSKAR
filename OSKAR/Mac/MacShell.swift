@@ -113,7 +113,7 @@ enum MacShell {
         return "\n\(tool) ist nicht installiert. Nicht in fremden Ordnern danach suchen: nimm ein Bordmittel oder ein anderes Werkzeug, sonst sag dem Nutzer, was fehlt."
     }
 
-    private static func clip(_ s: String) -> String {
+    static func clip(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.count > 12_000 ? "\(t.prefix(8_000))\n… (gekürzt) …\n\(t.suffix(3_500))" : t
     }

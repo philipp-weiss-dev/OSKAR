@@ -174,6 +174,7 @@ enum Safety {
         case "mac_shell":
             let command = input["command"]?.string ?? ""
             if !MacShell.onlyLooks(command) { return "Terminal-Befehl ausführen, der etwas verändern kann:\n\n\(clip(command, 700))" }
+        case "own_tool": return OwnTools.question(input)
         case "mac_ui":
             switch input["action"]?.string ?? "" {
             case "press":

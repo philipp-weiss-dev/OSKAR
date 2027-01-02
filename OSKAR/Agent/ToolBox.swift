@@ -113,10 +113,12 @@ enum ToolBox {
                                         "source": str("Datei, Ordner (alle Aufnahmen darin) oder id aus photos list"),
                                         "start": num("Nur Video: ab Sekunde"), "end": num("Nur Video: bis Sekunde"), "seconds": num("Länge im Film in Sekunden"),
                                         "speed": num("1 = normal, 0.5 = Zeitlupe, 2 = doppelt so schnell"), "text": str("Einblendung unten im Bild"),
-                                        "effect": str("Wie effect, nur für diesen Clip")], "required": ["source"]]],
+                                        "effect": str("Wie effect, nur für diesen Clip"),
+                                        "transition": str("Wie transition, nur für den Wechsel vom vorigen Clip in diesen")], "required": ["source"]]],
                             "seconds": num("Länge je Clip in Sekunden; bei „ein bis zwei Sekunden“ 1.5. Weglassen = Fotos 1,5 s, Videos ganz"),
-                            "transition": ["type": "string", "enum": ["none", "crossfade", "black"], "description": "none = harter Schnitt (Standard), crossfade = Überblendung, black = Schwarzblende"],
-                            "effect": ["type": "string", "enum": ["none", "bw", "sepia", "warm", "cold", "vintage", "vivid"]],
+                            "transition": str("none = harter Schnitt (Standard), crossfade = Überblendung, black = Schwarzblende, " + VideoEffect.catalog(.transition) + ". Fehlt einer: erst mit video_effect bauen"),
+                            "transition_seconds": num("Dauer eines Übergangs, Standard 0.5 bis 0.8"),
+                            "effect": str("none, bw (schwarzweiß), sepia, warm, cold, vintage, vivid, " + VideoEffect.catalog(.look) + ". Fehlt einer: erst mit video_effect bauen"),
                             "format": ["type": "string", "enum": ["auto", "landscape", "portrait", "square"], "description": "auto richtet sich nach den Aufnahmen; portrait für TikTok, Reels, Story"],
                             "zoom": bool("Fotos langsam heranzoomen"), "title": str("Titel am Anfang"),
                             "music": str("Musikdatei auf dem Mac (mp3, m4a, wav). Spotify und Apple Music gehen nicht"),
@@ -124,6 +126,17 @@ enum ToolBox {
                             "uhd": bool("4K statt Full HD"), "to_photos": bool("Fertigen Film auch in die Fotomediathek legen"),
                             "name": str("Dateiname des Films"), "folder": str("Zielordner, Standard downloads"),
                             "open": bool("false, wenn der Film nicht geöffnet werden soll")]) { a, _ in a }, required: []))
+        tools.append(tool("video_effect", VideoEffect.description,
+                          ["action": ["type": "string", "enum": ["make", "read", "list", "delete"]], "name": str("Kurzer Name, z. B. Schneefall"),
+                           "kind": ["type": "string", "enum": ["transition", "look"]], "about": str("Was man sieht, höchstens 60 Zeichen"),
+                           "code": str("Bei make: der Code mit der Funktion transition oder look")], required: ["action", "name"]))
+        tools.append(tool("own_tool", OwnTools.description + (OwnTools.catalog.isEmpty ? "" : "\nSchon gebaut (mit run benutzen):\n" + OwnTools.catalog),
+                          ["action": ["type": "string", "enum": ["make", "run", "read", "list", "delete"]], "name": str("Name des Werkzeugs, z. B. Collage"),
+                           "about": str("Bei make: was es kann und welche Felder input hat"), "language": ["type": "string", "enum": ["swift", "python"]],
+                           "code": str("Bei make: das vollständige Programm"),
+                           "input": ["type": "object", "description": "Eingaben für diesen Lauf, z. B. {\"bilder\":[\"downloads/a.jpg\"]}", "additionalProperties": true],
+                           "folder": str("Zielordner für Ergebnisse, Standard downloads"), "full_access": bool("Nur wenn nötig: Internet oder bestehende Dateien ändern. Der Nutzer bestätigt jeden Lauf"),
+                           "timeout": num("Sekunden, Standard 180")], required: ["action", "name"]))
         tools.append(tool("photos", MediaTools.photosDescription,
                           pick.merging(["action": ["type": "string", "enum": ["list", "export", "albums"]],
                                         "ids": ["type": "array", "items": ["type": "string"], "description": "Bei export: bestimmte Aufnahmen (ids aus list)"],
@@ -322,6 +335,8 @@ enum ToolBox {
         case "create_file": return "Erstelle die Datei …"
         case "video": return "Schneide den Film …"
         case "photos": return "Schaue in deine Fotos …"
+        case "video_effect": return "Baue den Effekt …"
+        case "own_tool": return "Baue mir ein Werkzeug …"
         case "find_places": return "Suche in der Nähe …"
         case "navigate": return "Starte die Navigation …"
         case "show_places": return "Zeige es auf der Karte …"
@@ -1357,6 +1372,12 @@ enum ToolBox {
                 let found = try await MediaTools.photos(input)
                 if found.hasPrefix("Exportiert") { createdFile = true }
                 return .text(found)
+            case "video_effect":
+                return .text(try await MediaTools.effect(input))
+            case "own_tool":
+                let result = try await OwnTools.run(input)
+                if result.contains("\nErstellt: ") || result.hasPrefix("Erstellt: ") { createdFile = true }
+                return .text(result)
             case "video":
                 let film = try await MediaTools.video(input)
                 createdFile = true

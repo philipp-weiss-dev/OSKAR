@@ -11,7 +11,8 @@ enum MediaTools {
         + "IMMER hiermit, nie über AppleScript, die Fotos-App oder den Finder. Ändert und löscht nichts in der Mediathek. Soll ein Video daraus werden, nimm gleich video – vorher exportieren ist unnötig."
 
     static let videoDescription = "Schneidet Fotos und Videos zu einem fertigen Film (mp4) und öffnet ihn – in EINEM Aufruf, auch direkt aus der Fotomediathek. Das ist DAS Schnittwerkzeug: Ja, du kannst Videos schneiden. "
-        + "Kürzen, aneinanderhängen, Diashow, Übergänge, Farbeffekte, Zeitlupe und Zeitraffer, Text, Titel, Musik, Hoch- und Querformat. Nie ffmpeg, iMovie, Shell oder ein Werk dafür. "
+        + "Kürzen, aneinanderhängen, Diashow, Übergänge (auch Stern, Herz, Glitch …), Bildeffekte, Zeitlupe und Zeitraffer, Text, Titel, Musik, Hoch- und Querformat. Nie ffmpeg, iMovie, Shell oder ein Werk dafür. "
+        + "Fehlt ein Übergang oder Effekt, bau ihn mit video_effect und schneide danach damit. "
         + "Aufnahmen entweder aus der Mediathek wählen (count, kind, album, from, to) ODER einzeln in clips nennen. "
         + "Beispiel „die letzten fünf Fotos hintereinander, je ein bis zwei Sekunden“: {\"count\":5,\"kind\":\"photo\",\"seconds\":1.5}. "
         + "Beispiel „schneid aus urlaub.mov Sekunde 10 bis 20 heraus“: {\"clips\":[{\"source\":\"downloads/urlaub.mov\",\"start\":10,\"end\":20}]}. Das Original bleibt unverändert."
@@ -103,6 +104,7 @@ enum MediaTools {
         let given = input["clips"]?.array ?? []
         let folder = try target(input)
         let music = try input["music"]?.string.flatMap { $0.isEmpty ? nil : $0 }.map { try MacFiles.existing($0) }
+        let looks = try look(input["effect"]?.string), blend = try transition(input["transition"]?.string ?? "")
         var clips: [VideoMaker.Clip] = [], failed: [String] = []
 
         if given.isEmpty {
@@ -123,10 +125,11 @@ enum MediaTools {
                     failed.append("Clip \(i + 1) ohne source"); continue
                 }
                 func number(_ k: String) -> Double? { c[k]?.double ?? c[k]?.string.flatMap(seconds) }
+                let looks = try look(c["effect"]?.string), blend = try c["transition"]?.string.map(transition)
                 do {
                     for url in try await files(source, work: work) {
                         clips.append(.init(url: url, start: number("start"), end: number("end"), seconds: number("seconds"), speed: number("speed") ?? 1,
-                                           text: c["text"]?.string, effect: c["effect"]?.string.flatMap(effect)))
+                                           text: c["text"]?.string, effect: looks.effect, look: looks.look, transition: blend))
                     }
                 } catch let e as CancellationError { throw e } catch { failed.append("\(source): \(error.localizedDescription)") }
             }
@@ -138,8 +141,9 @@ enum MediaTools {
         maker.seconds = input["seconds"]?.double ?? input["seconds"]?.string.flatMap(seconds)
         // Aus der Mediathek gemischt: ohne Angabe nicht minutenlange Videos zwischen Fotos setzen
         if maker.seconds == nil, given.isEmpty, clips.contains(where: { VideoMaker.imageTypes.contains($0.url.pathExtension.lowercased()) }) { maker.seconds = 1.5 }
-        maker.transition = VideoMaker.Transition(rawValue: input["transition"]?.string?.lowercased() ?? "") ?? .none
-        maker.effect = input["effect"]?.string.flatMap(effect) ?? .none
+        maker.transition = blend
+        maker.transitionSeconds = input["transition_seconds"]?.double ?? input["transition_seconds"]?.string.flatMap(seconds)
+        maker.effect = looks.effect ?? .none; maker.look = looks.look
         maker.shape = VideoMaker.Shape(rawValue: input["format"]?.string?.lowercased() ?? "") ?? .auto
         maker.zoom = input["zoom"]?.bool == true
         maker.title = input["title"]?.string
@@ -211,7 +215,37 @@ enum MediaTools {
         return parts.reduce(0) { $0 * 60 + ($1 ?? 0) }
     }
 
-    nonisolated private static func effect(_ s: String) -> VideoMaker.Effect? { VideoMaker.Effect(rawValue: s.lowercased()) }
+    /// Unbekannte Namen nie still übergehen – sonst meldet OSKAR einen Effekt, der nicht im Film ist.
+    private static func transition(_ name: String) throws -> VideoMaker.Transition {
+        switch VideoEffect.key(name) {
+        case "", "none", "cut", "keine", "keiner", "hart": return .none
+        case "crossfade", "fade", "dissolve", "ueberblendung", "uberblendung": return .crossfade
+        case "black", "schwarz", "schwarzblende": return .black
+        default:
+            if let e = VideoEffect.find(name, .transition) { return .custom(e) }
+            throw Problem("Den Übergang „\(name)“ gibt es noch nicht. Bau ihn jetzt mit video_effect (kind transition, name \"\(name)\") und ruf danach video noch einmal auf – oder nimm einen vorhandenen: \(VideoEffect.catalog(.transition)).")
+        }
+    }
+    private static func look(_ name: String?) throws -> (effect: VideoMaker.Effect?, look: VideoEffect?) {
+        guard let name, !name.isEmpty else { return (nil, nil) }
+        if let e = VideoMaker.Effect(rawValue: name.lowercased()) { return (e, nil) }
+        if let l = VideoEffect.find(name, .look) { return (nil, l) }
+        throw Problem("Den Effekt „\(name)“ gibt es noch nicht. Bau ihn jetzt mit video_effect (kind look, name \"\(name)\") und ruf danach video noch einmal auf – oder nimm einen vorhandenen: \(VideoEffect.catalog(.look)).")
+    }
+
+    static func effect(_ input: JSON) async throws -> String {
+        let name = input["name"]?.string ?? "", kind = VideoEffect.Kind(rawValue: input["kind"]?.string?.lowercased() ?? "") ?? .transition
+        switch input["action"]?.string ?? "make" {
+        case "list": return "Übergänge: none, crossfade, black, \(VideoEffect.catalog(.transition))\nEffekte: bw, sepia, warm, cold, vintage, vivid, \(VideoEffect.catalog(.look))"
+        case "delete": return try VideoEffect.delete(name)
+        case "read":
+            guard let e = VideoEffect.find(name, .transition) ?? VideoEffect.find(name, .look) else { throw Problem("Keinen Effekt „\(name)“ gefunden.") }
+            return e.code
+        default:
+            let about = input["about"]?.string ?? name, code = input["code"]?.string ?? ""
+            return try await Task.detached { try VideoEffect.make(name: name, kind: kind, about: about, code: code) }.value
+        }
+    }
     private static func short(_ url: URL) -> String { url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 
     // MARK: Irrwege

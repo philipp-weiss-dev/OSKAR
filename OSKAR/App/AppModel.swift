@@ -80,6 +80,7 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["OSKAR_COPILOT_TEST"] != nil { CopilotSelfTest.run() }
         if ProcessInfo.processInfo.environment["OSKAR_CALL_TEST"] != nil { CallSelfTest.run() }
         if ProcessInfo.processInfo.environment["OSKAR_FILES_TEST"] != nil { FilesSelfTest.run(self) }
+        if ProcessInfo.processInfo.environment["OSKAR_TASTE_TEST"] != nil { TasteSelfTest.run(self) }
         if ProcessInfo.processInfo.environment["OSKAR_CREATION_TEST"] != nil { CreationSelfTest.run(self) }
         if ProcessInfo.processInfo.environment["OSKAR_BOARD_TEST"] != nil { BoardSelfTest.run(self) }
         if let ref = ProcessInfo.processInfo.environment["OSKAR_VOICE_TEST"] { CloneVoiceServer.selfTest(ref: ref) }
@@ -1064,6 +1065,8 @@ final class AppModel {
         case "phone_call": return "Ich rufe an."
         case "create_file": return "Die Datei ist fertig."
         case "video": return "Der Film ist fertig."
+        case "video_effect": return "Der Effekt ist gebaut."
+        case "own_tool": return "Erledigt."
         case "photos": return action == "export" ? "Die Fotos liegen im Ordner." : "Hier sind sie."
         case "creation": return ["make": "Hier ist es.", "change": "Ist geändert.", "enter": "Ist eingetragen.", "start": "Läuft.", "stop": "Ist angehalten.", "close": "Ist weg.", "undo": "Ist wieder wie vorher."][action] ?? "Bitte."
         case "situation_reminder": return ["delete": "Gelöscht.", "list": "Hier sind sie."][action] ?? "Ich melde mich dann."
@@ -1643,6 +1646,7 @@ final class AppModel {
             }
             finalAnswer = answer
             Humanity.noteAnswer(answer)
+            TasteProfile.noteTurn(text)
             // Bestätigter Erfolg an einer App → merken, wofür diese App genutzt wird (z. B. SSH → Termius).
             if let result = ToolBox.taskResult, result.success, let app = ToolBox.lastActedApp {
                 let task = text

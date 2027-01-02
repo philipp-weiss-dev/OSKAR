@@ -9,7 +9,12 @@ import CoreImage.CIFilterBuiltins
 struct VideoMaker {
     struct Problem: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
 
-    enum Transition: String { case none, crossfade, black }
+    enum Transition: Sendable {
+        case none, crossfade, black
+        /// Eingebauter oder selbst gebauter Übergang aus `VideoEffect`.
+        case custom(VideoEffect)
+        var isCut: Bool { if case .none = self { return true }; return false }
+    }
     enum Effect: String { case none, bw, sepia, warm, cold, vintage, vivid }
     enum Shape: String { case auto, landscape, portrait, square }
 
@@ -23,13 +28,19 @@ struct VideoMaker {
         var speed = 1.0
         var text: String?
         var effect: Effect?
+        var look: VideoEffect?
+        /// Übergang vom vorigen Clip in diesen. nil = wie im ganzen Film.
+        var transition: Transition?
     }
 
     var clips: [Clip]
     /// Länge je Clip, wenn er keine eigene hat. nil = Fotos 1,5 s, Videos ganz.
     var seconds: Double?
     var transition = Transition.none
+    /// Dauer eines Übergangs. nil = 0,5 s, bei gestalteten Übergängen 0,8 s.
+    var transitionSeconds: Double?
     var effect = Effect.none
+    var look: VideoEffect?
     var shape = Shape.auto
     var zoom = false
     var title: String?
@@ -54,14 +65,24 @@ struct VideoMaker {
         }
         guard !shots.isEmpty else { throw Problem("Keine der Aufnahmen ließ sich verwenden. " + skipped.joined(separator: "; ")) }
 
-        // Überblendungen brauchen Platz in beiden Nachbarn
-        let blend = transition == .none || shots.count < 2 ? 0 : min(0.5, (shots.map(\.length).min() ?? 0) * 0.4)
+        // Übergänge brauchen Platz in beiden Nachbarn
+        for i in shots.indices.dropFirst() {
+            let kind = shots[i].clip.transition ?? transition
+            guard !kind.isCut else { continue }
+            var standard = 0.5
+            if case .custom = kind { standard = 0.8 }
+            shots[i].blend = min(max(transitionSeconds ?? standard, 0.1), 5, min(shots[i - 1].length, shots[i].length) * 0.45)
+        }
+        // Genau weiterrechnen und erst die Grenzen auf ganze Bilder legen: So bleiben Bild, Ton und Takt auch über viele Clips zusammen
+        func snap(_ x: Double) -> Double { (x * Double(Self.fps)).rounded() / Double(Self.fps) }
         var t = 0.0
         for i in shots.indices {
-            // Auf ganze Bilder legen, sonst wandern Bild und Ton über viele Clips auseinander
-            shots[i].at = (t * Double(Self.fps)).rounded() / Double(Self.fps)
-            shots[i].length = max(1, (shots[i].length * Double(Self.fps)).rounded()) / Double(Self.fps)
-            t = shots[i].at + shots[i].length - blend
+            let after = i + 1 < shots.count ? shots[i + 1].blend : 0
+            // Fotos bleiben um den Übergang länger stehen: So kommt alle „seconds“ ein neues Bild, auch im Takt einer Musik
+            let whole = shots[i].length + (shots[i].movie == nil ? after : 0)
+            shots[i].at = snap(t)
+            shots[i].length = max(1 / Double(Self.fps), snap(t + whole) - shots[i].at)
+            t += whole - after
         }
         let total = shots.last!.at + shots.last!.length
         guard total <= 3600 else { throw Problem("Das gäbe einen Film von \(Int(total / 60)) Minuten. Höchstens 60 gehen – nimm weniger oder kürzere Clips.") }
@@ -86,7 +107,7 @@ struct VideoMaker {
         ])
         writer.add(video)
 
-        let mix = try await soundtrack(shots, total: total, blend: blend)
+        let mix = try await soundtrack(shots, total: total)
         var audio: AVAssetWriterInput?
         if mix != nil {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -101,7 +122,7 @@ struct VideoMaker {
             let list = shots
             // Bild und Ton gleichzeitig: Der Schreiber wartet sonst auf die Spur, die zurückliegt
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await draw(list, size: size, total: total, blend: blend, into: adaptor, writer: writer, progress: progress) }
+                group.addTask { try await draw(list, size: size, total: total, into: adaptor, writer: writer, progress: progress) }
                 if let mix, let audio { group.addTask { try await Self.pump(mix, into: audio, writer: writer) } }
                 try await group.waitForAll()
             }
@@ -135,6 +156,8 @@ struct VideoMaker {
         var at = 0.0
         /// Anfang im Original.
         var from = 0.0
+        /// So lange überlappt er mit dem vorigen Clip.
+        var blend = 0.0
     }
     fileprivate struct Movie {
         let asset: AVURLAsset, track: AVAssetTrack, sound: AVAssetTrack?
@@ -188,12 +211,18 @@ struct VideoMaker {
 
     // MARK: Bild
 
-    private func draw(_ shots: [Shot], size: CGSize, total: Double, blend: Double, into adaptor: AVAssetWriterInputPixelBufferAdaptor,
+    private func draw(_ shots: [Shot], size: CGSize, total: Double, into adaptor: AVAssetWriterInputPixelBufferAdaptor,
                       writer: AVAssetWriter, progress: @Sendable (Double) -> Void) async throws {
         let space = CGColorSpace(name: CGColorSpace.itur_709)!
         let context = CIContext(options: [.cacheIntermediates: false])
         let frames = Int((total * Double(Self.fps)).rounded())
         var open: [Int: Source] = [:]
+        // Jeder Effekt wird einmal übersetzt und dann für alle Bilder benutzt
+        var runners: [String: EffectRunner] = [:]
+        func runner(_ e: VideoEffect) throws -> EffectRunner {
+            if let r = runners[e.kind.rawValue + e.name] { return r }
+            let r = try EffectRunner(e); runners[e.kind.rawValue + e.name] = r; return r
+        }
         let opening = title.flatMap { Self.lettering($0, size: size, big: true) }
         for f in 0..<frames {
             try Task.checkCancellation()
@@ -201,7 +230,10 @@ struct VideoMaker {
             // Höchstens zwei Clips gleichzeitig (während einer Überblendung)
             let active = shots.indices.filter { t >= shots[$0].at - 1e-6 && t < shots[$0].at + shots[$0].length - 1e-6 }
             for i in open.keys where !active.contains(i) { open[i]?.close(); open[i] = nil }
-            for i in active where open[i] == nil { open[i] = try Source(shots[i], size: size, effect: shots[i].clip.effect ?? effect, zoom: zoom, context: context, space: space) }
+            for i in active where open[i] == nil { 
+                let c = shots[i].clip, mine = c.effect != nil || c.look != nil
+                open[i] = try Source(shots[i], size: size, effect: mine ? c.effect ?? .none : effect, look: try (mine ? c.look : look).map(runner), zoom: zoom, context: context, space: space)
+            }
             let buffer = try autoreleasepool { () -> CVPixelBuffer in
                 guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? Problem("Kein Bildspeicher.") }
                 var made: CVPixelBuffer?
@@ -212,8 +244,13 @@ struct VideoMaker {
                 if let a = active.first, let one = try open[a]?.image(at: t - shots[a].at) {
                     image = one
                     if active.count > 1, let b = active.last, let two = try open[b]?.image(at: t - shots[b].at) {
-                        let p = min(max((t - shots[b].at) / blend, 0), 1)
-                        image = transition == .black ? (p < 0.5 ? Self.dim(one, 1 - 2 * p) : Self.dim(two, 2 * p - 1)) : Self.dissolve(one, two, p)
+                        let p = min(max((t - shots[b].at) / max(shots[b].blend, 0.001), 0), 1)
+                        switch shots[b].clip.transition ?? transition {
+                        case .none: image = two
+                        case .crossfade: image = Self.dissolve(one, two, p)
+                        case .black: image = p < 0.5 ? Self.dim(one, 1 - 2 * p) : Self.dim(two, 2 * p - 1)
+                        case .custom(let e): image = try runner(e).apply(one, two, size: size, progress: p, time: t, context: context)
+                        }
                     }
                 }
                 if let opening, t < 2.5 { image = Self.faded(opening, min(1, t / 0.3, (2.5 - t) / 0.4)).composited(over: image) }
@@ -285,7 +322,7 @@ struct VideoMaker {
     private struct Mix: @unchecked Sendable { let reader: AVAssetReader; let output: AVAssetReaderAudioMixOutput }
 
     /// Originalton und Musik auf gemeinsame Spuren legen. nil = stummer Film.
-    private func soundtrack(_ shots: [Shot], total: Double, blend: Double) async throws -> Mix? {
+    private func soundtrack(_ shots: [Shot], total: Double) async throws -> Mix? {
         let comp = AVMutableComposition()
         func time(_ s: Double) -> CMTime { CMTime(seconds: s, preferredTimescale: 48_000) }
         var params: [AVMutableAudioMixInputParameters] = []
@@ -307,8 +344,8 @@ struct VideoMaker {
                 let length = min(s.length, range.duration.seconds / s.clip.speed)
                 if s.clip.speed != 1 { lane.scaleTimeRange(CMTimeRange(start: at, duration: range.duration), toDuration: time(length)) }
                 // Kurz ein- und ausblenden, sonst knackt jeder Schnitt
-                let fade = min(max(blend, 0.03), length / 2)
-                volume.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: CMTimeRange(start: at, duration: time(fade)))
+                let rise = min(max(s.blend, 0.03), length / 2), fade = min(max(i + 1 < shots.count ? shots[i + 1].blend : 0, 0.03), length / 2)
+                volume.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: CMTimeRange(start: at, duration: time(rise)))
                 volume.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: CMTimeRange(start: time(s.at + length - fade), duration: time(fade)))
             }
             params += lanes.map(\.1)
@@ -363,15 +400,15 @@ struct VideoMaker {
 
 /// Liefert zu jedem Zeitpunkt eines Clips das fertig eingepasste Bild.
 private final class Source {
-    private let shot: VideoMaker.Shot, size: CGSize, effect: VideoMaker.Effect, zoom: Bool
+    private let shot: VideoMaker.Shot, size: CGSize, effect: VideoMaker.Effect, look: EffectRunner?, zoom: Bool, context: CIContext
     private let text: CIImage?
     /// Foto: einmal fertig gerechnet und dann wiederverwendet.
     private var still: CIImage?
     private var reader: AVAssetReader?, output: AVAssetReaderVideoCompositionOutput?
     private var current: CIImage?, next: (image: CIImage, time: Double)?
 
-    init(_ s: VideoMaker.Shot, size: CGSize, effect: VideoMaker.Effect, zoom: Bool, context: CIContext, space: CGColorSpace) throws {
-        shot = s; self.size = size; self.effect = effect; self.zoom = zoom && s.movie == nil
+    init(_ s: VideoMaker.Shot, size: CGSize, effect: VideoMaker.Effect, look: EffectRunner?, zoom: Bool, context: CIContext, space: CGColorSpace) throws {
+        shot = s; self.size = size; self.effect = effect; self.look = look; self.context = context; self.zoom = zoom && s.movie == nil
         text = s.clip.text.flatMap { VideoMaker.lettering($0, size: size, big: false) }
         if let m = s.movie { try open(m) } else {
             let long = max(size.width, size.height) * (self.zoom ? 1.3 : 1.05) * max(1, Self.aspect(s.size) / Self.aspect(size))
@@ -402,6 +439,7 @@ private final class Source {
         } else {
             image = fit(try movieFrame(shot.from + t * shot.clip.speed))
         }
+        if let look { image = try look.apply(image, size: size, progress: min(t / max(shot.length, 0.1), 1), time: shot.at + t, context: context) }
         return (text?.composited(over: image) ?? image).cropped(to: frame)
     }
 

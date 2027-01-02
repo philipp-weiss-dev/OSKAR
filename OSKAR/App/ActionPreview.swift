@@ -88,6 +88,11 @@ struct ActionPreview: Identifiable, Equatable {
         case "mac_shell":
             return .init(kind: .script, title: "Diesen Befehl würde ich ausführen", rows: text("folder").isEmpty ? [] : [.init(label: "Ordner", value: text("folder"))],
                          body: text("command"), note: "Er kann Dateien oder Einstellungen verändern.", allowLabel: "Ausführen", denyLabel: "Nicht ausführen", explainable: true)
+        #if os(macOS)
+        case "own_tool":
+            return .init(kind: .script, title: "Dieses selbst gebaute Werkzeug würde ich benutzen", rows: [.init(label: "Name", value: text("name"))],
+                         body: OwnTools.question(input) ?? "", note: "Es darf ins Internet und Dateien verändern.", allowLabel: "Ausführen", denyLabel: "Nicht ausführen", explainable: true)
+        #endif
         case "mac_type" where !text("text").isEmpty,
              "mac_ui" where input["action"]?.string == "set_text" && !text("text").isEmpty:
             let secret = hasSecret(text("text"))

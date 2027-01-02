@@ -130,6 +130,8 @@ struct ToolStepInfo {
         case "photos":
             let verb = ["export": "exportieren", "albums": "Alben"][action] ?? "ansehen"
             (icon, title, detail) = ("photo.on.rectangle", "Fotos", join(verb, s("count").isEmpty ? "" : "die letzten \(s("count"))", q(s("album"))))
+        case "video_effect": (icon, title, detail) = ("sparkles", "Effekt", join(["read": "ansehen", "list": "Übersicht", "delete": "löschen"][action] ?? "bauen", q(s("name"))))
+        case "own_tool": (icon, title, detail) = ("hammer", "Eigenes Werkzeug", join(["run": "benutzen", "read": "ansehen", "list": "Übersicht", "delete": "löschen"][action] ?? "bauen", q(s("name"))))
         case "video":
             let n = i["clips"]?.array?.count ?? 0
             (icon, title, detail) = ("film", "Film", join("schneiden", n > 0 ? "\(n) Clips" : s("count").isEmpty ? "" : "die letzten \(s("count"))", q(s("name").isEmpty ? s("title") : s("name"))))

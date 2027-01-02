@@ -40,7 +40,8 @@ final class OskarAgent {
         Dateien und Ordner suchen, auflisten, zeigen oder öffnen nur mit mac_files – nie den Finder durchklicken; \
         Erinnerungen ausschließlich über create_reminder, get_reminders und edit_reminder – nie die Erinnerungen-App bedienen; \
         ihr Ergebnis nennt genau, was gespeichert ist, also nicht nachprüfen; \
-        Fotomediathek nur mit photos, Videos und Diashows schneiden nur mit video (ein Aufruf genügt); \
+        Fotomediathek nur mit photos, Videos und Diashows schneiden nur mit video; fehlende Übergänge und Effekte baust du mit video_effect; \
+        fehlt dir sonst eine Fähigkeit, baust du dir mit own_tool selbst ein Werkzeug; \
         2. mac_applescript für skriptfähige Apps (Mail, Finder, Safari, Musik, Kontakte, Office …), run_shortcut für Kurzbefehle, \
         mac_shell für alles, was im Terminal geht (Dateien umwandeln, verschieben, packen, auswerten …); \
         3. mac_apps open, dann mac_ui: inspect liest das Fenster als nummerierte Liste, press/set_text/menu bedienen es, \
@@ -105,6 +106,13 @@ final class OskarAgent {
         #else
         let files = "Dateien: PDFs, Scans und Office-Dokumente, die in deinem Browser offen sind, liest du mit browser read. Dateien erstellen kannst du nur auf dem Mac."
         #endif
+        #if os(macOS)
+        let extend = " Auf dem Mac erweiterst du dich selbst: Was deine Werkzeuge noch nicht können, baust du – Übergänge und Bildeffekte mit video_effect, alles andere Programmierbare mit own_tool. "
+            + "Dass du etwas früher nicht konntest oder abgelehnt hast, gilt nicht mehr. Biete keine schwächere Ersatzlösung an und frag nicht, ob du es bauen sollst: bau es, benutz es, und sag danach kurz, was du gemacht hast. "
+            + "Ein Nein erst, wenn ein echter Versuch gescheitert ist oder etwas grundsätzlich unmöglich, gefährlich oder verboten ist."
+        #else
+        let extend = ""
+        #endif
         return """
         \(intro) Du läufst auf \(device)\(name)
 
@@ -137,7 +145,7 @@ final class OskarAgent {
         \(AppAction.promptLine)
         Andere Apps steuerst du mit open_app (z. B. WhatsApp-Nachricht vorbereiten, YouTube-Suche, Anruf). \(calls)
         Lösungen statt Absagen: Sag nicht vorschnell, dass etwas nicht geht. Versuche erst eigene Werkzeuge, dann den Browser \
-        oder das Öffnen einer passenden App/URL. Geht es wirklich nicht, nenne den kürzesten Weg, wie es möglich wird.
+        oder das Öffnen einer passenden App/URL. Geht es wirklich nicht, nenne den kürzesten Weg, wie es möglich wird.\(extend)
 
         Fehlende Angaben: Fehlt für eine Änderung etwas Wesentliches – z. B. woran eine Erinnerung erinnern soll, worum es bei einem Termin geht, \
         an wen oder was eine Nachricht geht –, frag kurz und gezielt nach, BEVOR du etwas anlegst oder änderst. \
@@ -213,6 +221,7 @@ final class OskarAgent {
 
         let budget = Self.stepBudget
         var nudges = 0
+        var extendChecked = false
         var verifications = 0
         for round in 0...budget {
             // Abgebrochen (Doppelklick)? Runde sauber verwerfen, damit der Verlauf gültig bleibt.
@@ -287,6 +296,11 @@ final class OskarAgent {
                 if !wrapUp, nudges < 2, Self.claimsUnperformedAction(answer) {
                     nudges += 1
                     history.append(["role": "user", "content": [["type": "text", "text": .string(Self.unperformedNote)]]])
+                    continue
+                }
+                if !wrapUp, nudges < 2, !extendChecked, Self.gaveUpEarly(answer) {
+                    nudges += 1; extendChecked = true
+                    history.append(["role": "user", "content": [["type": "text", "text": .string(Self.extendNote)]]])
                     continue
                 }
                 if !wrapUp, nudges < 2, CreationTool.forgotEntry(answer) {
@@ -485,6 +499,30 @@ final class OskarAgent {
     /// Erfolgskontrolle nötig? Am Mac gehandelt und noch kein bestätigter Erfolg.
     /// Reine Informationsfragen (nur gesucht und gelesen) brauchen keine – die Antwort aus dem Gelesenen ist das Ergebnis.
     static var needsVerification: Bool { (actedOnMac || actedOnWeb) && ToolBox.taskResult?.success != true }
+
+    /// Abgesagt, ohne etwas versucht zu haben („das kann mein Werkzeug nicht“)? Dann soll er sich die Fähigkeit erst bauen.
+    static func gaveUpEarly(_ text: String) -> Bool {
+        #if os(macOS)
+        let tried: Set<String> = ["own_tool", "video_effect", "mac_shell", "mac_applescript", "mac_ui", "run_shortcut"]
+        guard ToolBox.callsThisTurn.allSatisfy({ !tried.contains($0) }), !ToolBox.declinedThisTurn, !BoardScript.contains(text) else { return false }
+        return refuses(text)
+        #else
+        return false
+        #endif
+    }
+    /// Absage aus fehlender Fähigkeit – nicht „das weiß ich nicht“ und nicht „das mache ich nicht“.
+    static func refuses(_ text: String) -> Bool {
+        let t = text.lowercased()
+        let tool = #"(werkzeug|schnitt|funktion|möglichkeit|effekt|übergang|übergänge|befehl|zugriff)"#
+        let patterns = [
+            #"\b(kann|können) (ich|wir)\b[^.!?]{0,80}\b(leider |noch |so |das |aktuell |derzeit )*nicht\b"#, #"\bich kann\b[^.!?]{0,80}\bnicht\b"#,
+            #"\b(kann|können|unterstützt|beherrscht|hat)\b[^.!?]{0,40}\b\#(tool)\w*[^.!?]{0,60}\b(nicht|kein\w*)\b"#,
+            #"\b\#(tool)\w*\b[^.!?]{0,60}\b(kann|können|unterstützt|beherrscht|gibt es|habe ich|hab ich)\b[^.!?]{0,40}\b(nicht|kein\w*)\b"#,
+            #"mehr ist (da )?nicht drin|geht (bei mir |hier |damit |so )?(leider |aktuell |noch )?nicht\b|nicht möglich|ehrliche\w* nein|dafür (fehlt|habe ich kein|hab ich kein)|da gibt es nur"#,
+        ]
+        return patterns.contains { t.range(of: $0, options: .regularExpression) != nil }
+    }
+    static let extendNote = "[System: Du hast abgesagt, ohne es zu versuchen. Prüfe: Scheitert es nur daran, dass dir ein Werkzeug oder eine Funktion fehlt, dann bau sie jetzt – Übergang oder Bildeffekt mit video_effect (danach video aufrufen), alles andere Programmierbare mit own_tool – und erledige den Wunsch damit, ohne Rückfrage. Dateien und Angaben aus dem bisherigen Gespräch gelten weiter. War es gar keine fehlende Fähigkeit (Meinung, Wissen, Gefahr, Verbotenes, wirklich unmöglich), gib deine Antwort noch einmal, ohne diesen Hinweis zu erwähnen.]"
 
     static let planGoNote = "[System: Führe jetzt genau den geprüften Plan aus – nur die nötigen Schritte.]"
 

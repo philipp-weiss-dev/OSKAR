@@ -81,6 +81,7 @@ final class MusicVisualizer {
             currentURI = nil
             return false
         }
+        TasteProfile.heard(uri: uri, name: st.name, artist: st.artist)
         let changed = uri != currentURI
         if changed {
             currentURI = uri

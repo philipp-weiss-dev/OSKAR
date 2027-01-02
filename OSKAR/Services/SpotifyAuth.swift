@@ -13,7 +13,7 @@ import AppKit
 final class SpotifyAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = SpotifyAuth()
     static let redirectURI = "oskar://spotify-callback"
-    private static let scopes = "user-modify-playback-state user-read-playback-state playlist-read-private playlist-read-collaborative"
+    private static let scopes = "user-modify-playback-state user-read-playback-state playlist-read-private playlist-read-collaborative user-top-read user-read-recently-played"
 
     private var session: ASWebAuthenticationSession?
     private var accessToken = ""
@@ -21,6 +21,8 @@ final class SpotifyAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
     /// Von Spotify bestätigte Rechte des aktuellen Tokens. Ältere Anmeldungen kennen die Playlist-Rechte noch nicht.
     private var granted = ""
     var canReadPlaylists: Bool { granted.contains("playlist-read-private") }
+    /// Lieblingskünstler und zuletzt Gehörtes fürs Geschmacksprofil – ebenfalls erst nach erneuter Anmeldung.
+    var canReadTaste: Bool { granted.contains("user-top-read") && granted.contains("user-read-recently-played") }
 
     var isLoggedIn: Bool { !Keychain.get("spotifyRefreshToken").isEmpty }
 

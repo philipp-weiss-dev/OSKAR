@@ -45,6 +45,9 @@ struct ExperienceSection: View {
         NavigationLink { ClosenessView() } label: {
             row("Nähe", detail: "Gemeinsame Geschichte, stille Gesellschaft", symbol: "heart")
         }
+        NavigationLink { TasteView() } label: {
+            row("Geschmack", detail: "Vorlieben und Musik, die OSKAR kennt", symbol: "music.note.list")
+        }
         NavigationLink { NightShiftView() } label: { row("Nachtschicht", detail: nightDetail, symbol: "moon.stars") }
         NavigationLink { DevicesView() } label: { row("Geräte", detail: devicesDetail, symbol: "macbook.and.iphone") }
     }

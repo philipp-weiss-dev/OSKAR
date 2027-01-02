@@ -220,7 +220,7 @@ extension Prefs {
 
     /// Persönlichkeit und Kontext als Prompt-Abschnitt. `limit` begrenzt die Länge (kleines lokales Modell).
     /// Gilt für die gerade sprechende Persona (OSKAR oder eine andere) – samt ihrem eigenen System-Prompt.
-    static func personaPrompt(limit: Int = 4000) -> String {
+    @MainActor static func personaPrompt(limit: Int = 4000) -> String {
         var s = Personas.active.personality.promptBlock
         let who = Personas.promptBlock(compact: limit < 2000)
         if !who.isEmpty { s = who + "\n" + s }
@@ -234,6 +234,7 @@ extension Prefs {
             }
             s += block
         }
-        return s
+        // Eigenes Kontingent, damit viele Fakten den Geschmack nicht verdrängen
+        return s + TasteProfile.promptBlock(limit: limit < 2000 ? 400 : 1800)
     }
 }

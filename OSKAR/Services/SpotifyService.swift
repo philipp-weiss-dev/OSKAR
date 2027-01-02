@@ -381,6 +381,35 @@ enum SpotifyService {
                 j["progress_ms"]?.double.map { $0 / 1000 }, item?["duration_ms"]?.double.map { $0 / 1000 })
     }
 
+    // MARK: - Geschmack
+
+    /// Favoriten, zuletzt Gehörtes und Playlist-Namen als Text für `TasteProfile`. `nil` ohne Anmeldung oder Daten.
+    /// Genres liefert Spotify nicht verlässlich – die Stilrichtung erkennt das Modell an den Namen.
+    static func tasteData() async -> String? {
+        guard SpotifyAuth.shared.isLoggedIn, let token = try? await SpotifyAuth.shared.token() else { return nil }
+        func items(_ path: String) async -> [JSON] {
+            guard let r = try? await request(URL(string: "https://api.spotify.com/v1/me/" + path)!, token: token) else { return [] }
+            guard r.status == 200 else { log("Geschmack: \(path.prefix { $0 != "?" }) → \(r.status)"); return [] }
+            return (try? JSON.parse(r.data))?["items"]?.array ?? []
+        }
+        func song(_ t: JSON?) -> String? {
+            guard let name = t?["name"]?.string else { return nil }
+            return name + " – " + (t?["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
+        }
+        var lines: [String] = []
+        func add(_ title: String, _ names: [String]) { if !names.isEmpty { lines.append(title + ": " + names.joined(separator: "; ") + ".") } }
+        if SpotifyAuth.shared.canReadTaste {
+            add("Lieblingskünstler seit etwa einem Jahr", await items("top/artists?time_range=long_term&limit=20").compactMap { $0["name"]?.string })
+            add("Lieblingskünstler der letzten vier Wochen", await items("top/artists?time_range=short_term&limit=15").compactMap { $0["name"]?.string })
+            add("Lieblingssongs des letzten halben Jahres", await items("top/tracks?time_range=medium_term&limit=25").compactMap { song($0) })
+            var seen = Set<String>()
+            add("Zuletzt gehört", await items("player/recently-played?limit=50").compactMap { song($0["track"]) }.filter { seen.insert($0).inserted })
+        }
+        // Playlist-Namen allein sagen zu wenig und kommen nur ergänzend dazu
+        if !lines.isEmpty, SpotifyAuth.shared.canReadPlaylists { add("Playlists", await items("playlists?limit=30").compactMap { $0["name"]?.string }) }
+        return lines.isEmpty ? nil : lines.joined(separator: " ")
+    }
+
     // MARK: - Audio-Analyse (Song-Abschnitte)
 
     /// Spotifys Analyse eines Songs: echte Abschnittsgrenzen mit Lautstärke, Tonart und Tempo.

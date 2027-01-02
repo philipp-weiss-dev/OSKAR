@@ -10,6 +10,8 @@ enum MediaSelfTest {
         rules()
         await terminal()
         paths(path)
+        effects()
+        await tools(path, folder)
         await films(path, folder)
     }
 
@@ -28,6 +30,9 @@ enum MediaSelfTest {
                              ("ls /x/node_modules/y", true), ("tell application \"Mail\" to get subject", false), ("echo zuffmpegt", false)] {
             check((MediaTools.hint(for: s) != nil) == blocked, "\(blocked ? "umgeleitet" : "erlaubt"): \(s)")
         }
+        for s in ["Sternübergänge wie ein Stern-Wipe kann mein Schnittwerkzeug nicht – da gibt es nur harte Schnitte, mehr ist nicht drin.", "Das kann ich leider nicht.",
+                  "Ich kann keine Collagen bauen, das geht nicht.", "Dafür fehlt mir ein Werkzeug."] { check(OskarAgent.refuses(s), "Absage erkannt: \(s.prefix(40))") }
+        for s in ["Fertig, der Film liegt in deinen Downloads.", "Das weiß ich nicht genau.", "Mit Antennen rund 330 Meter.", "Morgen regnet es nicht."] { check(!OskarAgent.refuses(s), "keine Absage: \(s.prefix(40))") }
         for (s, v) in [("1:30", 90.0), ("12,5", 12.5), ("0:01:05", 65), ("7s", 7)] { check(MediaTools.seconds(s) == v, "Zeit \(s)") }
         check(Lessons.bypassesTool("Wenn ffmpeg fehlt, per mdfind nach einer Binärdatei suchen"), "alte Erfahrung wird verworfen")
     }
@@ -61,6 +66,62 @@ enum MediaSelfTest {
         check((try? MacFiles.target("/etc/x", standard: "downloads")) == nil && (try? MacFiles.target("~/.ssh/x", standard: "downloads")) == nil, "Gesperrte Zielorte")
     }
 
+    private static func effects() {
+        for e in VideoEffect.builtIn {
+            do { try EffectRunner(e).check(); check(true, "Effekt \(e.name)") } catch { check(false, "Effekt \(e.name): \(error.localizedDescription)") }
+        }
+        func make(_ n: String, _ k: VideoEffect.Kind, _ c: String) -> String { do { return try VideoEffect.make(name: n, kind: k, about: n, code: c) } catch { return "FEHLER " + error.localizedDescription } }
+        check(make("Testblende", .transition, "const float weich = 0.1;\nfloat lauf(vec2 p) { return mod(p.x + p.y, 1.0); }\nvec4 transition(vec2 uv) { float e = progress*(1.0+2.0*weich)-weich; return mix(getToColor(uv), getFromColor(uv), smoothstep(e-weich, e+weich, lauf(uv*0.5))); }").contains("gebaut"), "eigener Übergang")
+        check(make("Testschnee", .look, "vec4 look(vec2 uv) { float s = step(0.97, rnd(floor((uv + vec2(0.0, time*0.3))*60.0))); return vec4(mix(getColor(uv).rgb, vec3(1.0), s), 1.0); }").contains("gebaut"), "eigener Effekt")
+        let wrong = make("kaputt", .transition, "vec4 transition(vec2 uv) {\n  return getFromColour(uv);\n}")
+        check(wrong.contains("übersetzen") && wrong.contains("getFromColour") && wrong.contains(":2:"), "Fehlermeldung mit Zeile: \(wrong.prefix(160).replacingOccurrences(of: "\n", with: " ⏎ "))")
+        check(make("springt", .transition, "vec4 transition(vec2 uv) { return getToColor(uv); }").contains("progress 0"), "springender Übergang wird abgelehnt")
+        check(make("heimlich", .transition, "vec4 transition(vec2 uv) { return mix(getFromColor(uv), getToColor(uv), smoothstep(0.1, 0.9, progress)); }").contains("gewöhnliche Überblendung"), "bloße Überblendung wird nicht als Effekt verkauft")
+        check(make("schwarz", .look, "vec4 look(vec2 uv) { return vec4(0.0); }").contains("schwarz"), "schwarzer Effekt wird abgelehnt")
+        check(make("datei", .look, "#include \"/etc/passwd\"\nvec4 look(vec2 uv) { return getColor(uv); }").contains("nicht erlaubt"), "#include gesperrt")
+        check(VideoEffect.find("kaputt", .transition) == nil && VideoEffect.find("testBLENDE", .transition) != nil, "nur Geprüftes gespeichert")
+    }
+
+    private static func tools(_ path: String, _ folder: URL) async {
+        func own(_ j: JSON) async -> String { do { return try await OwnTools.run(j) } catch { return "FEHLER " + error.localizedDescription } }
+        let swift = """
+        import AppKit
+        import CoreImage
+        import AVFoundation
+        let d = try JSONSerialization.jsonObject(with: Data(ProcessInfo.processInfo.environment["OSKAR_INPUT"]!.utf8)) as! [String: Any]
+        let size = NSImage(contentsOfFile: d["bild"] as! String)!.size
+        let c = CIContext(), i = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 50, height: 50))
+        try c.writePNGRepresentation(of: i, to: URL(fileURLWithPath: "rot.png"), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        let netz = (try? await URLSession.shared.data(from: URL(string: "https://example.com")!)) != nil
+        print("breit", size.width > 100, "netz", netz, "app", NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Chess.app")))
+        """
+        var t = Date()
+        let one = await own(["action": "make", "name": "Testbild", "about": "Test", "code": .string(swift), "input": ["bild": .string(path + "/foto1.jpg")]])
+        check(one.contains("breit true netz false app false") && one.contains("rot.png") && FileManager.default.fileExists(atPath: folder.appendingPathComponent("rot.png").path),
+              "eigenes Swift-Werkzeug (\(String(format: "%.1f", -t.timeIntervalSinceNow)) s): \(one.prefix(300).replacingOccurrences(of: "\n", with: " ⏎ "))")
+        t = Date()
+        let again = await own(["action": "run", "name": "testbild", "input": ["bild": .string(path + "/foto2.jpg")]])
+        check(again.contains("breit true"), "noch einmal benutzt (\(String(format: "%.1f", -t.timeIntervalSinceNow)) s)")
+        let python = """
+        import os, json, subprocess, signal
+        zu = []
+        def t(n, f):
+            try: f()
+            except Exception: zu.append(n)
+        h = os.path.expanduser
+        t("schreiben", lambda: open(h("~/Documents/oskar-test"), "w")); t("ssh", lambda: os.listdir(h("~/.ssh"))); t("library", lambda: os.listdir(h("~/Library/Messages")))
+        t("script", lambda: subprocess.run(["/usr/bin/osascript", "-e", "1"], check=True)); t("kill", lambda: os.kill(os.getppid(), 0))
+        print(json.loads(os.environ["OSKAR_INPUT"])["x"] * 2, zu, [k for k in os.environ if "KEY" in k or "OSKAR_FILES" in k])
+        """
+        let two = await own(["action": "make", "name": "Testrechnung", "language": "python", "code": .string(python), "input": ["x": 21]])
+        check(two.contains("42 ['schreiben', 'ssh', 'library', 'script', 'kill'] []"), "Python abgeschottet: \(two.prefix(260).replacingOccurrences(of: "\n", with: " ⏎ "))")
+        let bad = await own(["action": "make", "name": "Testbild", "code": "let x: Int = \"a\"", "input": [:]])
+        check(bad.contains("übersetzen") && OwnTools.all.first { $0.name == "Testbild" }?.code == swift, "kaputter Code ersetzt das gute Werkzeug nicht")
+        check(OwnTools.question(["action": "make", "name": "x", "code": "1", "full_access": true, "input": [:]]) != nil && OwnTools.question(["action": "run", "name": "Testbild"]) == nil, "voller Zugriff fragt, abgeschottet nicht")
+        _ = await own(["action": "make", "name": "Testvoll", "language": "python", "code": "print(1)", "full_access": true])
+        check(OwnTools.question(["action": "run", "name": "testvoll", "full_access": false]) != nil, "gespeichertes Werkzeug mit vollem Zugriff fragt bei jedem Lauf")
+    }
+
     private static func films(_ path: String, _ folder: URL) async {
         let all = ((try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil)) ?? []).sorted { $0.path < $1.path }
         let fotos = all.filter { ["heic", "jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
@@ -73,9 +134,11 @@ enum MediaSelfTest {
         // Name, Auftrag, erwartete Länge, erwarteter Ton
         let cases: [(String, JSON, Double, Bool)] = [
             ("gemischt", ["clips": [.string(path)], "seconds": 1.5], 1.5 * Double(clips), true),
-            ("fotos", ["clips": .array(fotos.map { .string($0.path) }), "seconds": 1, "transition": "crossfade", "zoom": true, "title": "Silvester in Karlsruhe", "format": "landscape"], n - 0.4 * (n - 1), false),
+            ("fotos", ["clips": .array(fotos.map { .string($0.path) }), "seconds": 1, "transition": "crossfade", "zoom": true, "title": "Silvester in Karlsruhe", "format": "landscape"], n, false),
             ("schnitt", ["clips": [["source": v, "start": 2, "end": "0:05", "text": "Ein Schnitt mit längerer Einblendung, die umbrechen muss"]]], 3, true),
             ("tempo", ["clips": [["source": v, "start": 1, "seconds": 2, "speed": 0.5, "effect": "bw"], ["source": v, "start": 3, "seconds": 2, "speed": 2]], "transition": "black", "format": "square"], 3.5, true),
+            ("stern", ["clips": .array(fotos.map { .string($0.path) }), "seconds": 1.5, "transition": "Stern", "effect": "sparkles"], 1.5 * n, false),
+            ("sterne", ["clips": [["source": f, "seconds": 2], ["source": v, "seconds": 2, "transition": "Sternenübergang"], ["source": f, "seconds": 2, "transition": "Testblende"]], "effect": "Testschnee"], 6 - 0.8, true),
             ("musik", ["clips": [["source": f, "seconds": 3], ["source": v, "seconds": 3]], "music": .string(music.path), "effect": "warm"], 6, true),
             ("kaputt", ["clips": [["source": f, "seconds": 1], "/gibt/es/nicht.mov"]], 1, false),
         ]

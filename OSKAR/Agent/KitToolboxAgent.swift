@@ -79,6 +79,7 @@ final class KitToolboxAgent {
         do {
             var nudges = 0
             var planChecked = false
+            var extendChecked = false
             var verifications = 0
             for round in 0...OskarAgent.stepBudget {
                 try Task.checkCancellation()
@@ -100,6 +101,12 @@ final class KitToolboxAgent {
                     if !wrapUp, nudges < 2, OskarAgent.claimsUnperformedAction(answer) {
                         nudges += 1
                         history.append(["role": "user", "content": .string(OskarAgent.unperformedNote)])
+                        continue
+                    }
+                    if !wrapUp, nudges < 2, !extendChecked, OskarAgent.gaveUpEarly(answer) {
+                        nudges += 1; extendChecked = true
+                        AgentJournal.note("Abgesagt ohne Versuch – soll die Fähigkeit bauen: " + answer.prefix(200))
+                        history.append(["role": "user", "content": .string(OskarAgent.extendNote)])
                         continue
                     }
                     if !wrapUp, nudges < 2, CreationTool.forgotEntry(answer) {
@@ -347,7 +354,7 @@ final class SpeechGate {
         let request = ToolBox.currentRequest.lowercased()
         let aboutAlarm = (request.contains("wecker") || request.contains("weck mich")) && !ToolBox.callsThisTurn.contains("manage_alarms")
         return aboutAlarm || !AlarmControl.setThisTurn.isEmpty
-            || OskarAgent.isAnnouncement(text) || OskarAgent.claimsUnperformedAction(text) || CreationTool.forgotEntry(text)
+            || OskarAgent.isAnnouncement(text) || OskarAgent.claimsUnperformedAction(text) || OskarAgent.gaveUpEarly(text) || CreationTool.forgotEntry(text)
             || ToolBox.callsThisTurn.isEmpty && !BoardScript.contains(text) && AppModel.claimsDone(text)
     }
 }
